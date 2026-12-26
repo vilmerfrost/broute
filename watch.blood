@@ -1,0 +1,454 @@
+namespace broute
+
+// Real-time incremental spin-loop watcher (`broute watch`).
+// Tracks per-file byte offsets so each polling cycle reads ONLY newly appended bytes
+// via pread (`std.sys.Fs.read_at`) in <5 ms and <15 MB RAM, never re-reading whole transcripts.
+// Atomically writes compact 1-line alert JSON + JSONL events under --alerts-dir.
+
+pub const DEFAULT_WATCH_WINDOW_SECS: u64 = 7200u64
+
+pub struct WatchedFile {
+    pub path: str,
+    pub provider: Provider,
+    pub offset: u64,
+    pub partial_line: std.bytes.Bytes,
+    pub skipping_oversized: bool,
+    pub state: SessionState,
+    pub emitted_repeat_err: bool,
+    pub emitted_zero_edit: bool,
+    pub emitted_test_thrash: bool,
+}
+
+pub struct WatchState {
+    pub claude_dir: str,
+    pub codex_dir: str,
+    pub alerts_dir: str,
+    pub active_window_secs: u64,
+    pub cycle: u64,
+    pub files: Map<str, WatchedFile>,
+    pub buf: std.bytes.Bytes,
+}
+
+pub fn new_watch_state(
+    claude_dir: str,
+    codex_dir: str,
+    alerts_dir: str,
+    active_window_secs: u64,
+) -> WatchState {
+    WatchState {
+        claude_dir: claude_dir.clone(),
+        codex_dir: codex_dir.clone(),
+        alerts_dir: alerts_dir.clone(),
+        active_window_secs: active_window_secs,
+        cycle: 0u64,
+        files: Map.new<str, WatchedFile>(),
+        buf: std.bytes.Bytes.with_capacity(STREAM_BUF_CAP),
+    }
+}
+
+priv fn new_watched_file(path: str, provider: Provider) -> WatchedFile {
+    WatchedFile {
+        path: path.clone(),
+        provider: provider,
+        offset: 0u64,
+        partial_line: std.bytes.Bytes.new(),
+        skipping_oversized: false,
+        state: new_session_state(provider),
+        emitted_repeat_err: false,
+        emitted_zero_edit: false,
+        emitted_test_thrash: false,
+    }
+}
+
+priv fn kind_slug(kind: SpinKind) -> str {
+    match kind {
+        SpinKind.RepeatedToolError => "repeated_tool_error",
+        SpinKind.ZeroEditBurn => "zero_edit_burn",
+        SpinKind.TestThrash => "test_thrash",
+    }
+}
+
+priv fn persist_watch_alert(alerts_dir: str, alert: WatchAlert, kind: SpinKind) -> bool needs { std.sys.Fs } {
+    if alerts_dir.len() == 0u64 { return false }
+    let line_json: str = std.json.encode(alert)
+    let line_nl: str = "${line_json}\n"
+    try {
+        std.sys.Fs.make_dir_all(alerts_dir)?
+        let slug = kind_slug(kind)
+        let per_alert_path = std.path.join(alerts_dir, "${alert.session_tag}-${slug}.json")
+        std.sys.Fs.write_atomic(per_alert_path, line_nl)?
+
+        let latest_path = std.path.join(alerts_dir, "latest.json")
+        std.sys.Fs.write_atomic(latest_path, line_nl)?
+
+        let events_path = std.path.join(alerts_dir, "events.jsonl")
+        let fd = std.sys.Fs.open(events_path, std.sys.OpenHow.Append)?
+        try {
+            std.sys.Fs.write_all(fd, line_nl)?
+        } catch {
+            e => {
+                std.sys.Fs.close_quiet(move fd)
+                fail e
+            }
+        }
+        std.sys.Fs.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn make_watch_alert(
+    path: str,
+    st: SessionState,
+    kind: SpinKind,
+    metric: u64,
+    tool: str,
+    now_ns: i64,
+) -> WatchAlert {
+    let bucket = classify_session_bucket(st)
+    let bname = bucket_name(bucket)
+    let pname = provider_name(st.provider)
+    let model = if st.primary_model.len() > 0u64 { st.primary_model.clone() } else { "unknown" }
+    let fallback = suggest_qualified_fallback(bucket, model)
+    let tag = hex_tag(fnv1a_bytes(path))
+    let diag = build_spin_diagnosis(kind, tool, metric, model, bname, fallback)
+
+    WatchAlert {
+        timestamp: format_ns_rfc3339(now_ns),
+        kind: spin_kind_name(kind),
+        provider: pname,
+        model: model,
+        bucket: bname,
+        session_tag: tag,
+        metric: metric,
+        tool: tool.clone(),
+        diagnosis: diag,
+        suggested_fallback: fallback,
+    }
+}
+
+priv fn read_file_delta(
+    mut wf: WatchedFile,
+    file_size: u64,
+    mut buf: std.bytes.Bytes,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if file_size == wf.offset {
+        return 0u64
+    }
+    if file_size < wf.offset {
+        // File was truncated or rotated; reset incremental state.
+        wf.offset = 0u64
+        wf.partial_line.clear()
+        wf.skipping_oversized = false
+        wf.state = new_session_state(wf.provider)
+        wf.emitted_repeat_err = false
+        wf.emitted_zero_edit = false
+        wf.emitted_test_thrash = false
+    }
+
+    buf.clear()
+    if wf.partial_line.len() > 0u64 {
+        buf.push_bytes(wf.partial_line.view_of())
+        wf.partial_line.clear()
+    }
+
+    let fd = std.sys.Fs.open(wf.path, std.sys.OpenHow.Read)?
+    let delta_bytes: u64 = 0u64
+
+    loop {
+        if wf.offset >= file_size { break }
+        let rem: u64 = file_size - wf.offset
+        let chunk: u64 = std.num.min(rem, STREAM_BUF_CAP)
+        let n: u64 = try {
+            std.sys.Fs.read_at(fd, wf.offset, chunk, mut buf)?
+        } catch {
+            e => {
+                std.sys.Fs.close_quiet(move fd)
+                fail e
+            }
+        }
+        if n == 0u64 { break }
+        wf.offset = wf.offset + n
+        delta_bytes = delta_bytes + n
+        wf.state.bytes_scanned = wf.state.bytes_scanned + n
+
+        let pos: u64 = 0u64
+        let blen: u64 = buf.len()
+        while pos < blen {
+            let nl: u64 = std.bytes.find_byte(buf.view_of(), pos, blen, 10u8)
+            if nl >= blen { break }
+            if wf.skipping_oversized {
+                wf.skipping_oversized = false
+            } else {
+                let end: u64 = if nl > pos && buf.view_of()[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+                if end > pos {
+                    process_jsonl_line(mut wf.state, buf.view_of()[pos..end])
+                }
+            }
+            pos = nl + 1u64
+        }
+
+        if pos > 0u64 {
+            buf.consume(pos)
+        }
+
+        if buf.len() >= STREAM_BUF_CAP {
+            if wf.skipping_oversized {
+                buf.clear()
+            } else if should_skip_line_fast(buf.view_of()) || buf.len() >= MAX_LINE_BYTES {
+                wf.skipping_oversized = true
+                buf.clear()
+            }
+        }
+    }
+
+    std.sys.Fs.close_quiet(move fd)
+
+    // Preserve any incomplete trailing line bytes for the next cycle (without parsing half-written JSON).
+    if !wf.skipping_oversized && buf.len() > 0u64 && buf.len() < MAX_LINE_BYTES {
+        wf.partial_line.push_bytes(buf.view_of())
+    }
+    buf.clear()
+    delta_bytes
+}
+
+priv fn check_and_emit_spins(
+    mut wf: WatchedFile,
+    alerts_dir: str,
+    now_ns: i64,
+    mut alerts: Vec<WatchAlert>,
+) needs { std.sys.Fs } {
+    // 1. REPEATED_TOOL_ERROR
+    if wf.state.repeat_err_fired && !wf.emitted_repeat_err {
+        wf.emitted_repeat_err = true
+        let tool = if wf.state.repeat_err_tool_label.len() > 0u64 {
+            wf.state.repeat_err_tool_label.clone()
+        } else {
+            "tool"
+        }
+        let alert = make_watch_alert(
+            wf.path,
+            wf.state,
+            SpinKind.RepeatedToolError,
+            wf.state.max_consec_tool_errors,
+            tool,
+            now_ns,
+        )
+        let _ = persist_watch_alert(alerts_dir, alert, SpinKind.RepeatedToolError)
+        alerts.push(move alert)
+    }
+
+    // 2. ZERO_EDIT_BURN
+    if !wf.emitted_zero_edit {
+        if evaluate_zero_edit_burn(wf.state) is .Some(burn_tokens) {
+            wf.emitted_zero_edit = true
+            wf.state.zero_edit_fired = true
+            let alert = make_watch_alert(
+                wf.path,
+                wf.state,
+                SpinKind.ZeroEditBurn,
+                burn_tokens,
+                "no-edits",
+                now_ns,
+            )
+            let _ = persist_watch_alert(alerts_dir, alert, SpinKind.ZeroEditBurn)
+            alerts.push(move alert)
+        }
+    }
+
+    // 3. TEST_THRASH
+    if wf.state.test_thrash_fired && !wf.emitted_test_thrash {
+        wf.emitted_test_thrash = true
+        let tool = if wf.state.test_thrash_label.len() > 0u64 {
+            wf.state.test_thrash_label.clone()
+        } else {
+            "test"
+        }
+        let alert = make_watch_alert(
+            wf.path,
+            wf.state,
+            SpinKind.TestThrash,
+            wf.state.max_consec_test_thrash,
+            tool,
+            now_ns,
+        )
+        let _ = persist_watch_alert(alerts_dir, alert, SpinKind.TestThrash)
+        alerts.push(move alert)
+    }
+}
+
+pub fn run_watch_cycle(mut watcher: WatchState) -> WatchCycleReport needs { std.sys.Fs, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    watcher.cycle = watcher.cycle + 1u64
+    let now_ns: i64 = std.time.wall_ns()
+    let cutoff_ns: i64 = if watcher.active_window_secs > 0u64 {
+        let span: i64 = watcher.active_window_secs.to_i64() * 1000000000i64
+        if now_ns > span { now_ns - span } else { 0i64 }
+    } else {
+        0i64
+    }
+
+    let entries: Vec<FileEntry> = Vec.new<FileEntry>()
+    if watcher.claude_dir.len() > 0u64 {
+        collect_jsonl_files(watcher.claude_dir, Provider.Claude, cutoff_ns, mut entries)
+    }
+    if watcher.codex_dir.len() > 0u64 {
+        collect_jsonl_files(watcher.codex_dir, Provider.Codex, cutoff_ns, mut entries)
+    }
+
+    let active_paths: Set<str> = Set.new<str>()
+    let files_updated: u64 = 0u64
+    let bytes_read: u64 = 0u64
+    let alerts: Vec<WatchAlert> = Vec.new<WatchAlert>()
+
+    for fe in entries {
+        active_paths.insert(fe.path.clone())
+        let wf: WatchedFile = match watcher.files.remove(fe.path) {
+            .Some(existing) => existing,
+            .None => new_watched_file(fe.path, fe.provider),
+        }
+
+        let delta: u64 = try {
+            read_file_delta(mut wf, fe.size, mut watcher.buf)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+
+        if delta > 0u64 {
+            files_updated = files_updated + 1u64
+            bytes_read = bytes_read + delta
+            check_and_emit_spins(mut wf, watcher.alerts_dir, now_ns, mut alerts)
+        }
+
+        let key = fe.path.clone()
+        watcher.files.insert(move key, move wf)
+    }
+
+    // Prune files that aged out of the active window so memory stays tightly bounded (<15 MB).
+    if watcher.files.len() > active_paths.len() {
+        let stale: Vec<str> = Vec.new<str>()
+        for k in watcher.files.keys_view() {
+            if !active_paths.contains(k) {
+                stale.push(k.clone())
+            }
+        }
+        for sk in stale {
+            let _ = watcher.files.remove(sk)
+        }
+    }
+
+    let elapsed_ms: f64 = round2(timer.elapsed_ns().to_f64() / 1000000.0)
+    WatchCycleReport {
+        cycle: watcher.cycle,
+        files_tracked: watcher.files.len(),
+        files_updated: files_updated,
+        bytes_read: bytes_read,
+        elapsed_ms: elapsed_ms,
+        alerts: alerts,
+    }
+}
+
+pub fn run_watch(
+    claude_dir: str,
+    codex_dir: str,
+    alerts_dir: str,
+    interval_ms: u64,
+    once: bool,
+    max_cycles: u64,
+) -> WatchReport needs { std.sys.Fs, std.sys.Clock } {
+    let total_timer = std.time.Timer.start()
+    let watcher = new_watch_state(claude_dir, codex_dir, alerts_dir, DEFAULT_WATCH_WINDOW_SECS)
+    let limit: u64 = if once { 1u64 } else { max_cycles }
+    let all_alerts: Vec<WatchAlert> = Vec.new<WatchAlert>()
+    let total_bytes_read: u64 = 0u64
+    let cycles_run: u64 = 0u64
+    let sleep_ms: i64 = if interval_ms == 0u64 { 100i64 } else { interval_ms.to_i64() }
+
+    loop {
+        let cyc = run_watch_cycle(mut watcher)
+        cycles_run = cycles_run + 1u64
+        total_bytes_read = total_bytes_read + cyc.bytes_read
+        for a in cyc.alerts {
+            all_alerts.push(WatchAlert {
+                timestamp: a.timestamp.clone(),
+                kind: a.kind.clone(),
+                provider: a.provider.clone(),
+                model: a.model.clone(),
+                bucket: a.bucket.clone(),
+                session_tag: a.session_tag.clone(),
+                metric: a.metric,
+                tool: a.tool.clone(),
+                diagnosis: a.diagnosis.clone(),
+                suggested_fallback: a.suggested_fallback.clone(),
+            })
+        }
+        if limit > 0u64 && cycles_run >= limit {
+            break
+        }
+        std.time.sleep(std.time.millis(sleep_ms))
+    }
+
+    let elapsed_ms: f64 = round2(total_timer.elapsed_ns().to_f64() / 1000000.0)
+    WatchReport {
+        cycles_run: cycles_run,
+        files_tracked: watcher.files.len(),
+        total_bytes_read: total_bytes_read,
+        total_alerts: all_alerts.len(),
+        elapsed_ms: elapsed_ms,
+        alerts: all_alerts,
+    }
+}
+
+pub fn read_alerts_from_dir(alerts_dir: str) -> Vec<WatchAlert> needs { std.sys.Fs } {
+    let out: Vec<WatchAlert> = Vec.new<WatchAlert>()
+    if alerts_dir.len() == 0u64 { return out }
+    let events_path = std.path.join(alerts_dir, "events.jsonl")
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(events_path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+    if text_opt is .Some(text) {
+        for raw_line in text.lines() {
+            let trimmed = raw_line.trim()
+            if trimmed.len() == 0u64 { continue }
+            let dec_opt: Option<WatchAlert> = try {
+                .Some(std.json.decode<WatchAlert>(trimmed)?)
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            if dec_opt is .Some(a) {
+                out.push(move a)
+            }
+        }
+    }
+    out
+}
+
+pub fn format_watch_report(rep: WatchReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("broute watch — ")
+    out.push_u64(rep.cycles_run)
+    out.push_str(" cycle(s), ")
+    out.push_u64(rep.files_tracked)
+    out.push_str(" tracked file(s), ")
+    out.push_u64(rep.total_bytes_read)
+    out.push_str(" delta bytes in ")
+    out.push_str(fmt_fixed1(rep.elapsed_ms))
+    out.push_str(" ms — ")
+    out.push_u64(rep.total_alerts)
+    out.push_str(" alert(s)\n")
+
+    if rep.alerts.len() == 0u64 {
+        out.push_str("OK: no active spin loops detected.\n")
+    } else {
+        for a in rep.alerts {
+            out.push_str(a.session_tag)
+            out.push_str(" ")
+            out.push_str(a.diagnosis)
+            out.push_byte(10u8)
+        }
+    }
+    bytes_to_str(out)
+}

@@ -3,7 +3,7 @@ namespace broute
 // Real-time spin-loop detector across recent Claude and Codex transcripts.
 // Detects REPEATED_TOOL_ERROR, ZERO_EDIT_BURN, and TEST_THRASH without leaking private text.
 
-priv fn build_spin_diagnosis(
+pub fn build_spin_diagnosis(
     kind: SpinKind,
     tool: str,
     metric: u64,

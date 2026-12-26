@@ -1,0 +1,429 @@
+namespace broute
+
+// Comprehensive unit & integration tests for Slice 1:
+// 1. 5h/7d quota pressure + recent-429 pre-emptive shifting to qualified fallback (`broute quota` + `pick --live-quota`)
+// 2. Qualification-before-quota invariant even when primary model is in 429 cooldown
+// 3. Incremental byte-offset `broute watch` detecting a newly appended 4x tool-error spin in <10 ms without re-reading earlier bytes
+// 4. Clean active sessions -> 0 false spin alerts
+// 5. End-to-end `broute mcp` stdio JSON-RPC 2.0 round-trip + explicit user model preservation + BROUTE_OFF=1
+
+priv fn append_fixture(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    try {
+        std.sys.Fs.write_all(fd, content)?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn ts_ago(now_ns: i64, secs_ago: i64) -> str {
+    let target: i64 = now_ns - secs_ago * 1000000000i64
+    format_ns_rfc3339(target)
+}
+
+priv fn extract_mcp_tool_text(resp_line: str) -> str fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(resp_line)
+    let res = cur.field("result")?
+    let content = res.field("content")?
+    let first = content.index(0u64)?
+    first.field("text")?.as_str()?
+}
+
+test "quota_5h_7d_pressure_and_429_preemptive_shift_to_qualified_fallback" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let now_ns: i64 = std.time.wall_ns()
+        let t_5m = ts_ago(now_ns, 300i64)
+        let t_2h = ts_ago(now_ns, 7200i64)
+        let t_3d = ts_ago(now_ns, 3i64 * 86400i64)
+        let t_10d = ts_ago(now_ns, 10i64 * 86400i64)
+
+        // Claude transcript:
+        // - 10d old event (MUST be ignored by 7d window!)
+        // - 3d old event (counted in 7d ONLY, NOT 5h!)
+        // - 2h old heavy burn + 5m ago 429 rate-limit + context compaction -> cooldown_active = true!
+        let claude_log = std.bytes.Bytes.with_capacity(4096u64)
+        claude_log.push_str("{\"type\":\"assistant\",\"timestamp\":\"${t_10d}\",\"message\":{\"id\":\"m_old\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":999000,\"output_tokens\":999000},\"content\":[]}}\n")
+        claude_log.push_str("{\"type\":\"assistant\",\"timestamp\":\"${t_3d}\",\"message\":{\"id\":\"m_3d\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":500000,\"output_tokens\":100000},\"content\":[]}}\n")
+        claude_log.push_str("{\"type\":\"assistant\",\"timestamp\":\"${t_2h}\",\"message\":{\"id\":\"m_2h\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":2000000,\"output_tokens\":400000},\"content\":[]}}\n")
+        claude_log.push_str("{\"type\":\"assistant\",\"timestamp\":\"${t_2h}\",\"message\":{\"id\":\"m_2h\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":2000000,\"output_tokens\":400000},\"content\":[]}}\n")
+        claude_log.push_str("{\"type\":\"system\",\"timestamp\":\"${t_2h}\",\"subtype\":\"compact_boundary\",\"content\":\"compacted\"}\n")
+        claude_log.push_str("{\"type\":\"assistant\",\"timestamp\":\"${t_5m}\",\"isApiErrorMessage\":true,\"error\":\"rate_limit_error 429\",\"message\":{\"id\":\"m_429\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":100,\"output_tokens\":0},\"content\":[]}}\n")
+        write_fixture("/q_claude/p1/s1.jsonl", bytes_to_str(claude_log))?
+
+        // Codex transcript: healthy gpt-6.3-astra with light burn and low primary used_percent (15%)
+        let codex_log = std.bytes.Bytes.with_capacity(2048u64)
+        codex_log.push_str("{\"timestamp\":\"${t_2h}\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.3-astra\"}}\n")
+        codex_log.push_str("{\"timestamp\":\"${t_2h}\",\"type\":\"token_usage_record\",\"payload\":{\"model\":\"gpt-6.3-astra\",\"usage\":{\"input_tokens\":10000,\"output_tokens\":2000}}}\n")
+        codex_log.push_str("{\"timestamp\":\"${t_5m}\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"primary\":{\"used_percent\":15.0,\"window_minutes\":300},\"rate_limit_reached_type\":null}}}\n")
+        write_fixture("/q_codex/2026/12/s2.jsonl", bytes_to_str(codex_log))?
+
+        // 1. Run `broute quota --window-hours 5 --weekly-days 7 --out /tmp/quota.json --json`
+        let rc_q = dispatch_cli([
+            "quota",
+            "--claude-dir", "/q_claude",
+            "--codex-dir", "/q_codex",
+            "--window-hours", "5",
+            "--weekly-days", "7",
+            "--out", "/tmp/quota.json",
+            "--json",
+        ])
+        assert rc_q == 0u8
+        let q_out = std.sys.Stdio.Capture.stdout_text()?
+        let qrep = std.json.decode<QuotaReport>(q_out)?
+        assert qrep.files_scanned == 2u64
+        assert qrep.entries.len() == 2u64
+
+        let found_opus: bool = false
+        let found_astra: bool = false
+        for e in qrep.entries {
+            if e.model == "claude-opus-5-6" {
+                found_opus = true
+                assert e.provider == "claude"
+                // Deduplicated m_2h (2,400,000) + m_429 (100) = 2,400,100 in 5h
+                assert e.tokens_5h == 2400100u64
+                // 5h (2,400,100) + 3d (600,000) = 3,000,100 in 7d; 10d event MUST be excluded!
+                assert e.tokens_7d == 3000100u64
+                assert e.active_sessions_5h == 1u64
+                assert e.sessions_7d == 1u64
+                assert e.recent_429 == 1u64
+                assert e.cooldown_active
+                assert e.headroom_pct <= 10.0
+                assert e.last_429_at.len() > 0u64
+                assert e.context_limit_hits == 1u64
+                assert e.last_context_limit_at.len() > 0u64
+            }
+            if e.model == "gpt-6.3-astra" {
+                found_astra = true
+                assert e.provider == "codex"
+                assert e.tokens_5h == 12000u64
+                assert e.recent_429 == 0u64
+                assert !e.cooldown_active
+                assert e.headroom_pct >= 80.0
+            }
+        }
+        assert found_opus
+        assert found_astra
+
+        // 2. Run `broute pick --live-quota` -> MUST pre-emptively shift from claude-opus-5-6 (cooldown) to gpt-6.3-astra!
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_p = dispatch_cli([
+            "pick",
+            "--task", "Build streaming parser in quota.blood",
+            "--files", "quota.blood",
+            "--live-quota",
+            "--claude-dir", "/q_claude",
+            "--codex-dir", "/q_codex",
+            "--json",
+        ])
+        assert rc_p == 0u8
+        let p_out = std.sys.Stdio.Capture.stdout_text()?
+        let pres = std.json.decode<PickResult>(p_out)?
+        assert !pres.disabled
+        assert pres.bucket == "blood_pkg"
+        assert pres.model == "gpt-6.3-astra"
+
+        // 3. Verify `load_quota_snapshot` seamlessly reads `broute quota --out` file too!
+        let snap = load_quota_snapshot("/tmp/quota.json")?
+        assert snap.entries.len() == 2u64
+    }
+}
+
+test "quota_qualification_before_quota_even_when_primary_in_429_cooldown" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let now_ns: i64 = std.time.wall_ns()
+        let t_2m = ts_ago(now_ns, 120i64)
+
+        // Put EVERY qualified model for multi_file_impl into active 429 cooldown!
+        // Meanwhile, unqualified claude-haiku-5-5 is 100% healthy with tiny usage.
+        let c_log = std.bytes.Bytes.with_capacity(2048u64)
+        c_log.push_str("{\"type\":\"assistant\",\"timestamp\":\"${t_2m}\",\"isApiErrorMessage\":true,\"error\":\"429 rate_limit_error\",\"message\":{\"id\":\"cd1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":500,\"output_tokens\":10},\"content\":[]}}\n")
+        c_log.push_str("{\"type\":\"assistant\",\"timestamp\":\"${t_2m}\",\"isApiErrorMessage\":true,\"error\":\"429 overloaded\",\"message\":{\"id\":\"cd2\",\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":500,\"output_tokens\":10},\"content\":[]}}\n")
+        c_log.push_str("{\"type\":\"assistant\",\"timestamp\":\"${t_2m}\",\"isApiErrorMessage\":true,\"error\":\"429 rate_limit\",\"message\":{\"id\":\"cd3\",\"model\":\"gemini-4-neon\",\"usage\":{\"input_tokens\":500,\"output_tokens\":10},\"content\":[]}}\n")
+        c_log.push_str("{\"type\":\"assistant\",\"timestamp\":\"${t_2m}\",\"message\":{\"id\":\"ok1\",\"model\":\"claude-haiku-5-5\",\"usage\":{\"input_tokens\":100,\"output_tokens\":50},\"content\":[]}}\n")
+        write_fixture("/cd_claude/p1/all_cd.jsonl", bytes_to_str(c_log))?
+
+        let x_log = std.bytes.Bytes.with_capacity(1024u64)
+        x_log.push_str("{\"timestamp\":\"${t_2m}\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.3-astra\"}}\n")
+        x_log.push_str("{\"timestamp\":\"${t_2m}\",\"type\":\"event_msg\",\"payload\":{\"type\":\"error\",\"message\":\"HTTP 429 rate limit exceeded\"}}\n")
+        write_fixture("/cd_codex/2026/12/astra_cd.jsonl", bytes_to_str(x_log))?
+
+        let rc = dispatch_cli([
+            "pick",
+            "--task", "Implement multi-file authentication architecture migration",
+            "--files", "auth.ts,session.ts,middleware.ts,routes.ts",
+            "--live-quota",
+            "--claude-dir", "/cd_claude",
+            "--codex-dir", "/cd_codex",
+            "--json",
+        ])
+        assert rc == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let res = std.json.decode<PickResult>(out)?
+        assert res.bucket == "multi_file_impl"
+        // MUST NEVER downgrade to unqualified claude-haiku-5-5!
+        assert res.model != "claude-haiku-5-5"
+        for c in res.candidates {
+            assert c.model != "claude-haiku-5-5"
+            assert c.cooldown_active
+        }
+        assert res.reason.contains("qualified-only")
+    }
+}
+
+test "watch_incremental_byte_offset_detects_appended_4x_tool_error_fast" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let session_path = "/w_claude/proj/active.jsonl"
+        let alerts_dir = "/w_alerts"
+
+        // Seed initial clean transcript (~2 KB) with a private prompt string that must NEVER leak.
+        let init_buf = std.bytes.Bytes.with_capacity(4096u64)
+        init_buf.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"PRIVATE_CLIENT_SECRET_TOKEN_999 fix build errors\"}}\n")
+        let p: u64 = 1u64
+        while p <= 8u64 {
+            init_buf.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"init_${p}\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":400,\"output_tokens\":80},\"content\":[{\"type\":\"tool_use\",\"id\":\"rd_${p}\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/mod_${p}.rs\"}}]}}\n")
+            init_buf.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"rd_${p}\",\"is_error\":false,\"content\":\"ok\"}]}}\n")
+            p = p + 1u64
+        }
+        let init_text = bytes_to_str(init_buf)
+        let init_len: u64 = init_text.len()
+        write_fixture(session_path, init_text)?
+
+        let watcher = new_watch_state("/w_claude", "", alerts_dir, 0u64)
+
+        // Cycle 1: initial read -> reads init_len bytes, 0 spin alerts.
+        let c1 = run_watch_cycle(mut watcher)
+        assert c1.files_tracked == 1u64
+        assert c1.files_updated == 1u64
+        assert c1.bytes_read == init_len
+        assert c1.alerts.len() == 0u64
+
+        // Cycle 2: no new appends -> MUST read EXACTLY 0 bytes!
+        let c2 = run_watch_cycle(mut watcher)
+        assert c2.files_tracked == 1u64
+        assert c2.files_updated == 0u64
+        assert c2.bytes_read == 0u64
+        assert c2.alerts.len() == 0u64
+
+        // Now append 4 consecutive failing Bash tool errors to the active session.
+        let delta_buf = std.bytes.Bytes.with_capacity(2048u64)
+        let k: u64 = 1u64
+        while k <= 4u64 {
+            delta_buf.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"err_${k}\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":500,\"output_tokens\":90},\"content\":[{\"type\":\"tool_use\",\"id\":\"eb_${k}\",\"name\":\"Bash\",\"input\":{\"command\":\"cargo build\"}}]}}\n")
+            delta_buf.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"eb_${k}\",\"is_error\":true,\"content\":\"error[E0308]: mismatched types\"}]}}\n")
+            k = k + 1u64
+        }
+        let delta_text = bytes_to_str(delta_buf)
+        let delta_len: u64 = delta_text.len()
+        append_fixture(session_path, delta_text)?
+
+        // Cycle 3: MUST read ONLY delta_len bytes (NOT init_len + delta_len!), detect spin in <10 ms!
+        let c3 = run_watch_cycle(mut watcher)
+        assert c3.files_updated == 1u64
+        assert c3.bytes_read == delta_len
+        assert c3.bytes_read < init_len + delta_len
+        assert c3.elapsed_ms < 10.0
+        assert c3.alerts.len() == 1u64
+
+        let alert = c3.alerts[0u64]
+        assert alert.kind == "REPEATED_TOOL_ERROR"
+        assert alert.metric == 4u64
+        assert alert.model == "claude-opus-5-6"
+        assert alert.suggested_fallback != "claude-opus-5-6"
+        // Privacy check: private prompt text must NEVER appear in alert!
+        assert !alert.diagnosis.contains("PRIVATE_CLIENT_SECRET_TOKEN_999")
+
+        // Verify atomic compact 1-line JSON + JSONL event files under alerts_dir!
+        let latest_text = std.sys.Fs.read_text(std.path.join(alerts_dir, "latest.json"))?
+        assert !latest_text.contains("PRIVATE_CLIENT_SECRET_TOKEN_999")
+        let latest_dec = std.json.decode<WatchAlert>(latest_text.trim())?
+        assert latest_dec.kind == "REPEATED_TOOL_ERROR"
+        assert latest_dec.session_tag == alert.session_tag
+
+        let per_alert_path = std.path.join(alerts_dir, "${alert.session_tag}-repeated_tool_error.json")
+        assert std.sys.Fs.exists(per_alert_path)?
+
+        let dir_alerts = read_alerts_from_dir(alerts_dir)
+        assert dir_alerts.len() == 1u64
+        assert dir_alerts[0u64].kind == "REPEATED_TOOL_ERROR"
+
+        // Cycle 4: no further appends -> 0 bytes read, 0 duplicate alerts!
+        let c4 = run_watch_cycle(mut watcher)
+        assert c4.bytes_read == 0u64
+        assert c4.alerts.len() == 0u64
+    }
+}
+
+test "watch_clean_active_sessions_zero_false_alerts" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        seed_six_bucket_fixtures()?
+        let rc = dispatch_cli([
+            "watch",
+            "--claude-dir", "/claude",
+            "--codex-dir", "/codex",
+            "--alerts-dir", "/clean_alerts",
+            "--interval-ms", "1",
+            "--max-cycles", "2",
+            "--json",
+        ])
+        assert rc == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let rep = std.json.decode<WatchReport>(out)?
+        assert rep.cycles_run == 2u64
+        assert rep.files_tracked == 6u64
+        assert rep.total_alerts == 0u64
+        assert rep.alerts.len() == 0u64
+        assert !std.sys.Fs.exists("/clean_alerts/events.jsonl")?
+    }
+}
+
+test "mcp_jsonrpc_round_trip_explicit_choice_and_broute_off" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        seed_six_bucket_fixtures()?
+
+        // Build stats file via learn.
+        let rc_learn = dispatch_cli([
+            "learn",
+            "--claude-dir", "/claude",
+            "--codex-dir", "/codex",
+            "--days", "0",
+            "--out", "/tmp/mcp_stats.json",
+            "--json",
+        ])
+        assert rc_learn == 0u8
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Seed one alert into /mcp_alerts for from_alerts_dir check.
+        let fake_alert = WatchAlert {
+            timestamp: "2026-12-26T20:00:00Z",
+            kind: "REPEATED_TOOL_ERROR",
+            provider: "claude",
+            model: "claude-opus-5-6",
+            bucket: "blood_pkg",
+            session_tag: "s-deadbeef",
+            metric: 4u64,
+            tool: "blood check",
+            diagnosis: "[REPEATED_TOOL_ERROR] blood check failed 4x",
+            suggested_fallback: "gpt-6.3-astra",
+        }
+        write_fixture("/mcp_alerts/events.jsonl", "${std.json.encode(fake_alert)}\n")?
+
+        // Feed full MCP stdio JSON-RPC 2.0 conversation.
+        let reqs = std.bytes.Bytes.with_capacity(4096u64)
+        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n")
+        reqs.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
+        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n")
+        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"Fix off-by-one bug in lexer\",\"files\":[\"src/lexer.rs\"]}}}\n")
+        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":\"explicit-5\",\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"Fix off-by-one bug in lexer\",\"explicit_model\":\"claude-opus-5-6\"}}}\n")
+        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_spin_check\",\"arguments\":{\"from_alerts_dir\":true}}}\n")
+        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_quota\",\"arguments\":{\"window_hours\":5,\"weekly_days\":7}}}\n")
+        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"unknown/method\"}\n")
+        std.sys.Stdio.Capture.feed_text(bytes_to_str(reqs))
+
+        let rc_mcp = dispatch_cli([
+            "mcp",
+            "--stats", "/tmp/mcp_stats.json",
+            "--alerts-dir", "/mcp_alerts",
+            "--claude-dir", "/claude",
+            "--codex-dir", "/codex",
+        ])
+        assert rc_mcp == 0u8
+
+        let stdout = std.sys.Stdio.Capture.stdout_text()?
+        let lines: Vec<str> = Vec.new<str>()
+        for l in stdout.lines() {
+            let t = l.trim()
+            if t.len() > 0u64 { lines.push(t) }
+        }
+        // 9 inputs minus 1 notification = 8 responses!
+        assert lines.len() == 8u64
+
+        // Response 0 (id=1): initialize
+        assert lines[0u64].contains("\"protocolVersion\":\"2024-11-05\"")
+        assert lines[0u64].contains("\"name\":\"broute\"")
+
+        // Response 1 (id=2): ping
+        assert lines[1u64].contains("\"id\":2")
+        assert lines[1u64].contains("\"result\":{}")
+
+        // Response 2 (id=3): tools/list exposes all 3 tools
+        assert lines[2u64].contains("broute_pick")
+        assert lines[2u64].contains("broute_spin_check")
+        assert lines[2u64].contains("broute_quota")
+
+        // Response 3 (id=4): broute_pick advisory
+        let pick_txt = extract_mcp_tool_text(lines[3u64])?
+        let pick_dec = std.json.decode<McpPickPayload>(pick_txt)?
+        assert !pick_dec.disabled
+        assert pick_dec.advisory_only
+        assert !pick_dec.overridden
+        assert pick_dec.bucket == "tight_fix"
+        assert pick_dec.model.len() > 0u64
+
+        // Response 4 (id="explicit-5"): NEVER overrides explicit user model choice!
+        assert lines[4u64].contains("\"id\":\"explicit-5\"")
+        let exp_txt = extract_mcp_tool_text(lines[4u64])?
+        let exp_dec = std.json.decode<McpPickPayload>(exp_txt)?
+        assert exp_dec.model == "claude-opus-5-6"
+        assert exp_dec.explicit_model == "claude-opus-5-6"
+        assert !exp_dec.overridden
+        assert exp_dec.advisory_only
+
+        // Response 5 (id=6): broute_spin_check from_alerts_dir
+        let spin_txt = extract_mcp_tool_text(lines[5u64])?
+        let spin_dec = std.json.decode<McpWatchAlertsPayload>(spin_txt)?
+        assert !spin_dec.disabled
+        assert spin_dec.source == "alerts_dir"
+        assert spin_dec.alerts_count == 1u64
+        assert spin_dec.alerts[0u64].kind == "REPEATED_TOOL_ERROR"
+
+        // Response 6 (id=7): broute_quota
+        let q_txt = extract_mcp_tool_text(lines[6u64])?
+        let q_dec = std.json.decode<QuotaReport>(q_txt)?
+        assert q_dec.files_scanned == 6u64
+        assert q_dec.entries.len() >= 1u64
+
+        // Response 7 (id=8): unknown method error -32601
+        assert lines[7u64].contains("-32601")
+
+        // Now verify BROUTE_OFF=1 cleanly disables all 3 MCP tools!
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Env.Test.set("BROUTE_OFF", "1")
+        let off_reqs = std.bytes.Bytes.with_capacity(1024u64)
+        off_reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"Fix bug\"}}}\n")
+        off_reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_spin_check\",\"arguments\":{}}}\n")
+        off_reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_quota\",\"arguments\":{}}}\n")
+        std.sys.Stdio.Capture.feed_text(bytes_to_str(off_reqs))
+
+        let rc_off = dispatch_cli([
+            "mcp",
+            "--stats", "/tmp/mcp_stats.json",
+            "--claude-dir", "/claude",
+            "--codex-dir", "/codex",
+        ])
+        assert rc_off == 0u8
+        let off_out = std.sys.Stdio.Capture.stdout_text()?
+        let off_lines: Vec<str> = Vec.new<str>()
+        for l in off_out.lines() {
+            let t = l.trim()
+            if t.len() > 0u64 { off_lines.push(t) }
+        }
+        assert off_lines.len() == 3u64
+
+        let off_pick = std.json.decode<McpPickPayload>(extract_mcp_tool_text(off_lines[0u64])?)?
+        assert off_pick.disabled
+        assert off_pick.reason.contains("BROUTE_OFF")
+
+        let off_spin = std.json.decode<McpDisabledPayload>(extract_mcp_tool_text(off_lines[1u64])?)?
+        assert off_spin.disabled
+        assert off_spin.reason.contains("BROUTE_OFF")
+
+        let off_quota = std.json.decode<McpDisabledPayload>(extract_mcp_tool_text(off_lines[2u64])?)?
+        assert off_quota.disabled
+        assert off_quota.reason.contains("BROUTE_OFF")
+    }
+}

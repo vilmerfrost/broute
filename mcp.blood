@@ -1,0 +1,405 @@
+namespace broute
+
+// Thin advisory MCP server over stdio JSON-RPC 2.0 (`broute mcp`).
+// Exposes `broute_pick`, `broute_spin_check`, and `broute_quota`.
+// Honors BROUTE_OFF=1 and never overrides explicit user model choices.
+
+pub struct McpConfig {
+    pub stats_path: str,
+    pub alerts_dir: str,
+    pub claude_dir: str,
+    pub codex_dir: str,
+    pub policy_path: str,
+}
+
+@derive(std.Eq, std.Json)
+pub struct McpDisabledPayload {
+    pub disabled: bool,
+    pub reason: str,
+}
+
+@derive(std.Eq, std.Json)
+pub struct McpPickPayload {
+    pub disabled: bool,
+    pub advisory_only: bool,
+    pub overridden: bool,
+    pub explicit_model: str,
+    pub model: str,
+    pub recommended_model: str,
+    pub bucket: str,
+    pub fallbacks: Vec<str>,
+    pub reason: str,
+    pub latency_us: u64,
+    pub candidates: Vec<PickCandidate>,
+}
+
+@derive(std.Eq, std.Json)
+pub struct McpWatchAlertsPayload {
+    pub disabled: bool,
+    pub source: str,
+    pub alerts_count: u64,
+    pub alerts: Vec<WatchAlert>,
+}
+
+priv fn mcp_jsonrpc_ok(id_raw: [u8], result_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(result_json.len() + 64u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_bytes(id_raw)
+    out.push_str(",\"result\":")
+    out.push_str(result_json)
+    out.push_byte(125u8)
+    bytes_to_str(out)
+}
+
+priv fn mcp_jsonrpc_err(id_raw: [u8], code: i64, msg: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_bytes(id_raw)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push_str(",\"message\":")
+    out.push_str(std.json.encode(msg))
+    out.push_str("}}")
+    bytes_to_str(out)
+}
+
+priv fn mcp_tool_result(id_raw: [u8], payload_json: str, is_error: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(payload_json.len() + 128u64)
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    out.push_str(std.json.encode(payload_json))
+    out.push_str("}],\"isError\":")
+    out.push_str(if is_error { "true" } else { "false" })
+    out.push_byte(125u8)
+    mcp_jsonrpc_ok(id_raw, bytes_to_str(out))
+}
+
+priv fn mcp_initialize_result() -> str {
+    let ver = std.json.encode(VERSION)
+    "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"broute\",\"version\":${ver}}}"
+}
+
+priv fn mcp_tools_list_result() -> str {
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("{\"tools\":[")
+    b.push_str("{\"name\":\"broute_pick\",\"description\":\"Advisory qualification-before-quota model picker. Honors BROUTE_OFF=1 and never overrides explicit user model choices.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"description\":\"Task description to classify and route\"},\"files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional target file paths\"},\"explicit_model\":{\"type\":\"string\",\"description\":\"If user explicitly chose a model, preserved without override\"},\"live_quota\":{\"type\":\"boolean\",\"description\":\"Scan live local transcripts for 5h/7d quota pressure before picking\"},\"quota_json\":{\"type\":\"string\",\"description\":\"Optional path to quota snapshot JSON\"}},\"required\":[\"task\"]}},")
+    b.push_str("{\"name\":\"broute_spin_check\",\"description\":\"Detect spinning/stuck local agent sessions (REPEATED_TOOL_ERROR, ZERO_EDIT_BURN, TEST_THRASH) or read watch alerts. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"hours\":{\"type\":\"integer\",\"description\":\"Rolling lookback hours (default 24)\"},\"session\":{\"type\":\"string\",\"description\":\"Optional single session JSONL path\"},\"from_alerts_dir\":{\"type\":\"boolean\",\"description\":\"Read compact alerts from configured --alerts-dir\"}}}},")
+    b.push_str("{\"name\":\"broute_quota\",\"description\":\"Read-only empirical 5h/7d quota headroom and 429 cooldown pressure scanner across local Claude and Codex transcripts. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"window_hours\":{\"type\":\"integer\",\"description\":\"Short rolling window in hours (default 5)\"},\"weekly_days\":{\"type\":\"integer\",\"description\":\"Weekly rolling window in days (default 7)\"}}}}")
+    b.push_str("]}")
+    bytes_to_str(b)
+}
+
+priv fn handle_tool_pick(
+    cfg: McpConfig,
+    report_opt: Option<LearnReport>,
+    policy_opt: Option<PolicyConfig>,
+    args_opt: Option<std.json.Cursor>,
+    id_raw: [u8],
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+    let task: str = ""
+    let explicit_model: str = ""
+    let live_quota: bool = false
+    let quota_json_path: str = ""
+    let files: Vec<str> = Vec.new<str>()
+
+    if args_opt is .Some(args) {
+        if args.kind()? is .Object {
+            if args.opt_str("task")? is .Some(t) { task = t }
+            if args.opt_str("explicit_model")? is .Some(em) { explicit_model = em.trim() }
+            live_quota = args.bool_or("live_quota", false)?
+            if args.opt_str("quota_json")? is .Some(qp) { quota_json_path = qp }
+            if args.opt_field("files")? is .Some(fc_raw) {
+                if fc_raw.kind()? is .Array {
+                    let fc = fc_raw
+                    while fc.next_elem()? is .Some(el) {
+                        if el.kind()? is .Str {
+                            files.push(el.as_str()?)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if is_broute_off() {
+        let payload = McpPickPayload {
+            disabled: true,
+            advisory_only: true,
+            overridden: false,
+            explicit_model: explicit_model.clone(),
+            model: explicit_model,
+            recommended_model: "",
+            bucket: "",
+            fallbacks: Vec.new<str>(),
+            reason: "routing disabled via BROUTE_OFF=1",
+            latency_us: 0u64,
+            candidates: Vec.new<PickCandidate>(),
+        }
+        return mcp_tool_result(id_raw, std.json.encode(payload), false)
+    }
+
+    if task.len() == 0u64 {
+        return mcp_jsonrpc_err(id_raw, -32602i64, "broute_pick requires non-empty 'task' string")
+    }
+
+    let quota_opt: Option<QuotaSnapshot> = if quota_json_path.len() > 0u64 {
+        try {
+            .Some(load_quota_snapshot(quota_json_path)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None
+        }
+    } else if live_quota {
+        let qrep = run_quota(cfg.claude_dir, cfg.codex_dir, 5u64, 7u64)
+        .Some(quota_snapshot_from_report(qrep))
+    } else {
+        .None
+    }
+
+    let picked = pick_model(report_opt, task, files, quota_opt, policy_opt)
+    let eff_model: str = if explicit_model.len() > 0u64 {
+        explicit_model.clone()
+    } else {
+        picked.model.clone()
+    }
+    let eff_reason: str = if explicit_model.len() > 0u64 {
+        "explicit user model '${explicit_model}' preserved (advisory only); broute recommends ${picked.model} (${picked.reason})"
+    } else {
+        picked.reason
+    }
+
+    let payload = McpPickPayload {
+        disabled: false,
+        advisory_only: true,
+        overridden: false,
+        explicit_model: explicit_model,
+        model: eff_model,
+        recommended_model: picked.model,
+        bucket: picked.bucket,
+        fallbacks: picked.fallbacks,
+        reason: eff_reason,
+        latency_us: picked.latency_us,
+        candidates: picked.candidates,
+    }
+    mcp_tool_result(id_raw, std.json.encode(payload), false)
+}
+
+priv fn handle_tool_spin_check(
+    cfg: McpConfig,
+    args_opt: Option<std.json.Cursor>,
+    id_raw: [u8],
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+    if is_broute_off() {
+        let payload = McpDisabledPayload {
+            disabled: true,
+            reason: "routing disabled via BROUTE_OFF=1",
+        }
+        return mcp_tool_result(id_raw, std.json.encode(payload), false)
+    }
+
+    let hours: u64 = 24u64
+    let session: str = ""
+    let from_alerts_dir: bool = false
+
+    if args_opt is .Some(args) {
+        if args.kind()? is .Object {
+            hours = args.u64_or("hours", 24u64)?
+            if args.opt_str("session")? is .Some(s) { session = s }
+            from_alerts_dir = args.bool_or("from_alerts_dir", false)?
+        }
+    }
+
+    if from_alerts_dir && cfg.alerts_dir.len() > 0u64 {
+        let alerts = read_alerts_from_dir(cfg.alerts_dir)
+        let payload = McpWatchAlertsPayload {
+            disabled: false,
+            source: "alerts_dir",
+            alerts_count: alerts.len(),
+            alerts: alerts,
+        }
+        return mcp_tool_result(id_raw, std.json.encode(payload), false)
+    }
+
+    let rep = run_spin_check(cfg.claude_dir, cfg.codex_dir, hours, session)
+    mcp_tool_result(id_raw, std.json.encode(rep), false)
+}
+
+priv fn handle_tool_quota(
+    cfg: McpConfig,
+    args_opt: Option<std.json.Cursor>,
+    id_raw: [u8],
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+    if is_broute_off() {
+        let payload = McpDisabledPayload {
+            disabled: true,
+            reason: "routing disabled via BROUTE_OFF=1",
+        }
+        return mcp_tool_result(id_raw, std.json.encode(payload), false)
+    }
+
+    let window_hours: u64 = 5u64
+    let weekly_days: u64 = 7u64
+    if args_opt is .Some(args) {
+        if args.kind()? is .Object {
+            window_hours = args.u64_or("window_hours", 5u64)?
+            weekly_days = args.u64_or("weekly_days", 7u64)?
+        }
+    }
+
+    let rep = run_quota(cfg.claude_dir, cfg.codex_dir, window_hours, weekly_days)
+    mcp_tool_result(id_raw, std.json.encode(rep), false)
+}
+
+pub fn handle_mcp_request(
+    cfg: McpConfig,
+    report_opt: Option<LearnReport>,
+    policy_opt: Option<PolicyConfig>,
+    line: [u8],
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    try {
+        let cur = std.json.Cursor.new(line)
+        if !(cur.kind()? is .Object) {
+            return .Some(mcp_jsonrpc_err("null", -32600i64, "Invalid Request"))
+        }
+
+        let has_id: bool = false
+        let id_raw: [u8] = "null"
+        if cur.opt_field("id")? is .Some(id_cur) {
+            has_id = true
+            id_raw = id_cur.raw()?
+        }
+
+        let method: [u8] = match cur.opt_str_raw("method")? {
+            .Some(m) => m,
+            .None => "",
+        }
+        if method.len() == 0u64 {
+            if !has_id { return .None }
+            return .Some(mcp_jsonrpc_err(id_raw, -32600i64, "Missing method"))
+        }
+
+        // JSON-RPC 2.0 notifications carry no id and expect no response.
+        if !has_id || bytes_starts_with(method, "notifications/") {
+            return .None
+        }
+
+        if bytes_eq(method, "initialize") {
+            return .Some(mcp_jsonrpc_ok(id_raw, mcp_initialize_result()))
+        }
+        if bytes_eq(method, "ping") {
+            return .Some(mcp_jsonrpc_ok(id_raw, "{}"))
+        }
+        if bytes_eq(method, "tools/list") {
+            return .Some(mcp_jsonrpc_ok(id_raw, mcp_tools_list_result()))
+        }
+        if bytes_eq(method, "tools/call") {
+            let params_opt = cur.opt_field("params")?
+            if params_opt is .Some(params) {
+                if !(params.kind()? is .Object) {
+                    return .Some(mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params"))
+                }
+                let tname: [u8] = match params.opt_str_raw("name")? {
+                    .Some(n) => n,
+                    .None => "",
+                }
+                let args_opt = params.opt_field("arguments")?
+                if bytes_eq(tname, "broute_pick") {
+                    return .Some(handle_tool_pick(cfg, report_opt, policy_opt, args_opt, id_raw)?)
+                }
+                if bytes_eq(tname, "broute_spin_check") {
+                    return .Some(handle_tool_spin_check(cfg, args_opt, id_raw)?)
+                }
+                if bytes_eq(tname, "broute_quota") {
+                    return .Some(handle_tool_quota(cfg, args_opt, id_raw)?)
+                }
+                return .Some(mcp_jsonrpc_err(id_raw, -32602i64, "Unknown tool"))
+            }
+            return .Some(mcp_jsonrpc_err(id_raw, -32602i64, "Missing params"))
+        }
+
+        .Some(mcp_jsonrpc_err(id_raw, -32601i64, "Method not found"))
+    } catch {
+        std.json.Bad { .. } => .Some(mcp_jsonrpc_err("null", -32700i64, "Parse error"))
+    }
+}
+
+pub fn run_mcp_server(cfg: McpConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let report_opt: Option<LearnReport> = if cfg.stats_path.len() > 0u64 {
+        try {
+            .Some(load_learn_report(cfg.stats_path)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("broute mcp: warning: could not load --stats ${cfg.stats_path}; using defaults")
+                .None
+            }
+        }
+    } else {
+        .None
+    }
+
+    let policy_opt: Option<PolicyConfig> = if cfg.policy_path.len() > 0u64 {
+        try {
+            .Some(load_policy_config(cfg.policy_path)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("broute mcp: warning: could not load --policy ${cfg.policy_path}; using defaults")
+                .None
+            }
+        }
+    } else {
+        .None
+    }
+
+    let in_buf = std.bytes.Bytes.with_capacity(65536u64)
+
+    loop {
+        let n: u64 = try {
+            std.sys.Stdio.read_in(mut in_buf)?
+        } catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+
+        let pos: u64 = 0u64
+        let blen: u64 = in_buf.len()
+        while pos < blen {
+            let nl: u64 = std.bytes.find_byte(in_buf.view_of(), pos, blen, 10u8)
+            if nl >= blen { break }
+            let end: u64 = if nl > pos && in_buf.view_of()[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+            if end > pos {
+                if handle_mcp_request(cfg, report_opt, policy_opt, in_buf.view_of()[pos..end]) is .Some(resp) {
+                    let line_out = "${resp}\n"
+                    let ok: bool = try {
+                        std.sys.Stdio.write_out(line_out)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if !ok { return 1u8 }
+                }
+            }
+            pos = nl + 1u64
+        }
+
+        if pos > 0u64 {
+            in_buf.consume(pos)
+        }
+
+        if n == 0u64 {
+            if in_buf.len() > 0u64 {
+                let end: u64 = in_buf.len()
+                if end > 0u64 && in_buf.view_of()[end - 1u64] == 13u8 { end = end - 1u64 }
+                if end > 0u64 {
+                    if handle_mcp_request(cfg, report_opt, policy_opt, in_buf.view_of()[0..end]) is .Some(resp) {
+                        let line_out = "${resp}\n"
+                        try {
+                            std.sys.Stdio.write_out(line_out)?
+                        } catch {
+                            std.sys.IoError { .. } => return 1u8
+                        }
+                    }
+                }
+            }
+            break
+        }
+    }
+
+    0u8
+}

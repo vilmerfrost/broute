@@ -8,6 +8,7 @@ pub const MAX_LINE_BYTES: u64 = 4194304u64
 pub const ZERO_EDIT_BURN_THRESHOLD: u64 = 40000u64
 pub const REPEATED_ERROR_THRESHOLD: u64 = 4u64
 pub const TEST_THRASH_THRESHOLD: u64 = 3u64
+pub const COOLDOWN_WINDOW_SECS: i64 = 900i64
 
 @derive(std.Eq, std.Hash, std.Show, Copy)
 pub enum Provider {
@@ -126,13 +127,68 @@ pub struct SpinReport {
 @derive(std.Eq, std.Json)
 pub struct QuotaEntry {
     pub model: str,
+    pub provider: str = "",
     pub headroom_pct: f64,
     pub recent_429: u64 = 0u64,
+    pub cooldown_active: bool = false,
+    pub tokens_5h: u64 = 0u64,
+    pub tokens_7d: u64 = 0u64,
+    pub active_sessions_5h: u64 = 0u64,
+    pub sessions_7d: u64 = 0u64,
+    pub context_limit_hits: u64 = 0u64,
+    pub last_429_at: str = "",
+    pub last_context_limit_at: str = "",
 }
 
 @derive(std.Eq, std.Json)
 pub struct QuotaSnapshot {
     pub entries: Vec<QuotaEntry>,
+}
+
+@derive(std.Eq, std.Json)
+pub struct QuotaReport {
+    pub version: str,
+    pub window_hours: u64,
+    pub weekly_days: u64,
+    pub generated_at: str,
+    pub files_scanned: u64,
+    pub bytes_scanned: u64,
+    pub elapsed_ms: f64,
+    pub entries: Vec<QuotaEntry>,
+}
+
+@derive(std.Eq, std.Json)
+pub struct WatchAlert {
+    pub timestamp: str,
+    pub kind: str,
+    pub provider: str,
+    pub model: str,
+    pub bucket: str,
+    pub session_tag: str,
+    pub metric: u64,
+    pub tool: str,
+    pub diagnosis: str,
+    pub suggested_fallback: str,
+}
+
+@derive(std.Eq, std.Json)
+pub struct WatchCycleReport {
+    pub cycle: u64,
+    pub files_tracked: u64,
+    pub files_updated: u64,
+    pub bytes_read: u64,
+    pub elapsed_ms: f64,
+    pub alerts: Vec<WatchAlert>,
+}
+
+@derive(std.Eq, std.Json)
+pub struct WatchReport {
+    pub cycles_run: u64,
+    pub files_tracked: u64,
+    pub total_bytes_read: u64,
+    pub total_alerts: u64,
+    pub elapsed_ms: f64,
+    pub alerts: Vec<WatchAlert>,
 }
 
 @derive(std.Eq, std.Json)
@@ -153,6 +209,7 @@ pub struct PickCandidate {
     pub win_rate: f64,
     pub quota_headroom_pct: f64,
     pub recent_429: u64,
+    pub cooldown_active: bool = false,
     pub sessions: u64,
 }
 
@@ -411,4 +468,88 @@ pub fn is_broute_off() -> bool needs { std.sys.Env } {
         return t == "1" || t == "true" || t == "TRUE" || t == "yes" || t == "YES"
     }
     false
+}
+
+priv fn parse_ascii_digits(data: [u8], start: u64, count: u64) -> Option<i64> {
+    if start + count > data.len() { return .None }
+    let acc: i64 = 0i64
+    let i: u64 = 0u64
+    while i < count {
+        let b: u8 = data[start + i]
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10i64 + (b - 48u8).to_i64()
+        i = i + 1u64
+    }
+    .Some(acc)
+}
+
+// Fast zero-allocation RFC 3339 timestamp parser returning Unix nanoseconds.
+pub fn parse_rfc3339_ns_bytes(raw: [u8]) -> Option<i64> {
+    let n: u64 = raw.len()
+    if n < 19u64 { return .None }
+    if raw[4u64] != 45u8 || raw[7u64] != 45u8 || raw[13u64] != 58u8 || raw[16u64] != 58u8 {
+        return .None
+    }
+    let sep: u8 = raw[10u64]
+    if sep != 84u8 && sep != 116u8 && sep != 32u8 {
+        return .None
+    }
+    let year: i64 = match parse_ascii_digits(raw, 0u64, 4u64) { .Some(v) => v, .None => return .None }
+    let month: i64 = match parse_ascii_digits(raw, 5u64, 2u64) { .Some(v) => v, .None => return .None }
+    let day: i64 = match parse_ascii_digits(raw, 8u64, 2u64) { .Some(v) => v, .None => return .None }
+    let hour: i64 = match parse_ascii_digits(raw, 11u64, 2u64) { .Some(v) => v, .None => return .None }
+    let minute: i64 = match parse_ascii_digits(raw, 14u64, 2u64) { .Some(v) => v, .None => return .None }
+    let second: i64 = match parse_ascii_digits(raw, 17u64, 2u64) { .Some(v) => v, .None => return .None }
+
+    if year < 1970i64 || year > 2200i64 || month < 1i64 || month > 12i64 || day < 1i64 || day > 31i64 {
+        return .None
+    }
+    if hour > 23i64 || minute > 59i64 || second > 60i64 {
+        return .None
+    }
+
+    let pos: u64 = 19u64
+    let frac_ns: i64 = 0i64
+    if pos < n && raw[pos] == 46u8 {
+        pos = pos + 1u64
+        let scale: i64 = 100000000i64
+        while pos < n && raw[pos] >= 48u8 && raw[pos] <= 57u8 {
+            if scale > 0i64 {
+                frac_ns = frac_ns + (raw[pos] - 48u8).to_i64() * scale
+                scale = scale / 10i64
+            }
+            pos = pos + 1u64
+        }
+    }
+
+    let tz_offset_sec: i64 = 0i64
+    if pos < n {
+        let tz: u8 = raw[pos]
+        if tz == 90u8 || tz == 122u8 {
+            tz_offset_sec = 0i64
+        } else if tz == 43u8 || tz == 45u8 {
+            let sign: i64 = if tz == 43u8 { 1i64 } else { -1i64 }
+            let tzh: i64 = match parse_ascii_digits(raw, pos + 1u64, 2u64) { .Some(v) => v, .None => return .None }
+            let tzm_pos: u64 = if pos + 3u64 < n && raw[pos + 3u64] == 58u8 { pos + 4u64 } else { pos + 3u64 }
+            let tzm: i64 = match parse_ascii_digits(raw, tzm_pos, 2u64) { .Some(v) => v, .None => 0i64 }
+            tz_offset_sec = sign * (tzh * 3600i64 + tzm * 60i64)
+        }
+    }
+
+    // Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+    let yr: i64 = if month <= 2i64 { year - 1i64 } else { year }
+    let era: i64 = if yr >= 0i64 { yr / 400i64 } else { (yr - 399i64) / 400i64 }
+    let yoe: i64 = yr - era * 400i64
+    let m_adj: i64 = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy: i64 = (153i64 * m_adj + 2i64) / 5i64 + day - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days: i64 = era * 146097i64 + doe - 719468i64
+
+    let secs: i64 = days * 86400i64 + hour * 3600i64 + minute * 60i64 + second - tz_offset_sec
+    .Some(secs * 1000000000i64 + frac_ns)
+}
+
+pub fn format_ns_rfc3339(ns: i64) -> str {
+    if ns <= 0i64 { return "" }
+    std.time.format_rfc3339(std.time.Timestamp { ns: ns })
 }

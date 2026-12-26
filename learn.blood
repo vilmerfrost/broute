@@ -3,7 +3,7 @@ namespace broute
 // Streaming read-only transcript miner for Claude and Codex JSONL logs.
 // Uses a reusable 256 KB buffer + zero-copy std.json.Cursor with fast byte pre-filtering.
 
-priv struct PendingTool {
+pub struct PendingTool {
     pub tool_sig: u64,
     pub tool_label: str,
     pub is_test: bool,
@@ -11,7 +11,7 @@ priv struct PendingTool {
     pub test_label: str,
 }
 
-priv struct SessionState {
+pub struct SessionState {
     pub provider: Provider,
     pub model_counts: Map<str, u64>,
     pub primary_model: str,
@@ -63,7 +63,7 @@ priv struct SessionState {
     pub malformed_lines: u64,
 }
 
-priv fn new_session_state(provider: Provider) -> SessionState {
+pub fn new_session_state(provider: Provider) -> SessionState {
     SessionState {
         provider: provider,
         model_counts: Map.new<str, u64>(),
@@ -529,7 +529,7 @@ priv fn is_codex_output_error(out: [u8]) -> bool {
 }
 
 // Fast check to skip known high-volume non-signal Claude/Codex lines before JSON parsing.
-priv fn should_skip_line_fast(line: [u8]) -> bool {
+pub fn should_skip_line_fast(line: [u8]) -> bool {
     let n: u64 = line.len()
     if n < 10u64 { return true }
     if bytes_starts_with(line, "{\"type\":\"api-request") { return true }
@@ -794,8 +794,17 @@ priv fn parse_codex_payload(mut st: SessionState, top_type: [u8], payload: std.j
             }
             if payload.opt_field("rate_limits")? is .Some(rl_cur) {
                 if rl_cur.kind()? is .Object {
-                    if rl_cur.opt_field("rate_limit_reached_type")? is .Some(_r) {
-                        st.rate_limit_hits = st.rate_limit_hits + 1u64
+                    if rl_cur.opt_field("rate_limit_reached_type")? is .Some(r_cur) {
+                        let rk = r_cur.kind()?
+                        if !(rk is .Null) {
+                            if rk is .Str {
+                                if r_cur.as_str_raw()?.len() > 0u64 {
+                                    st.rate_limit_hits = st.rate_limit_hits + 1u64
+                                }
+                            } else {
+                                st.rate_limit_hits = st.rate_limit_hits + 1u64
+                            }
+                        }
                     }
                 }
             }
@@ -902,7 +911,7 @@ priv fn parse_codex_payload(mut st: SessionState, top_type: [u8], payload: std.j
     }
 }
 
-priv fn process_jsonl_line(mut st: SessionState, line: [u8]) {
+pub fn process_jsonl_line(mut st: SessionState, line: [u8]) {
     if should_skip_line_fast(line) { return }
     try {
         let cur = std.json.Cursor.new(line)
@@ -984,7 +993,7 @@ priv fn process_jsonl_line(mut st: SessionState, line: [u8]) {
     }
 }
 
-priv fn classify_session_bucket(st: SessionState) -> TaskBucket {
+pub fn classify_session_bucket(st: SessionState) -> TaskBucket {
     let edited: u64 = st.edited_files.len()
 
     // 1. Blood package work (strong signal from .blood edits, blood CLI commands, or non-coord Blood impl prompt).
@@ -1032,13 +1041,9 @@ priv fn classify_session_bucket(st: SessionState) -> TaskBucket {
     TaskBucket.ReviewAudit
 }
 
-priv fn finalize_session(move st: SessionState) -> SessionSummary {
-    let total_in: u64 = if st.codex_max_input > st.input_tokens { st.codex_max_input } else { st.input_tokens }
+pub fn evaluate_zero_edit_burn(st: SessionState) -> Option<u64> {
     let total_out: u64 = if st.codex_max_output > st.output_tokens { st.codex_max_output } else { st.output_tokens }
     let bucket = classify_session_bucket(st)
-
-    // Evaluate Signature 2: ZERO_EDIT_BURN on implementation sessions with 0 edits.
-    // Coordinator/orchestrator sessions legitimately delegate edits to workers and are excluded.
     let is_impl_session: bool = st.coord_ops == 0u64
         && !st.prompt_review
         && ((bucket is TaskBucket.MultiFileImpl)
@@ -1048,8 +1053,25 @@ priv fn finalize_session(move st: SessionState) -> SessionSummary {
     let est_tool_tokens: u64 = st.tool_result_bytes_before_edit / 4u64
     let burn_tokens: u64 = total_out + est_tool_tokens
     if is_impl_session && st.edited_files.len() == 0u64 && burn_tokens >= ZERO_EDIT_BURN_THRESHOLD {
-        st.zero_edit_fired = true
-        st.spin_count = st.spin_count + 1u64
+        return .Some(burn_tokens)
+    }
+    .None
+}
+
+priv fn finalize_session(move st: SessionState) -> SessionSummary {
+    let total_in: u64 = if st.codex_max_input > st.input_tokens { st.codex_max_input } else { st.input_tokens }
+    let total_out: u64 = if st.codex_max_output > st.output_tokens { st.codex_max_output } else { st.output_tokens }
+    let bucket = classify_session_bucket(st)
+
+    // Evaluate Signature 2: ZERO_EDIT_BURN on implementation sessions with 0 edits.
+    // Coordinator/orchestrator sessions legitimately delegate edits to workers and are excluded.
+    let burn_tokens: u64 = match evaluate_zero_edit_burn(st) {
+        .Some(bt) => {
+            st.zero_edit_fired = true
+            st.spin_count = st.spin_count + 1u64
+            bt
+        },
+        .None => 0u64,
     }
 
     // Collect crisp SpinHit records for spin-check.
@@ -1198,7 +1220,7 @@ pub fn collect_jsonl_files(
                     } catch {
                         std.sys.IoError { .. } => continue
                     }
-                    if cutoff_ns <= 0i64 || st_res.modified.ns >= cutoff_ns {
+                    if cutoff_ns <= 0i64 || st_res.modified.ns == 0i64 || st_res.modified.ns >= cutoff_ns {
                         out.push(FileEntry {
                             path: move full,
                             provider: provider,

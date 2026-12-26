@@ -1,19 +1,22 @@
 namespace broute
 
-// CLI entrypoint for broute: learn, spin-check, pick.
+// CLI entrypoint for broute: learn, spin-check, pick, quota, watch, mcp.
 
 pub fn version() -> str {
     VERSION
 }
 
 priv fn usage_text() -> str {
-    let b = std.bytes.Bytes.with_capacity(512u64)
+    let b = std.bytes.Bytes.with_capacity(768u64)
     let ver = version()
-    b.push_str("broute ${ver} — Blood multi-provider win-rate router & spin-loop detector\n\n")
+    b.push_str("broute ${ver} — Blood multi-provider win-rate router, quota estimator & spin watcher\n\n")
     b.push_str("Usage:\n")
     b.push_str("  broute learn [--claude-dir PATH] [--codex-dir PATH] [--days N] [--limit N] [--out PATH] [--json]\n")
     b.push_str("  broute spin-check [--claude-dir PATH] [--codex-dir PATH] [--hours N] [--session PATH] [--json]\n")
-    b.push_str("  broute pick [--stats PATH] --task \"...\" [--files f1,f2] [--quota-json PATH] [--policy PATH] [--json]\n")
+    b.push_str("  broute pick [--stats PATH] --task \"...\" [--files f1,f2] [--quota-json PATH] [--live-quota] [--policy PATH] [--json]\n")
+    b.push_str("  broute quota [--claude-dir PATH] [--codex-dir PATH] [--window-hours 5] [--weekly-days 7] [--out PATH] [--json]\n")
+    b.push_str("  broute watch [--claude-dir PATH] [--codex-dir PATH] [--alerts-dir PATH] [--interval-ms 1000] [--once] [--max-cycles N] [--json]\n")
+    b.push_str("  broute mcp [--stats PATH] [--alerts-dir PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH]\n")
     b.push_str("  broute --version | --help\n")
     bytes_to_str(b)
 }
@@ -194,6 +197,11 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     let task: str = ""
     let files_csv: str = ""
     let quota_path: str = ""
+    let live_quota: bool = false
+    let claude_dir: str = default_claude_dir()
+    let codex_dir: str = default_codex_dir()
+    let window_hours: u64 = 5u64
+    let weekly_days: u64 = 7u64
     let policy_path: str = ""
     let as_json: bool = false
 
@@ -204,6 +212,8 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             return write_stdout(usage_text())
         } else if a == "--json" {
             as_json = true
+        } else if a == "--live-quota" {
+            live_quota = true
         } else if take_opt_val(args, mut i, "--stats") is .Some(v) {
             stats_path = v
         } else if take_opt_val(args, mut i, "--task") is .Some(v) {
@@ -212,6 +222,24 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             files_csv = v
         } else if take_opt_val(args, mut i, "--quota-json") is .Some(v) {
             quota_path = v
+        } else if take_opt_val(args, mut i, "--claude-dir") is .Some(v) {
+            claude_dir = v
+        } else if take_opt_val(args, mut i, "--codex-dir") is .Some(v) {
+            codex_dir = v
+        } else if take_opt_val(args, mut i, "--window-hours") is .Some(v) {
+            window_hours = try { std.num.parse_u64(v)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    write_stderr("broute pick: invalid --window-hours value: ${v}")
+                    return 2u8
+                }
+            }
+        } else if take_opt_val(args, mut i, "--weekly-days") is .Some(v) {
+            weekly_days = try { std.num.parse_u64(v)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    write_stderr("broute pick: invalid --weekly-days value: ${v}")
+                    return 2u8
+                }
+            }
         } else if take_opt_val(args, mut i, "--policy") is .Some(v) {
             policy_path = v
         } else {
@@ -257,6 +285,9 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
                 return 1u8
             }
         }
+    } else if live_quota {
+        let qrep = run_quota(claude_dir, codex_dir, window_hours, weekly_days)
+        .Some(quota_snapshot_from_report(qrep))
     } else {
         .None
     }
@@ -288,6 +319,171 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     write_stdout(format_pick_result(res))
 }
 
+priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let claude_dir: str = default_claude_dir()
+    let codex_dir: str = default_codex_dir()
+    let window_hours: u64 = 5u64
+    let weekly_days: u64 = 7u64
+    let out_path: str = ""
+    let as_json: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            return write_stdout(usage_text())
+        } else if a == "--json" {
+            as_json = true
+        } else if take_opt_val(args, mut i, "--claude-dir") is .Some(v) {
+            claude_dir = v
+        } else if take_opt_val(args, mut i, "--codex-dir") is .Some(v) {
+            codex_dir = v
+        } else if take_opt_val(args, mut i, "--window-hours") is .Some(v) {
+            window_hours = try { std.num.parse_u64(v)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    write_stderr("broute quota: invalid --window-hours value: ${v}")
+                    return 2u8
+                }
+            }
+        } else if take_opt_val(args, mut i, "--weekly-days") is .Some(v) {
+            weekly_days = try { std.num.parse_u64(v)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    write_stderr("broute quota: invalid --weekly-days value: ${v}")
+                    return 2u8
+                }
+            }
+        } else if take_opt_val(args, mut i, "--out") is .Some(v) {
+            out_path = v
+        } else {
+            write_stderr("broute quota: unknown argument: ${a}")
+            return 2u8
+        }
+        i = i + 1u64
+    }
+
+    let rep = run_quota(claude_dir, codex_dir, window_hours, weekly_days)
+    let pretty: str = pretty_json(std.json.encode(rep))
+
+    if out_path.len() > 0u64 {
+        let out_with_nl = "${pretty}\n"
+        try {
+            let parent_opt: Option<str> = try {
+                .Some(std.path.parent(out_path)?)
+            } catch {
+                std.NotFound { .. } => .None
+            }
+            if parent_opt is .Some(dir) {
+                if dir.len() > 0u64 {
+                    std.sys.Fs.make_dir_all(dir)?
+                }
+            }
+            std.sys.Fs.write_atomic(out_path, out_with_nl)?
+        } catch {
+            e => {
+                write_stderr("broute quota: failed writing ${out_path}: ${e.kind.message()}")
+                return 1u8
+            }
+        }
+    }
+
+    if as_json {
+        return write_stdout("${pretty}\n")
+    }
+    write_stdout(format_quota_table(rep))
+}
+
+priv fn cmd_watch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let claude_dir: str = default_claude_dir()
+    let codex_dir: str = default_codex_dir()
+    let alerts_dir: str = ""
+    let interval_ms: u64 = 1000u64
+    let once: bool = false
+    let max_cycles: u64 = 0u64
+    let as_json: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            return write_stdout(usage_text())
+        } else if a == "--once" {
+            once = true
+        } else if a == "--json" {
+            as_json = true
+        } else if take_opt_val(args, mut i, "--claude-dir") is .Some(v) {
+            claude_dir = v
+        } else if take_opt_val(args, mut i, "--codex-dir") is .Some(v) {
+            codex_dir = v
+        } else if take_opt_val(args, mut i, "--alerts-dir") is .Some(v) {
+            alerts_dir = v
+        } else if take_opt_val(args, mut i, "--interval-ms") is .Some(v) {
+            interval_ms = try { std.num.parse_u64(v)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    write_stderr("broute watch: invalid --interval-ms value: ${v}")
+                    return 2u8
+                }
+            }
+        } else if take_opt_val(args, mut i, "--max-cycles") is .Some(v) {
+            max_cycles = try { std.num.parse_u64(v)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    write_stderr("broute watch: invalid --max-cycles value: ${v}")
+                    return 2u8
+                }
+            }
+        } else {
+            write_stderr("broute watch: unknown argument: ${a}")
+            return 2u8
+        }
+        i = i + 1u64
+    }
+
+    let rep = run_watch(claude_dir, codex_dir, alerts_dir, interval_ms, once, max_cycles)
+    if as_json {
+        let pretty: str = pretty_json(std.json.encode(rep))
+        return write_stdout("${pretty}\n")
+    }
+    write_stdout(format_watch_report(rep))
+}
+
+priv fn cmd_mcp(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let stats_path: str = ""
+    let alerts_dir: str = ""
+    let claude_dir: str = default_claude_dir()
+    let codex_dir: str = default_codex_dir()
+    let policy_path: str = ""
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            return write_stdout(usage_text())
+        } else if take_opt_val(args, mut i, "--stats") is .Some(v) {
+            stats_path = v
+        } else if take_opt_val(args, mut i, "--alerts-dir") is .Some(v) {
+            alerts_dir = v
+        } else if take_opt_val(args, mut i, "--claude-dir") is .Some(v) {
+            claude_dir = v
+        } else if take_opt_val(args, mut i, "--codex-dir") is .Some(v) {
+            codex_dir = v
+        } else if take_opt_val(args, mut i, "--policy") is .Some(v) {
+            policy_path = v
+        } else {
+            write_stderr("broute mcp: unknown argument: ${a}")
+            return 2u8
+        }
+        i = i + 1u64
+    }
+
+    let cfg = McpConfig {
+        stats_path: stats_path,
+        alerts_dir: alerts_dir,
+        claude_dir: claude_dir,
+        codex_dir: codex_dir,
+        policy_path: policy_path,
+    }
+    run_mcp_server(cfg)
+}
+
 pub fn dispatch_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if args.len() == 0u64 {
         return write_stdout(usage_text())
@@ -308,6 +504,15 @@ pub fn dispatch_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
     }
     if cmd == "pick" {
         return cmd_pick(args)
+    }
+    if cmd == "quota" {
+        return cmd_quota(args)
+    }
+    if cmd == "watch" {
+        return cmd_watch(args)
+    }
+    if cmd == "mcp" {
+        return cmd_mcp(args)
     }
     write_stderr("broute: unknown subcommand '${cmd}'\n${usage_text()}")
     2u8
