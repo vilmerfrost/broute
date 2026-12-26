@@ -1,0 +1,611 @@
+namespace broute
+
+// Strict latest-model supersession engine and TOML/JSON policy parser.
+// Hard invariant: once a newer version of a model family exists in the catalog,
+// policy, or history, older versions of that same family are marked superseded
+// and NEVER recommended, picked, or emitted as spin fallbacks.
+
+pub struct ModelFamilyVer {
+    pub valid: bool,
+    pub family: str,
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+}
+
+pub struct SupersessionIndex {
+    pub superseded_by: Map<str, str>,
+    pub allowed_models: Set<str>,
+    pub has_allowlist: bool,
+}
+
+pub fn empty_supersession_index() -> SupersessionIndex {
+    SupersessionIndex {
+        superseded_by: Map.new<str, str>(),
+        allowed_models: Set.new<str>(),
+        has_allowlist: false,
+    }
+}
+
+pub fn default_latest_catalog() -> Vec<str> {
+    [
+        "claude-opus-5-6",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "gpt-6.3-astra",
+        "gpt-6.1-sol",
+        "gemini-4-neon",
+        "muse-ember-1.1",
+    ]
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        let b: u8 = raw[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    bytes_to_str(out)
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] < 48u8 || raw[i] > 57u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn is_dotted_version(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() < 3u64 { return false }
+    let has_dot: bool = false
+    let prev_dot: bool = true
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == 46u8 {
+            if prev_dot { return false }
+            has_dot = true
+            prev_dot = true
+        } else if b >= 48u8 && b <= 57u8 {
+            prev_dot = false
+        } else {
+            return false
+        }
+        i = i + 1u64
+    }
+    has_dot && !prev_dot
+}
+
+priv fn is_date_stamp(s: str) -> bool {
+    if s.len() != 8u64 || !is_all_digits(s) { return false }
+    let v: u64 = try { std.num.parse_u64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+    v >= 20200101u64 && v <= 20991231u64
+}
+
+priv fn parse_u64_safe(s: str) -> u64 {
+    try { std.num.parse_u64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+}
+
+// Strip effort/reasoning suffixes (e.g. "gemini-4-neon-high" -> "gemini-4-neon")
+// and optional 8-digit release date stamps (e.g. "claude-opus-5-5-20260501" -> "claude-opus-5-5").
+pub fn base_model_name(model: str) -> str {
+    let low = ascii_lower_str(model.trim())
+    let parts = low.split("-")
+    let end: u64 = parts.len()
+    while end > 1u64 {
+        let last = parts[end - 1u64]
+        if last == "xhigh"
+            || last == "high"
+            || last == "medium"
+            || last == "low"
+            || last == "minimal"
+            || last == "thinking"
+            || is_date_stamp(last)
+        {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    if end == parts.len() {
+        return low
+    }
+    let kept: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < end {
+        kept.push(parts[i].clone())
+        i = i + 1u64
+    }
+    std.text.join(kept, "-")
+}
+
+// Extract normalized family key + (major, minor, patch) version.
+// Distinct tiers stay separate:
+//   "claude-opus-5-6"   -> family="claude-opus",   ver=(5, 6, 0)
+//   "claude-opus-5-5"   -> family="claude-opus",   ver=(5, 5, 0)
+//   "claude-sonnet-5-5" -> family="claude-sonnet", ver=(5, 5, 0)
+//   "gpt-6.3-astra"     -> family="gpt-astra",     ver=(6, 3, 0)
+//   "gpt-6.1-sol"       -> family="gpt-sol",       ver=(6, 1, 0)
+//   "gemini-4-neon"     -> family="gemini-neon",   ver=(4, 0, 0)
+//   "muse-ember-1.1"    -> family="muse-ember",    ver=(1, 1, 0)
+pub fn parse_model_family_version(model: str) -> ModelFamilyVer {
+    let base = base_model_name(model)
+    if base.len() == 0u64 || base == "unknown" || base == "<synthetic>" {
+        return ModelFamilyVer { valid: false, family: "", major: 0u64, minor: 0u64, patch: 0u64 }
+    }
+    let parts = base.split("-")
+    if parts.len() < 2u64 {
+        return ModelFamilyVer { valid: false, family: "", major: 0u64, minor: 0u64, patch: 0u64 }
+    }
+
+    // Pass 1: check for a dotted semver token (e.g. "6.3", "1.1", "2.5").
+    let dot_idx: u64 = parts.len()
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if is_dotted_version(parts[i]) {
+            dot_idx = i
+            break
+        }
+        i = i + 1u64
+    }
+    if dot_idx < parts.len() {
+        let segs = parts[dot_idx].split(".")
+        let maj: u64 = if segs.len() >= 1u64 { parse_u64_safe(segs[0u64]) } else { 0u64 }
+        let min: u64 = if segs.len() >= 2u64 { parse_u64_safe(segs[1u64]) } else { 0u64 }
+        let pat: u64 = if segs.len() >= 3u64 { parse_u64_safe(segs[2u64]) } else { 0u64 }
+        let fam_parts: Vec<str> = Vec.new<str>()
+        let j: u64 = 0u64
+        while j < parts.len() {
+            if j != dot_idx && parts[j].len() > 0u64 {
+                fam_parts.push(parts[j].clone())
+            }
+            j = j + 1u64
+        }
+        if fam_parts.len() == 0u64 {
+            return ModelFamilyVer { valid: false, family: "", major: 0u64, minor: 0u64, patch: 0u64 }
+        }
+        return ModelFamilyVer {
+            valid: true,
+            family: std.text.join(fam_parts, "-"),
+            major: maj,
+            minor: min,
+            patch: pat,
+        }
+    }
+
+    // Pass 2: find first run of 1..3 purely numeric tokens (e.g. "5-6" in claude-opus-5-6 or "4" in gemini-4-neon).
+    let num_start: u64 = parts.len()
+    let k: u64 = 0u64
+    while k < parts.len() {
+        if is_all_digits(parts[k]) {
+            num_start = k
+            break
+        }
+        k = k + 1u64
+    }
+    if num_start >= parts.len() {
+        return ModelFamilyVer { valid: false, family: "", major: 0u64, minor: 0u64, patch: 0u64 }
+    }
+
+    let num_end: u64 = num_start
+    while num_end < parts.len() && (num_end - num_start) < 3u64 && is_all_digits(parts[num_end]) {
+        num_end = num_end + 1u64
+    }
+    let maj: u64 = parse_u64_safe(parts[num_start])
+    let min: u64 = if num_end > num_start + 1u64 { parse_u64_safe(parts[num_start + 1u64]) } else { 0u64 }
+    let pat: u64 = if num_end > num_start + 2u64 { parse_u64_safe(parts[num_start + 2u64]) } else { 0u64 }
+
+    let fam_parts: Vec<str> = Vec.new<str>()
+    let m: u64 = 0u64
+    while m < parts.len() {
+        if (m < num_start || m >= num_end) && parts[m].len() > 0u64 {
+            fam_parts.push(parts[m].clone())
+        }
+        m = m + 1u64
+    }
+    if fam_parts.len() == 0u64 {
+        return ModelFamilyVer { valid: false, family: "", major: 0u64, minor: 0u64, patch: 0u64 }
+    }
+
+    ModelFamilyVer {
+        valid: true,
+        family: std.text.join(fam_parts, "-"),
+        major: maj,
+        minor: min,
+        patch: pat,
+    }
+}
+
+priv fn ver_gt(a: ModelFamilyVer, b: ModelFamilyVer) -> bool {
+    if a.major != b.major { return a.major > b.major }
+    if a.minor != b.minor { return a.minor > b.minor }
+    a.patch > b.patch
+}
+
+priv fn ver_eq(a: ModelFamilyVer, b: ModelFamilyVer) -> bool {
+    a.major == b.major && a.minor == b.minor && a.patch == b.patch
+}
+
+priv struct FamilyBest {
+    pub model: str,
+    pub ver: ModelFamilyVer,
+}
+
+// Build a complete SupersessionIndex from built-in latest catalog + policy + observed models.
+pub fn build_supersession_index(
+    policy: Option<PolicyConfig>,
+    extra_models: Vec<str>,
+) -> SupersessionIndex {
+    let explicit_dep: Map<str, str> = Map.new<str, str>()
+    let allowed: Set<str> = Set.new<str>()
+    let has_allowlist: bool = false
+    let all_models: Vec<str> = Vec.new<str>()
+    let seen: Set<str> = Set.new<str>()
+
+    for cm in default_latest_catalog() {
+        if seen.insert(cm.clone()) {
+            all_models.push(cm.clone())
+        }
+    }
+
+    if policy is .Some(p) {
+        for r in p.rules {
+            for qm in r.qualified_models {
+                if qm.len() > 0u64 && seen.insert(qm.clone()) {
+                    all_models.push(qm.clone())
+                }
+            }
+        }
+        for am in p.allowed_models {
+            let trimmed = am.trim()
+            if trimmed.len() > 0u64 {
+                has_allowlist = true
+                allowed.insert(trimmed.clone())
+                allowed.insert(base_model_name(trimmed))
+                if seen.insert(trimmed.clone()) {
+                    all_models.push(trimmed)
+                }
+            }
+        }
+        for d in p.deprecated {
+            let dm = d.model.trim()
+            if dm.len() > 0u64 {
+                let rep = if d.superseded_by.trim().len() > 0u64 {
+                    d.superseded_by.trim()
+                } else {
+                    "deprecated"
+                }
+                explicit_dep.insert(dm.clone(), rep.clone())
+                explicit_dep.insert(base_model_name(dm), rep.clone())
+                if rep != "deprecated" && seen.insert(rep.clone()) {
+                    all_models.push(rep)
+                }
+            }
+        }
+    }
+
+    for em in extra_models {
+        let t = em.trim()
+        if t.len() > 0u64 && t != "unknown" && t != "<synthetic>" && seen.insert(t.clone()) {
+            all_models.push(t)
+        }
+    }
+
+    // Track highest semver per family among non-explicitly-deprecated models.
+    let best_by_family: Map<str, FamilyBest> = Map.new<str, FamilyBest>()
+    for m in all_models {
+        let base = base_model_name(m)
+        if explicit_dep.contains(m) || explicit_dep.contains(base) {
+            continue
+        }
+        let fv = parse_model_family_version(m)
+        if !fv.valid { continue }
+        let fam_key = fv.family.clone()
+        let replace: bool = match best_by_family.lookup(fam_key) {
+            .Some(prev) => {
+                if ver_gt(fv, prev.ver) {
+                    true
+                } else if ver_eq(fv, prev.ver) {
+                    // Prefer canonical base name (without effort/date suffix) as canonical representative.
+                    base == ascii_lower_str(m) && base_model_name(prev.model) != ascii_lower_str(prev.model)
+                } else {
+                    false
+                }
+            },
+            .None => true,
+        }
+        if replace {
+            let canon = base_model_name(m)
+            best_by_family.insert(move fam_key, FamilyBest { model: canon, ver: fv })
+        }
+    }
+
+    let superseded_map: Map<str, str> = Map.new<str, str>()
+    explicit_dep.for_each(|k: str, v: str| {
+        superseded_map.insert(k.clone(), v.clone())
+    })
+
+    for m in all_models {
+        if superseded_map.contains(m) { continue }
+        let base = base_model_name(m)
+        if superseded_map.lookup(base) is .Some(rep) {
+            superseded_map.insert(m.clone(), rep)
+            continue
+        }
+        let fv = parse_model_family_version(m)
+        if !fv.valid { continue }
+        if best_by_family.lookup(fv.family) is .Some(best) {
+            if ver_gt(best.ver, fv) {
+                superseded_map.insert(m.clone(), best.model.clone())
+                if base != m {
+                    superseded_map.insert(base, best.model.clone())
+                }
+            }
+        }
+    }
+
+    SupersessionIndex {
+        superseded_by: superseded_map,
+        allowed_models: allowed,
+        has_allowlist: has_allowlist,
+    }
+}
+
+pub fn superseded_by_of(idx: SupersessionIndex, model: str) -> Option<str> {
+    if model.len() == 0u64 { return .None }
+    if idx.superseded_by.lookup(model) is .Some(rep) {
+        return .Some(rep)
+    }
+    let base = base_model_name(model)
+    if base != model {
+        if idx.superseded_by.lookup(base) is .Some(rep2) {
+            return .Some(rep2)
+        }
+    }
+    // Dynamic check against built-in latest catalog in case model wasn't in extra_models!
+    let fv = parse_model_family_version(model)
+    if fv.valid {
+        for cm in default_latest_catalog() {
+            let cfv = parse_model_family_version(cm)
+            if cfv.valid && cfv.family == fv.family && ver_gt(cfv, fv) {
+                return .Some(cm.clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn is_model_superseded(idx: SupersessionIndex, model: str) -> bool {
+    superseded_by_of(idx, model).is_some()
+}
+
+pub fn is_model_eligible(idx: SupersessionIndex, model: str) -> bool {
+    if is_model_superseded(idx, model) {
+        return false
+    }
+    if idx.has_allowlist {
+        let base = base_model_name(model)
+        return idx.allowed_models.contains(model) || idx.allowed_models.contains(base)
+    }
+    true
+}
+
+// --- Lightweight TOML helpers (shared by policy.toml and instances.toml) ---
+
+pub fn strip_toml_comment(line: str) -> str {
+    let raw: [u8] = line
+    let in_double: bool = false
+    let in_single: bool = false
+    let escaped: bool = false
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        let b: u8 = raw[i]
+        if escaped {
+            escaped = false
+            i = i + 1u64
+            continue
+        }
+        if in_double {
+            if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_double = false
+            }
+        } else if in_single {
+            if b == 39u8 {
+                in_single = false
+            }
+        } else {
+            if b == 34u8 {
+                in_double = true
+            } else if b == 39u8 {
+                in_single = true
+            } else if b == 35u8 {
+                return std.text.from_utf8_lossy(raw[0..i]).trim()
+            }
+        }
+        i = i + 1u64
+    }
+    line.trim()
+}
+
+pub fn unquote_toml_str(val: str) -> str {
+    let t = val.trim()
+    let raw: [u8] = t
+    if raw.len() >= 2u64 && ((raw[0u64] == 34u8 && raw[raw.len() - 1u64] == 34u8)
+        || (raw[0u64] == 39u8 && raw[raw.len() - 1u64] == 39u8))
+    {
+        return std.text.from_utf8_lossy(raw[1..raw.len() - 1u64])
+    }
+    t
+}
+
+pub fn parse_toml_string_array(val: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let t = val.trim()
+    let raw: [u8] = t
+    let start: u64 = 0u64
+    let end: u64 = raw.len()
+    if end >= 2u64 && raw[0u64] == 91u8 && raw[end - 1u64] == 93u8 {
+        start = 1u64
+        end = end - 1u64
+    }
+    let cur = std.bytes.Bytes.with_capacity(64u64)
+    let in_q: u8 = 0u8
+    let i: u64 = start
+    while i < end {
+        let b: u8 = raw[i]
+        if in_q != 0u8 {
+            if b == in_q {
+                in_q = 0u8
+            } else {
+                cur.push_byte(b)
+            }
+        } else if b == 34u8 || b == 39u8 {
+            in_q = b
+        } else if b == 44u8 {
+            let item = bytes_to_str(cur).trim()
+            if item.len() > 0u64 { out.push(item) }
+            cur.clear()
+        } else if b != 32u8 && b != 9u8 {
+            cur.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    let last = bytes_to_str(cur).trim()
+    if last.len() > 0u64 { out.push(last) }
+    out
+}
+
+pub fn split_toml_kv(line: str) -> Option<(str, str)> {
+    let raw: [u8] = line
+    let eq: u64 = std.bytes.find_byte(raw, 0u64, raw.len(), 61u8)
+    if eq >= raw.len() { return .None }
+    let k = std.text.from_utf8_lossy(raw[0..eq]).trim()
+    let v = std.text.from_utf8_lossy(raw[eq + 1u64..raw.len()]).trim()
+    if k.len() == 0u64 { return .None }
+    .Some((k, v))
+}
+
+pub fn parse_policy_toml(text: str) -> PolicyConfig {
+    let rules: Vec<PolicyRule> = Vec.new<PolicyRule>()
+    let deprecated: Vec<DeprecatedRule> = Vec.new<DeprecatedRule>()
+    let allowed: Vec<str> = Vec.new<str>()
+
+    // Section state: 0=root, 1=rules, 2=deprecated, 3=allowed_models
+    let section: u64 = 0u64
+    let cur_bucket: str = ""
+    let cur_qual: Vec<str> = Vec.new<str>()
+    let cur_dep_model: str = ""
+    let cur_dep_by: str = ""
+    let cur_dep_reason: str = ""
+
+    for raw_line in text.lines() {
+        let line = strip_toml_comment(raw_line)
+        if line.len() == 0u64 { continue }
+
+        if line.starts_with("[[") && line.ends_with("]]") {
+            // Flush prior section item.
+            if section == 1u64 && cur_bucket.len() > 0u64 && cur_qual.len() > 0u64 {
+                rules.push(PolicyRule { bucket: cur_bucket.clone(), qualified_models: cur_qual })
+                cur_bucket = ""
+                cur_qual = Vec.new<str>()
+            } else if section == 2u64 && cur_dep_model.len() > 0u64 {
+                deprecated.push(DeprecatedRule {
+                    model: cur_dep_model.clone(),
+                    superseded_by: cur_dep_by.clone(),
+                    reason: cur_dep_reason.clone(),
+                })
+                cur_dep_model = ""
+                cur_dep_by = ""
+                cur_dep_reason = ""
+            }
+
+            let raw: [u8] = line
+            let hdr = std.text.from_utf8_lossy(raw[2..raw.len() - 2u64]).trim()
+            if hdr == "rules" || hdr == "rule" {
+                section = 1u64
+            } else if hdr == "deprecated" {
+                section = 2u64
+            } else if hdr == "allowed_models" || hdr == "allowed_model" {
+                section = 3u64
+            } else {
+                section = 0u64
+            }
+            continue
+        }
+
+        if split_toml_kv(line) is .Some((k, v)) {
+            if section == 0u64 {
+                if k == "allowed_models" {
+                    for m in parse_toml_string_array(v) { allowed.push(m.clone()) }
+                } else if k == "deprecated" {
+                    for dm in parse_toml_string_array(v) {
+                        deprecated.push(DeprecatedRule { model: dm.clone(), superseded_by: "", reason: "" })
+                    }
+                }
+            } else if section == 1u64 {
+                if k == "bucket" {
+                    cur_bucket = unquote_toml_str(v)
+                } else if k == "qualified_models" || k == "models" {
+                    cur_qual = parse_toml_string_array(v)
+                }
+            } else if section == 2u64 {
+                if k == "model" {
+                    cur_dep_model = unquote_toml_str(v)
+                } else if k == "superseded_by" || k == "replacement" {
+                    cur_dep_by = unquote_toml_str(v)
+                } else if k == "reason" {
+                    cur_dep_reason = unquote_toml_str(v)
+                }
+            } else if section == 3u64 {
+                if k == "model" {
+                    let am = unquote_toml_str(v)
+                    if am.len() > 0u64 { allowed.push(am) }
+                } else if k == "models" {
+                    for m in parse_toml_string_array(v) { allowed.push(m.clone()) }
+                }
+            }
+        }
+    }
+
+    // Flush trailing section.
+    if section == 1u64 && cur_bucket.len() > 0u64 && cur_qual.len() > 0u64 {
+        rules.push(PolicyRule { bucket: cur_bucket, qualified_models: cur_qual })
+    } else if section == 2u64 && cur_dep_model.len() > 0u64 {
+        deprecated.push(DeprecatedRule {
+            model: cur_dep_model,
+            superseded_by: cur_dep_by,
+            reason: cur_dep_reason,
+        })
+    }
+
+    PolicyConfig {
+        rules: rules,
+        deprecated: deprecated,
+        allowed_models: allowed,
+    }
+}
+
+pub fn load_policy_config(path: str) -> PolicyConfig needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text(path)?
+    let trimmed = text.trim()
+    if trimmed.starts_with("{") {
+        return std.json.decode<PolicyConfig>(trimmed)?
+    }
+    parse_policy_toml(text)
+}

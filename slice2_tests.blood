@@ -1,0 +1,438 @@
+namespace broute
+
+// Comprehensive unit & adversarial tests for Slice 2:
+// 1. Strict Latest-Model Supersession (claude-opus-5-5, gpt-6.2-astra, older sonnets NEVER picked or suggested)
+//    plus policy.toml [[deprecated]] / [[allowed_models]] and distinct-family separation (gpt-6.3-astra vs gpt-6.1-sol)
+// 2. Multi-Account Same-Flagship Account-Shift First (claude-1 pressured/429 -> claude-2 same claude-opus-5-6 before switching providers)
+// 3. Antigravity [P0], Factory Droid, and Muse transcript parsing + custom instances (antigravity-fenced) + --tag routing + incremental pread watch
+// 4. Zero-config anonymized auto-discovery (zero private account names leaked)
+// 5. End-to-end broute mcp returning instance_id + model + superseded_filtered, honoring tag, explicit_model, and BROUTE_OFF=1
+
+test "supersession_never_picks_or_suggests_older_versions_even_at_100pct_vs_1pct" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let now_ns: i64 = std.time.wall_ns()
+        let t_10m = ts_ago(now_ns, 600i64)
+
+        // Adversarial policy.toml explicitly listing superseded models in bucket rules,
+        // plus an explicit [[deprecated]] rule.
+        let policy_toml = std.bytes.Bytes.with_capacity(1024u64)
+        policy_toml.push_str("# Adversarial policy attempting to list older versions\n")
+        policy_toml.push_str("[[rules]]\n")
+        policy_toml.push_str("bucket = \"multi_file_impl\"\n")
+        policy_toml.push_str("qualified_models = [\"claude-opus-5-5\", \"claude-opus-5-6\", \"gpt-6.2-astra\", \"gpt-6.3-astra\", \"claude-sonnet-4-6\", \"gemini-3-neon\", \"gemini-4-neon\"]\n\n")
+        policy_toml.push_str("[[deprecated]]\n")
+        policy_toml.push_str("model = \"legacy-custom-1\"\n")
+        policy_toml.push_str("superseded_by = \"claude-opus-5-6\"\n")
+        policy_toml.push_str("reason = \"retired\"\n")
+        write_fixture("/s2/policy.toml", bytes_to_str(policy_toml))?
+
+        let pol = load_policy_config("/s2/policy.toml")?
+        assert pol.rules.len() == 1u64
+        assert pol.deprecated.len() == 1u64
+
+        // Adversarial quota: flagship claude-opus-5-6 & gpt-6.3-astra & gemini-4-neon at 1% headroom,
+        // while superseded claude-opus-5-5, gpt-6.2-astra, claude-sonnet-4-6, gemini-3-neon are at 100%!
+        let quota = QuotaSnapshot {
+            entries: [
+                QuotaEntry { model: "claude-opus-5-5", provider: "claude", headroom_pct: 100.0, recent_429: 0u64 },
+                QuotaEntry { model: "gpt-6.2-astra", provider: "codex", headroom_pct: 100.0, recent_429: 0u64 },
+                QuotaEntry { model: "claude-sonnet-4-6", provider: "claude", headroom_pct: 100.0, recent_429: 0u64 },
+                QuotaEntry { model: "gemini-3-neon", provider: "antigravity", headroom_pct: 100.0, recent_429: 0u64 },
+                QuotaEntry { model: "claude-opus-5-6", provider: "claude", headroom_pct: 1.0, recent_429: 1u64 },
+                QuotaEntry { model: "gpt-6.3-astra", provider: "codex", headroom_pct: 1.0, recent_429: 1u64 },
+                QuotaEntry { model: "gemini-4-neon", provider: "antigravity", headroom_pct: 1.0, recent_429: 1u64 },
+            ],
+        }
+        write_fixture("/s2/quota.json", std.json.encode(quota))?
+
+        let res = pick_model_fleet(
+            .None,
+            "Implement multi-file authentication migration across services",
+            ["a.ts", "b.ts", "c.ts", "d.ts"],
+            .Some(quota.clone()),
+            .Some(pol.clone()),
+            Vec.new<InstanceConfig>(),
+            "",
+        )
+        assert !res.disabled
+        assert res.bucket == "multi_file_impl"
+        // MUST NEVER pick any superseded model!
+        assert res.model != "claude-opus-5-5"
+        assert res.model != "gpt-6.2-astra"
+        assert res.model != "claude-sonnet-4-6"
+        assert res.model != "gemini-3-neon"
+        assert res.model == "claude-opus-5-6" || res.model == "gpt-6.3-astra" || res.model == "gemini-4-neon"
+        for fb in res.fallbacks {
+            assert fb != "claude-opus-5-5"
+            assert fb != "gpt-6.2-astra"
+            assert fb != "claude-sonnet-4-6"
+            assert fb != "gemini-3-neon"
+        }
+        for c in res.candidates {
+            assert c.model != "claude-opus-5-5"
+            assert c.model != "gpt-6.2-astra"
+            assert c.model != "claude-sonnet-4-6"
+            assert c.model != "gemini-3-neon"
+        }
+        assert res.superseded_filtered.contains("claude-opus-5-5")
+        assert res.superseded_filtered.contains("gpt-6.2-astra")
+        assert res.superseded_filtered.contains("claude-sonnet-4-6")
+        assert res.superseded_filtered.contains("gemini-3-neon")
+
+        // Verify distinct families stay separate: gpt-6.3-astra MUST NOT supersede gpt-6.1-sol!
+        let sup_idx = build_supersession_index(.Some(pol.clone()), ["gpt-6.3-astra", "gpt-6.1-sol", "gpt-6.2-astra", "claude-opus-5-5"])
+        assert !is_model_superseded(sup_idx, "gpt-6.3-astra")
+        assert !is_model_superseded(sup_idx, "gpt-6.1-sol")
+        assert superseded_by_of(sup_idx, "claude-opus-5-5") == .Some("claude-opus-5-6")
+        assert superseded_by_of(sup_idx, "gpt-6.2-astra") == .Some("gpt-6.3-astra")
+        assert superseded_by_of(sup_idx, "legacy-custom-1") == .Some("claude-opus-5-6")
+
+        // Verify spin fallback NEVER suggests a superseded model even when policy lists older versions first!
+        let spin_fb = suggest_qualified_fallback_with_policy(TaskBucket.MultiFileImpl, "claude-opus-5-6", .Some(pol))
+        assert spin_fb == "gpt-6.3-astra"
+        assert spin_fb != "claude-opus-5-5"
+        assert spin_fb != "gpt-6.2-astra"
+
+        // Verify `broute learn` keeps historical claude-opus-5-5 clearly tagged [SUPERSEDED],
+        // while `broute quota` filters it out 100% of the time!
+        let hist_log = std.bytes.Bytes.with_capacity(1024u64)
+        hist_log.push_str("{\"type\":\"user\",\"timestamp\":\"${t_10m}\",\"message\":{\"role\":\"user\",\"content\":\"Fix parser bug\"}}\n")
+        hist_log.push_str("{\"type\":\"assistant\",\"timestamp\":\"${t_10m}\",\"message\":{\"id\":\"old1\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":5000,\"output_tokens\":800},\"content\":[{\"type\":\"tool_use\",\"id\":\"e1\",\"name\":\"Edit\",\"input\":{\"file_path\":\"src/p.rs\"}}]}}\n")
+        hist_log.push_str("{\"type\":\"assistant\",\"timestamp\":\"${t_10m}\",\"message\":{\"id\":\"new1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":4000,\"output_tokens\":700},\"content\":[]}}\n")
+        write_fixture("/s2_claude/p1/hist.jsonl", bytes_to_str(hist_log))?
+
+        let rc_l = dispatch_cli(["learn", "--instance", "claude-1:claude:/s2_claude", "--days", "0"])
+        assert rc_l == 0u8
+        let learn_table = std.sys.Stdio.Capture.stdout_text()?
+        assert learn_table.contains("claude-opus-5-5 [SUPERSEDED]")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_q = dispatch_cli(["quota", "--instance", "claude-1:claude:/s2_claude", "--json"])
+        assert rc_q == 0u8
+        let q_dec = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert q_dec.superseded_filtered.contains("claude-opus-5-5")
+        for e in q_dec.entries {
+            assert e.model != "claude-opus-5-5"
+        }
+
+        // Verify [[allowed_models]] in policy.toml restricts active picks while still rejecting superseded models.
+        let allow_toml = "[[allowed_models]]\nmodel = \"claude-opus-5-5\"\n[[allowed_models]]\nmodel = \"gpt-6.3-astra\"\n"
+        write_fixture("/s2/allow.toml", allow_toml)?
+        let allow_pol = load_policy_config("/s2/allow.toml")?
+        let res_allow = pick_model_fleet(.None, "Implement multi-file auth migration", ["a.ts", "b.ts", "c.ts", "d.ts"], .Some(quota), .Some(allow_pol), Vec.new<InstanceConfig>(), "")
+        assert res_allow.model == "gpt-6.3-astra"
+        assert res_allow.candidates.len() == 1u64
+    }
+}
+
+test "multi_account_same_flagship_account_shift_first" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let now_ns: i64 = std.time.wall_ns()
+        let t_3m = ts_ago(now_ns, 180i64)
+        let t_1h = ts_ago(now_ns, 3600i64)
+
+        // Account claude-1: claude-opus-5-6 is heavily burned AND in active 429 cooldown!
+        let c1 = std.bytes.Bytes.with_capacity(2048u64)
+        c1.push_str("{\"type\":\"assistant\",\"timestamp\":\"${t_1h}\",\"message\":{\"id\":\"c1_a\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":18000000,\"output_tokens\":2000000},\"content\":[]}}\n")
+        c1.push_str("{\"type\":\"assistant\",\"timestamp\":\"${t_3m}\",\"isApiErrorMessage\":true,\"error\":\"429 rate_limit_error\",\"message\":{\"id\":\"c1_b\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":100,\"output_tokens\":0},\"content\":[]}}\n")
+        write_fixture("/fleet/claude-1/p1/s1.jsonl", bytes_to_str(c1))?
+
+        // Account claude-2: claude-opus-5-6 is fresh and healthy (tiny burn, 0 429s)!
+        let c2 = std.bytes.Bytes.with_capacity(1024u64)
+        c2.push_str("{\"type\":\"assistant\",\"timestamp\":\"${t_1h}\",\"message\":{\"id\":\"c2_a\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":5000,\"output_tokens\":500},\"content\":[]}}\n")
+        write_fixture("/fleet/claude-2/p1/s1.jsonl", bytes_to_str(c2))?
+
+        // Account codex-1: gpt-6.3-astra is healthy (95% headroom).
+        let x1 = std.bytes.Bytes.with_capacity(1024u64)
+        x1.push_str("{\"timestamp\":\"${t_1h}\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.3-astra\"}}\n")
+        x1.push_str("{\"timestamp\":\"${t_1h}\",\"type\":\"token_usage_record\",\"payload\":{\"model\":\"gpt-6.3-astra\",\"usage\":{\"input_tokens\":4000,\"output_tokens\":400}}}\n")
+        write_fixture("/fleet/codex-1/2026/12/s1.jsonl", bytes_to_str(x1))?
+
+        // 1. Run `broute pick --live-quota` with repeatable --instance flags:
+        //    MUST shift from pressured claude-1 -> claude-2 (exact same claude-opus-5-6) BEFORE codex-1!
+        let rc1 = dispatch_cli([
+            "pick",
+            "--task", "Build streaming multi-account router in pick.blood",
+            "--files", "pick.blood",
+            "--live-quota",
+            "--instance", "claude-1:claude:/fleet/claude-1:root,worker",
+            "--instance", "claude-2:claude:/fleet/claude-2:worker",
+            "--instance", "codex-1:codex:/fleet/codex-1:worker",
+            "--json",
+        ])
+        assert rc1 == 0u8
+        let p1 = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert p1.bucket == "blood_pkg"
+        assert p1.instance_id == "claude-2"
+        assert p1.provider == "claude"
+        assert p1.model == "claude-opus-5-6"
+        assert p1.candidates.len() >= 3u64
+        // Verify claude-1 is recorded in cooldown and ranked below claude-2!
+        let found_c1_cd: bool = false
+        for c in p1.candidates {
+            if c.instance_id == "claude-1" && c.model == "claude-opus-5-6" {
+                found_c1_cd = true
+                assert c.cooldown_active
+            }
+        }
+        assert found_c1_cd
+
+        // 2. Now put claude-2 into active 429 cooldown as well -> MUST shift to codex-1 (gpt-6.3-astra)!
+        let c2_cd = std.bytes.Bytes.with_capacity(1024u64)
+        c2_cd.push_str("{\"type\":\"assistant\",\"timestamp\":\"${t_3m}\",\"isApiErrorMessage\":true,\"error\":\"429 rate_limit_error\",\"message\":{\"id\":\"c2_cd\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":100,\"output_tokens\":0},\"content\":[]}}\n")
+        write_fixture("/fleet/claude-2/p1/s2.jsonl", bytes_to_str(c2_cd))?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc2 = dispatch_cli([
+            "pick",
+            "--task", "Build streaming multi-account router in pick.blood",
+            "--files", "pick.blood",
+            "--live-quota",
+            "--instance", "claude-1:claude:/fleet/claude-1",
+            "--instance", "claude-2:claude:/fleet/claude-2",
+            "--instance", "codex-1:codex:/fleet/codex-1",
+            "--json",
+        ])
+        assert rc2 == 0u8
+        let p2 = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert p2.instance_id == "codex-1"
+        assert p2.provider == "codex"
+        assert p2.model == "gpt-6.3-astra"
+    }
+}
+
+test "custom_instances_antigravity_fenced_factory_droid_muse_and_incremental_watch" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let now_ns: i64 = std.time.wall_ns()
+        let t_5m = ts_ago(now_ns, 300i64)
+        let now_us: i64 = now_ns / 1000i64
+
+        // 1. Antigravity fenced transcript (+ transcript_full.jsonl which MUST be skipped to prevent double-counting!)
+        let ag_log = std.bytes.Bytes.with_capacity(2048u64)
+        ag_log.push_str("{\"step_index\":0,\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"${t_5m}\",\"content\":\"Build blood package parser in learn.blood\"}\n")
+        ag_log.push_str("{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"${t_5m}\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":12000,\"cache_read_tokens\":8000,\"output_tokens\":1500,\"tool_calls\":[{\"name\":\"edit_file\",\"args\":{\"Path\":\"learn.blood\"}},{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"blood test\"}}]}\n")
+        ag_log.push_str("{\"step_index\":2,\"type\":\"GENERIC\",\"status\":\"DONE\",\"exit_code\":0,\"created_at\":\"${t_5m}\",\"content\":\"ok\"}\n")
+        ag_log.push_str("{\"step_index\":3,\"type\":\"GENERIC\",\"status\":\"DONE\",\"exit_code\":0,\"created_at\":\"${t_5m}\",\"content\":\"passed\"}\n")
+        let ag_path = "/custom/ag-fenced/brain/conv1/.system_generated/logs/transcript.jsonl"
+        write_fixture(ag_path, bytes_to_str(ag_log))?
+        write_fixture("/custom/ag-fenced/brain/conv1/.system_generated/logs/transcript_full.jsonl", bytes_to_str(ag_log))?
+
+        // 2. Factory Droid transcript + sibling .settings.json hydration
+        let fd_log = std.bytes.Bytes.with_capacity(1024u64)
+        fd_log.push_str("{\"type\":\"session_start\",\"id\":\"fd-1\",\"title\":\"Fix bug in parser\"}\n")
+        fd_log.push_str("{\"type\":\"message\",\"id\":\"fm1\",\"timestamp\":\"${t_5m}\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Fix null bug in src/parser.rs\"}]}}\n")
+        fd_log.push_str("{\"type\":\"message\",\"id\":\"fm2\",\"timestamp\":\"${t_5m}\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"ft1\",\"name\":\"Edit\",\"input\":{\"file_path\":\"src/parser.rs\"}}]}}\n")
+        fd_log.push_str("{\"type\":\"message\",\"id\":\"fm3\",\"timestamp\":\"${t_5m}\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"ft1\",\"is_error\":false,\"content\":\"ok\"}]}}\n")
+        write_fixture("/custom/factory/s1.jsonl", bytes_to_str(fd_log))?
+        write_fixture("/custom/factory/s1.settings.json", "{\"model\":\"claude-opus-5-6\",\"tokenUsage\":{\"inputTokens\":6000,\"outputTokens\":900,\"cacheReadTokens\":1000}}")?
+
+        // 3. Muse transcript (real Muse envelope with microsecond recorded_at + model_completed)
+        let muse_log = std.bytes.Bytes.with_capacity(2048u64)
+        muse_log.push_str("{\"schema_version\":1,\"recorded_at\":${now_us},\"payload_type\":\"runtime.session.metadata\",\"payload\":{\"kind\":\"meta\",\"record\":{\"model_id\":\"muse-ember-1.1\"}}}\n")
+        muse_log.push_str("{\"schema_version\":1,\"recorded_at\":${now_us},\"payload_type\":\"runtime.session\",\"payload\":{\"kind\":\"run\",\"event\":{\"kind\":\"started\",\"prompt\":\"Debug docker ops container restart\"}}}\n")
+        muse_log.push_str("{\"schema_version\":1,\"recorded_at\":${now_us},\"payload_type\":\"runtime.session\",\"payload\":{\"kind\":\"run\",\"event\":{\"kind\":\"model_completed\",\"model\":\"muse-ember-1.1\",\"usage\":{\"input_tokens\":7500,\"cache_read_tokens\":500,\"output_tokens\":1100}}}}\n")
+        write_fixture("/custom/muse/s1.jsonl", bytes_to_str(muse_log))?
+        // Non-session Muse log that MUST be skipped!
+        write_fixture("/custom/muse/serve-exit.jsonl", "{\"schema_version\":1,\"exit_code\":0}\n")?
+
+        // 4. Write instances.toml including a disabled instance that MUST be ignored!
+        let inst_toml = std.bytes.Bytes.with_capacity(1024u64)
+        inst_toml.push_str("[[instance]]\nid = \"antigravity-fenced\"\nprovider = \"antigravity\"\ndir = \"/custom/ag-fenced\"\nrole_tags = [\"fenced\", \"worker\"]\nenabled = true\n\n")
+        inst_toml.push_str("[[instance]]\nid = \"factory-droid-1\"\nprovider = \"factory-droid\"\ndir = \"/custom/factory\"\nrole_tags = [\"worker\"]\nenabled = true\n\n")
+        inst_toml.push_str("[[instance]]\nid = \"muse-1\"\nprovider = \"muse\"\ndir = \"/custom/muse\"\nrole_tags = [\"worker\"]\nenabled = true\n\n")
+        inst_toml.push_str("[[instance]]\nid = \"disabled-ag\"\nprovider = \"antigravity\"\ndir = \"/custom/ag-fenced\"\nrole_tags = [\"fenced\"]\nenabled = false\n")
+        write_fixture("/custom/instances.toml", bytes_to_str(inst_toml))?
+
+        // A. Verify `broute learn --instances` parses all 3 custom providers accurately (and skips transcript_full & serve-exit!).
+        let rc_l = dispatch_cli(["learn", "--instances", "/custom/instances.toml", "--days", "0", "--json"])
+        assert rc_l == 0u8
+        let lrep = std.json.decode<LearnReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert lrep.files_scanned == 3u64
+        assert lrep.sessions_parsed == 3u64
+
+        // B. Verify `broute quota --instances` produces per-instance entries for all 3 custom instances!
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_q = dispatch_cli(["quota", "--instances", "/custom/instances.toml", "--json"])
+        assert rc_q == 0u8
+        let qrep = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert qrep.files_scanned == 3u64
+        assert qrep.entries.len() == 3u64
+        let seen_insts: Set<str> = Set.new<str>()
+        for e in qrep.entries {
+            seen_insts.insert(e.instance_id.clone())
+            assert e.tokens_5h > 0u64
+        }
+        assert seen_insts.contains("antigravity-fenced")
+        assert seen_insts.contains("factory-droid-1")
+        assert seen_insts.contains("muse-1")
+        assert !seen_insts.contains("disabled-ag")
+
+        // C. Verify `--tag fenced` routes strictly to `antigravity-fenced` (gemini-4-neon)!
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_p = dispatch_cli([
+            "pick",
+            "--task", "Implement multi-file blood parser",
+            "--files", "learn.blood",
+            "--instances", "/custom/instances.toml",
+            "--live-quota",
+            "--tag", "fenced",
+            "--json",
+        ])
+        assert rc_p == 0u8
+        let pres = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pres.instance_id == "antigravity-fenced"
+        assert pres.provider == "antigravity"
+        assert pres.model == "gemini-4-neon"
+        assert pres.candidates.len() == 1u64
+
+        // D. Verify incremental pread byte-offset `broute watch` detects an appended 4x Antigravity tool error spin!
+        let insts = load_instances_file("/custom/instances.toml")?
+        let watcher = new_watch_state_instances(insts, "/custom/alerts", .None, 0u64)
+        let c1 = run_watch_cycle(mut watcher)
+        assert c1.files_tracked == 3u64
+        assert c1.alerts.len() == 0u64
+
+        let c2 = run_watch_cycle(mut watcher)
+        assert c2.bytes_read == 0u64
+
+        // Append 4 consecutive failing run_command calls to Antigravity transcript.jsonl
+        let spin_delta = std.bytes.Bytes.with_capacity(2048u64)
+        let k: u64 = 1u64
+        while k <= 4u64 {
+            spin_delta.push_str("{\"step_index\":${10u64 + k},\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"${t_5m}\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":500,\"output_tokens\":80,\"tool_calls\":[{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"cargo build\"}}]}\n")
+            spin_delta.push_str("{\"step_index\":${20u64 + k},\"type\":\"GENERIC\",\"status\":\"DONE\",\"exit_code\":1,\"created_at\":\"${t_5m}\",\"content\":\"compile error\"}\n")
+            k = k + 1u64
+        }
+        let delta_str = bytes_to_str(spin_delta)
+        let delta_len = delta_str.len()
+        append_fixture(ag_path, delta_str)?
+
+        let c3 = run_watch_cycle(mut watcher)
+        assert c3.files_updated == 1u64
+        assert c3.bytes_read == delta_len
+        assert c3.elapsed_ms < 10.0
+        assert c3.alerts.len() == 1u64
+        let al = c3.alerts[0u64]
+        assert al.kind == "REPEATED_TOOL_ERROR"
+        assert al.instance_id == "antigravity-fenced"
+        assert al.provider == "antigravity"
+        assert al.suggested_fallback != "gemini-4-neon"
+        assert al.suggested_fallback != "claude-opus-5-5"
+        assert al.suggested_fallback != "gpt-6.2-astra"
+    }
+}
+
+test "zero_config_auto_discovery_anonymizes_multi_account_dirs" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/testuser")
+        std.sys.Fs.make_dir_all("/home/testuser/.claude/projects")?
+        std.sys.Fs.make_dir_all("/home/testuser/.claude-private-acct/projects")?
+        std.sys.Fs.make_dir_all("/home/testuser/.codex/sessions")?
+        std.sys.Fs.make_dir_all("/home/testuser/.codex-secondary-secret/sessions")?
+        std.sys.Fs.make_dir_all("/home/testuser/.t3/userdata/providers/antigravity/deadbeef1234/antigravity-acp/brain")?
+        std.sys.Fs.make_dir_all("/home/testuser/.factory/sessions")?
+        std.sys.Fs.make_dir_all("/home/testuser/.local/share/muse/sessions")?
+
+        let disc = discover_local_instances()
+        assert disc.len() == 7u64
+
+        let ids: Set<str> = Set.new<str>()
+        for inst in disc {
+            ids.insert(inst.id.clone())
+            // CRITICAL hygiene: private suffixes & hashes MUST NEVER appear in discovered instance IDs!
+            assert !inst.id.contains("private")
+            assert !inst.id.contains("secret")
+            assert !inst.id.contains("deadbeef")
+            assert !inst.id.contains("testuser")
+        }
+        assert ids.contains("claude-1")
+        assert ids.contains("claude-2")
+        assert ids.contains("codex-1")
+        assert ids.contains("codex-2")
+        assert ids.contains("antigravity-1")
+        assert ids.contains("factory-droid-1")
+        assert ids.contains("muse-1")
+    }
+}
+
+test "mcp_slice2_instance_id_supersession_tag_explicit_and_broute_off" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let now_ns: i64 = std.time.wall_ns()
+        let t_2m = ts_ago(now_ns, 120i64)
+
+        // claude-1 pressured on claude-opus-5-6 + old superseded claude-opus-5-5 activity
+        let c1 = std.bytes.Bytes.with_capacity(2048u64)
+        c1.push_str("{\"type\":\"assistant\",\"timestamp\":\"${t_2m}\",\"isApiErrorMessage\":true,\"error\":\"429 rate_limit_error\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":50000,\"output_tokens\":2000},\"content\":[]}}\n")
+        c1.push_str("{\"type\":\"assistant\",\"timestamp\":\"${t_2m}\",\"message\":{\"id\":\"m_old\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":500,\"output_tokens\":100},\"content\":[]}}\n")
+        write_fixture("/mcp2/claude-1/p1/s1.jsonl", bytes_to_str(c1))?
+
+        // claude-2 fresh on claude-opus-5-6
+        let c2 = "{\"type\":\"assistant\",\"timestamp\":\"${t_2m}\",\"message\":{\"id\":\"m2\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":500,\"output_tokens\":100},\"content\":[]}}\n"
+        write_fixture("/mcp2/claude-2/p1/s1.jsonl", c2)?
+
+        // antigravity-fenced healthy
+        let ag = "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"${t_2m}\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":1000,\"output_tokens\":200,\"tool_calls\":[]}\n"
+        write_fixture("/mcp2/ag-fenced/brain/b1/.system_generated/logs/transcript.jsonl", ag)?
+
+        let inst_toml = "[[instance]]\nid = \"claude-1\"\nprovider = \"claude\"\ndir = \"/mcp2/claude-1\"\nrole_tags = [\"root\", \"worker\"]\n\n[[instance]]\nid = \"claude-2\"\nprovider = \"claude\"\ndir = \"/mcp2/claude-2\"\nrole_tags = [\"worker\"]\n\n[[instance]]\nid = \"antigravity-fenced\"\nprovider = \"antigravity\"\ndir = \"/mcp2/ag-fenced\"\nrole_tags = [\"fenced\", \"worker\"]\n"
+        write_fixture("/mcp2/instances.toml", inst_toml)?
+
+        let pol_toml = "[[rules]]\nbucket = \"blood_pkg\"\nqualified_models = [\"claude-opus-5-5\", \"claude-opus-5-6\", \"gpt-6.3-astra\", \"gemini-4-neon\"]\n"
+        write_fixture("/mcp2/policy.toml", pol_toml)?
+
+        let reqs = std.bytes.Bytes.with_capacity(4096u64)
+        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"Build parser in learn.blood\",\"files\":[\"learn.blood\"],\"live_quota\":true}}}\n")
+        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"Build parser in learn.blood\",\"files\":[\"learn.blood\"],\"tag\":\"fenced\",\"live_quota\":true}}}\n")
+        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"Build parser in learn.blood\",\"explicit_model\":\"gpt-6.3-astra\"}}}\n")
+        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_quota\",\"arguments\":{\"window_hours\":5,\"weekly_days\":7}}}\n")
+        std.sys.Stdio.Capture.feed_text(bytes_to_str(reqs))
+
+        let rc = dispatch_cli([
+            "mcp",
+            "--instances", "/mcp2/instances.toml",
+            "--policy", "/mcp2/policy.toml",
+        ])
+        assert rc == 0u8
+
+        let lines: Vec<str> = Vec.new<str>()
+        for l in (std.sys.Stdio.Capture.stdout_text()?).lines() {
+            let t = l.trim()
+            if t.len() > 0u64 { lines.push(t) }
+        }
+        assert lines.len() == 4u64
+
+        // 1. Account-shifted pick: claude-1 (429) -> claude-2 (claude-opus-5-6), claude-opus-5-5 filtered!
+        let p1 = std.json.decode<McpPickPayload>(extract_mcp_tool_text(lines[0u64])?)?
+        assert !p1.disabled
+        assert p1.instance_id == "claude-2"
+        assert p1.model == "claude-opus-5-6"
+        assert p1.superseded_filtered.contains("claude-opus-5-5")
+        for fb in p1.fallbacks { assert fb != "claude-opus-5-5" }
+
+        // 2. Tagged pick: --tag fenced -> antigravity-fenced (gemini-4-neon)
+        let p2 = std.json.decode<McpPickPayload>(extract_mcp_tool_text(lines[1u64])?)?
+        assert p2.instance_id == "antigravity-fenced"
+        assert p2.model == "gemini-4-neon"
+
+        // 3. Explicit user model preserved without override
+        let p3 = std.json.decode<McpPickPayload>(extract_mcp_tool_text(lines[2u64])?)?
+        assert p3.model == "gpt-6.3-astra"
+        assert p3.explicit_model == "gpt-6.3-astra"
+        assert !p3.overridden
+
+        // 4. Quota filters out claude-opus-5-5 cleanly
+        let q4 = std.json.decode<QuotaReport>(extract_mcp_tool_text(lines[3u64])?)?
+        assert q4.superseded_filtered.contains("claude-opus-5-5")
+        for e in q4.entries { assert e.model != "claude-opus-5-5" }
+
+        // 5. BROUTE_OFF=1 disables MCP cleanly
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Env.Test.set("BROUTE_OFF", "1")
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"Build parser\"}}}\n")
+        let rc_off = dispatch_cli(["mcp", "--instances", "/mcp2/instances.toml"])
+        assert rc_off == 0u8
+        let off_p = std.json.decode<McpPickPayload>(extract_mcp_tool_text((std.sys.Stdio.Capture.stdout_text()?).trim())?)?
+        assert off_p.disabled
+        assert off_p.reason.contains("BROUTE_OFF")
+    }
+}

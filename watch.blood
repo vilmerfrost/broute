@@ -1,14 +1,16 @@
 namespace broute
 
-// Real-time incremental spin-loop watcher (`broute watch`).
+// Real-time incremental spin-loop watcher (`broute watch`) across multi-provider instances.
 // Tracks per-file byte offsets so each polling cycle reads ONLY newly appended bytes
 // via pread (`std.sys.Fs.read_at`) in <5 ms and <15 MB RAM, never re-reading whole transcripts.
-// Atomically writes compact 1-line alert JSON + JSONL events under --alerts-dir.
+// Atomically writes compact 1-line alert JSON + JSONL events under --alerts-dir, and
+// guarantees 0 superseded models are ever suggested as spin fallbacks.
 
 pub const DEFAULT_WATCH_WINDOW_SECS: u64 = 7200u64
 
 pub struct WatchedFile {
     pub path: str,
+    pub instance_id: str,
     pub provider: Provider,
     pub offset: u64,
     pub partial_line: std.bytes.Bytes,
@@ -20,25 +22,25 @@ pub struct WatchedFile {
 }
 
 pub struct WatchState {
-    pub claude_dir: str,
-    pub codex_dir: str,
+    pub instances: Vec<InstanceConfig>,
     pub alerts_dir: str,
+    pub policy_opt: Option<PolicyConfig>,
     pub active_window_secs: u64,
     pub cycle: u64,
     pub files: Map<str, WatchedFile>,
     pub buf: std.bytes.Bytes,
 }
 
-pub fn new_watch_state(
-    claude_dir: str,
-    codex_dir: str,
+pub fn new_watch_state_instances(
+    instances: Vec<InstanceConfig>,
     alerts_dir: str,
+    policy_opt: Option<PolicyConfig>,
     active_window_secs: u64,
 ) -> WatchState {
     WatchState {
-        claude_dir: claude_dir.clone(),
-        codex_dir: codex_dir.clone(),
+        instances: clone_instances(instances),
         alerts_dir: alerts_dir.clone(),
+        policy_opt: policy_opt.clone(),
         active_window_secs: active_window_secs,
         cycle: 0u64,
         files: Map.new<str, WatchedFile>(),
@@ -46,14 +48,15 @@ pub fn new_watch_state(
     }
 }
 
-priv fn new_watched_file(path: str, provider: Provider) -> WatchedFile {
+priv fn new_watched_file(path: str, instance_id: str, provider: Provider) -> WatchedFile {
     WatchedFile {
         path: path.clone(),
+        instance_id: instance_id.clone(),
         provider: provider,
         offset: 0u64,
         partial_line: std.bytes.Bytes.new(),
         skipping_oversized: false,
-        state: new_session_state(provider),
+        state: new_session_state_with_instance(instance_id, provider),
         emitted_repeat_err: false,
         emitted_zero_edit: false,
         emitted_test_thrash: false,
@@ -100,7 +103,9 @@ priv fn persist_watch_alert(alerts_dir: str, alert: WatchAlert, kind: SpinKind) 
 
 priv fn make_watch_alert(
     path: str,
+    instance_id: str,
     st: SessionState,
+    policy_opt: Option<PolicyConfig>,
     kind: SpinKind,
     metric: u64,
     tool: str,
@@ -110,13 +115,14 @@ priv fn make_watch_alert(
     let bname = bucket_name(bucket)
     let pname = provider_name(st.provider)
     let model = if st.primary_model.len() > 0u64 { st.primary_model.clone() } else { "unknown" }
-    let fallback = suggest_qualified_fallback(bucket, model)
+    let fallback = suggest_qualified_fallback_with_policy(bucket, model, policy_opt)
     let tag = hex_tag(fnv1a_bytes(path))
     let diag = build_spin_diagnosis(kind, tool, metric, model, bname, fallback)
 
     WatchAlert {
         timestamp: format_ns_rfc3339(now_ns),
         kind: spin_kind_name(kind),
+        instance_id: instance_id.clone(),
         provider: pname,
         model: model,
         bucket: bname,
@@ -141,7 +147,7 @@ priv fn read_file_delta(
         wf.offset = 0u64
         wf.partial_line.clear()
         wf.skipping_oversized = false
-        wf.state = new_session_state(wf.provider)
+        wf.state = new_session_state_with_instance(wf.instance_id, wf.provider)
         wf.emitted_repeat_err = false
         wf.emitted_zero_edit = false
         wf.emitted_test_thrash = false
@@ -216,6 +222,7 @@ priv fn read_file_delta(
 priv fn check_and_emit_spins(
     mut wf: WatchedFile,
     alerts_dir: str,
+    policy_opt: Option<PolicyConfig>,
     now_ns: i64,
     mut alerts: Vec<WatchAlert>,
 ) needs { std.sys.Fs } {
@@ -229,7 +236,9 @@ priv fn check_and_emit_spins(
         }
         let alert = make_watch_alert(
             wf.path,
+            wf.instance_id,
             wf.state,
+            policy_opt,
             SpinKind.RepeatedToolError,
             wf.state.max_consec_tool_errors,
             tool,
@@ -246,7 +255,9 @@ priv fn check_and_emit_spins(
             wf.state.zero_edit_fired = true
             let alert = make_watch_alert(
                 wf.path,
+                wf.instance_id,
                 wf.state,
+                policy_opt,
                 SpinKind.ZeroEditBurn,
                 burn_tokens,
                 "no-edits",
@@ -267,7 +278,9 @@ priv fn check_and_emit_spins(
         }
         let alert = make_watch_alert(
             wf.path,
+            wf.instance_id,
             wf.state,
+            policy_opt,
             SpinKind.TestThrash,
             wf.state.max_consec_test_thrash,
             tool,
@@ -290,11 +303,9 @@ pub fn run_watch_cycle(mut watcher: WatchState) -> WatchCycleReport needs { std.
     }
 
     let entries: Vec<FileEntry> = Vec.new<FileEntry>()
-    if watcher.claude_dir.len() > 0u64 {
-        collect_jsonl_files(watcher.claude_dir, Provider.Claude, cutoff_ns, mut entries)
-    }
-    if watcher.codex_dir.len() > 0u64 {
-        collect_jsonl_files(watcher.codex_dir, Provider.Codex, cutoff_ns, mut entries)
+    for inst in watcher.instances {
+        if !inst.enabled || inst.dir.len() == 0u64 { continue }
+        collect_jsonl_files_instance(inst.dir, inst.id, parse_provider(inst.provider), cutoff_ns, mut entries)
     }
 
     let active_paths: Set<str> = Set.new<str>()
@@ -306,7 +317,7 @@ pub fn run_watch_cycle(mut watcher: WatchState) -> WatchCycleReport needs { std.
         active_paths.insert(fe.path.clone())
         let wf: WatchedFile = match watcher.files.remove(fe.path) {
             .Some(existing) => existing,
-            .None => new_watched_file(fe.path, fe.provider),
+            .None => new_watched_file(fe.path, fe.instance_id, fe.provider),
         }
 
         let delta: u64 = try {
@@ -318,7 +329,7 @@ pub fn run_watch_cycle(mut watcher: WatchState) -> WatchCycleReport needs { std.
         if delta > 0u64 {
             files_updated = files_updated + 1u64
             bytes_read = bytes_read + delta
-            check_and_emit_spins(mut wf, watcher.alerts_dir, now_ns, mut alerts)
+            check_and_emit_spins(mut wf, watcher.alerts_dir, watcher.policy_opt, now_ns, mut alerts)
         }
 
         let key = fe.path.clone()
@@ -349,16 +360,16 @@ pub fn run_watch_cycle(mut watcher: WatchState) -> WatchCycleReport needs { std.
     }
 }
 
-pub fn run_watch(
-    claude_dir: str,
-    codex_dir: str,
+pub fn run_watch_instances(
+    instances: Vec<InstanceConfig>,
     alerts_dir: str,
+    policy_opt: Option<PolicyConfig>,
     interval_ms: u64,
     once: bool,
     max_cycles: u64,
 ) -> WatchReport needs { std.sys.Fs, std.sys.Clock } {
     let total_timer = std.time.Timer.start()
-    let watcher = new_watch_state(claude_dir, codex_dir, alerts_dir, DEFAULT_WATCH_WINDOW_SECS)
+    let watcher = new_watch_state_instances(instances, alerts_dir, policy_opt, DEFAULT_WATCH_WINDOW_SECS)
     let limit: u64 = if once { 1u64 } else { max_cycles }
     let all_alerts: Vec<WatchAlert> = Vec.new<WatchAlert>()
     let total_bytes_read: u64 = 0u64
@@ -373,6 +384,7 @@ pub fn run_watch(
             all_alerts.push(WatchAlert {
                 timestamp: a.timestamp.clone(),
                 kind: a.kind.clone(),
+                instance_id: a.instance_id.clone(),
                 provider: a.provider.clone(),
                 model: a.model.clone(),
                 bucket: a.bucket.clone(),
@@ -445,6 +457,11 @@ pub fn format_watch_report(rep: WatchReport) -> str {
     } else {
         for a in rep.alerts {
             out.push_str(a.session_tag)
+            if a.instance_id.len() > 0u64 {
+                out.push_str(" [")
+                out.push_str(a.instance_id)
+                out.push_str("]")
+            }
             out.push_str(" ")
             out.push_str(a.diagnosis)
             out.push_byte(10u8)

@@ -1,7 +1,8 @@
 namespace broute
 
-// Real-time spin-loop detector across recent Claude and Codex transcripts.
-// Detects REPEATED_TOOL_ERROR, ZERO_EDIT_BURN, and TEST_THRASH without leaking private text.
+// Real-time spin-loop detector across recent multi-provider transcripts.
+// Detects REPEATED_TOOL_ERROR, ZERO_EDIT_BURN, and TEST_THRASH without leaking private text
+// and never recommends superseded models as fallbacks.
 
 pub fn build_spin_diagnosis(
     kind: SpinKind,
@@ -24,18 +25,20 @@ pub fn build_spin_diagnosis(
 priv fn append_session_alerts(
     path: str,
     sum: SessionSummary,
+    policy_opt: Option<PolicyConfig>,
     mut alerts: Vec<SpinAlert>,
 ) {
     if sum.spins.len() == 0u64 { return }
     let tag: str = hex_tag(fnv1a_bytes(path))
     let bname: str = bucket_name(sum.bucket)
     let pname: str = provider_name(sum.provider)
-    let fallback: str = suggest_qualified_fallback(sum.bucket, sum.model)
+    let fallback: str = suggest_qualified_fallback_with_policy(sum.bucket, sum.model, policy_opt)
 
     for hit in sum.spins {
         let diag = build_spin_diagnosis(hit.kind, hit.tool, hit.metric, sum.model, bname, fallback)
         alerts.push(SpinAlert {
             kind: spin_kind_name(hit.kind),
+            instance_id: sum.instance_id.clone(),
             provider: pname.clone(),
             model: sum.model.clone(),
             bucket: bname.clone(),
@@ -48,11 +51,11 @@ priv fn append_session_alerts(
     }
 }
 
-pub fn run_spin_check(
-    claude_dir: str,
-    codex_dir: str,
+pub fn run_spin_check_instances(
+    instances: Vec<InstanceConfig>,
     hours: u64,
     session_path: str,
+    policy_opt: Option<PolicyConfig>,
 ) -> SpinReport needs { std.sys.Fs, std.sys.Clock } {
     let timer = std.time.Timer.start()
     let buf = std.bytes.Bytes.with_capacity(STREAM_BUF_CAP)
@@ -62,14 +65,14 @@ pub fn run_spin_check(
 
     if session_path.len() > 0u64 {
         let sum_opt: Option<SessionSummary> = try {
-            .Some(analyze_transcript_file(session_path, Provider.Unknown, mut buf)?)
+            .Some(analyze_transcript_file_instance(session_path, "", Provider.Unknown, mut buf)?)
         } catch {
             std.sys.IoError { .. } => .None
         }
         if sum_opt is .Some(s) {
             files_scanned = 1u64
             bytes_scanned = s.bytes_scanned
-            append_session_alerts(session_path, s, mut alerts)
+            append_session_alerts(session_path, s, policy_opt, mut alerts)
         }
     } else {
         let now_ns: i64 = std.time.wall_ns()
@@ -81,11 +84,9 @@ pub fn run_spin_check(
         }
 
         let files: Vec<FileEntry> = Vec.new<FileEntry>()
-        if claude_dir.len() > 0u64 {
-            collect_jsonl_files(claude_dir, Provider.Claude, cutoff_ns, mut files)
-        }
-        if codex_dir.len() > 0u64 {
-            collect_jsonl_files(codex_dir, Provider.Codex, cutoff_ns, mut files)
+        for inst in instances {
+            if !inst.enabled || inst.dir.len() == 0u64 { continue }
+            collect_jsonl_files_instance(inst.dir, inst.id, parse_provider(inst.provider), cutoff_ns, mut files)
         }
 
         files.sort_by(|a: FileEntry, b: FileEntry| -> std.Ordering {
@@ -100,14 +101,14 @@ pub fn run_spin_check(
 
         for fe in files {
             let sum_opt: Option<SessionSummary> = try {
-                .Some(analyze_transcript_file(fe.path, fe.provider, mut buf)?)
+                .Some(analyze_transcript_file_instance(fe.path, fe.instance_id, fe.provider, mut buf)?)
             } catch {
                 std.sys.IoError { .. } => .None
             }
             if sum_opt is .Some(s) {
                 files_scanned = files_scanned + 1u64
                 bytes_scanned = bytes_scanned + s.bytes_scanned
-                append_session_alerts(fe.path, s, mut alerts)
+                append_session_alerts(fe.path, s, policy_opt, mut alerts)
             }
         }
     }
@@ -140,6 +141,11 @@ pub fn format_spin_report(rep: SpinReport) -> str {
     } else {
         for a in rep.alerts {
             out.push_str(a.session_tag)
+            if a.instance_id.len() > 0u64 {
+                out.push_str(" [")
+                out.push_str(a.instance_id)
+                out.push_str("]")
+            }
             out.push_str(" ")
             out.push_str(a.diagnosis)
             out.push_byte(10u8)

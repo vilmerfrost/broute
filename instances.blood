@@ -1,0 +1,401 @@
+namespace broute
+
+// Multi-account and custom provider instance management.
+// Supports:
+//   1. Repeatable CLI flags: --instance <id>:<provider>:<path>[:tag1,tag2]
+//   2. Config file: --instances PATH (instances.toml or JSON)
+//   3. Zero-config auto-discovery of local multi-account dirs with clean anonymized IDs
+//      (claude-1, claude-2, codex-1, antigravity-1, factory-droid-1, muse-1 — NEVER leaking private names).
+
+pub fn expand_tilde(path: str) -> str needs { std.sys.Env } {
+    if path == "~" {
+        if std.sys.Env.var("HOME") is .Some(home) { return home }
+        return path.clone()
+    }
+    if path.starts_with("~/") {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            let raw: [u8] = path
+            let rest = std.text.from_utf8_lossy(raw[2..raw.len()])
+            return std.path.join(home, rest)
+        }
+    }
+    path.clone()
+}
+
+pub fn instance_has_tag(inst: InstanceConfig, tag: str) -> bool {
+    if tag.len() == 0u64 { return true }
+    let want: [u8] = tag
+    for t in inst.role_tags {
+        if bytes_contains_ci(t, want) && t.len() == tag.len() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn model_provider(model: str) -> Provider {
+    let mb: [u8] = model
+    if bytes_contains_ci(mb, "claude") || bytes_contains_ci(mb, "opus") || bytes_contains_ci(mb, "sonnet") || bytes_contains_ci(mb, "haiku") {
+        return Provider.Claude
+    }
+    if bytes_contains_ci(mb, "gpt") || bytes_contains_ci(mb, "astra") || bytes_contains_ci(mb, "sol") || bytes_contains_ci(mb, "codex") {
+        return Provider.Codex
+    }
+    if bytes_contains_ci(mb, "gemini") || bytes_contains_ci(mb, "neon") || bytes_contains_ci(mb, "helium") || bytes_contains_ci(mb, "carbon") {
+        return Provider.Antigravity
+    }
+    if bytes_contains_ci(mb, "muse") || bytes_contains_ci(mb, "ember") {
+        return Provider.Muse
+    }
+    if bytes_contains_ci(mb, "droid") || bytes_contains_ci(mb, "factory") {
+        return Provider.FactoryDroid
+    }
+    Provider.Unknown
+}
+
+pub fn parse_instance_flag(spec: str) -> Option<InstanceConfig> needs { std.sys.Env } {
+    let raw: [u8] = spec
+    let n: u64 = raw.len()
+    let c1: u64 = std.bytes.find_byte(raw, 0u64, n, 58u8)
+    if c1 == 0u64 || c1 >= n { return .None }
+    let c2: u64 = std.bytes.find_byte(raw, c1 + 1u64, n, 58u8)
+    if c2 <= c1 + 1u64 || c2 >= n { return .None }
+
+    let id = std.text.from_utf8_lossy(raw[0..c1]).trim()
+    let prov_str = std.text.from_utf8_lossy(raw[c1 + 1u64..c2]).trim()
+    let prov = parse_provider(prov_str)
+    if prov is Provider.Unknown { return .None }
+
+    let rest_start: u64 = c2 + 1u64
+    let c3: u64 = std.bytes.find_byte(raw, rest_start, n, 58u8)
+    let dir_raw: str = if c3 < n {
+        std.text.from_utf8_lossy(raw[rest_start..c3]).trim()
+    } else {
+        std.text.from_utf8_lossy(raw[rest_start..n]).trim()
+    }
+    let tags: Vec<str> = Vec.new<str>()
+    if c3 < n && c3 + 1u64 < n {
+        let tags_str = std.text.from_utf8_lossy(raw[c3 + 1u64..n]).trim()
+        for t in tags_str.split(",") {
+            let tt = t.trim()
+            if tt.len() > 0u64 { tags.push(tt) }
+        }
+    }
+    if dir_raw.len() == 0u64 { return .None }
+
+    .Some(InstanceConfig {
+        id: id,
+        provider: provider_name(prov),
+        dir: expand_tilde(dir_raw),
+        role_tags: tags,
+        enabled: true,
+    })
+}
+
+pub fn parse_instances_toml(text: str) -> Vec<InstanceConfig> needs { std.sys.Env } {
+    let out: Vec<InstanceConfig> = Vec.new<InstanceConfig>()
+    let in_inst: bool = false
+    let cur_id: str = ""
+    let cur_prov: str = ""
+    let cur_dir: str = ""
+    let cur_tags: Vec<str> = Vec.new<str>()
+    let cur_enabled: bool = true
+
+    for raw_line in text.lines() {
+        let line = strip_toml_comment(raw_line)
+        if line.len() == 0u64 { continue }
+
+        if line.starts_with("[[") && line.ends_with("]]") {
+            if in_inst && cur_id.len() > 0u64 && cur_prov.len() > 0u64 && cur_dir.len() > 0u64 {
+                let norm_p = provider_name(parse_provider(cur_prov))
+                out.push(InstanceConfig {
+                    id: cur_id.clone(),
+                    provider: norm_p,
+                    dir: expand_tilde(cur_dir),
+                    role_tags: cur_tags,
+                    enabled: cur_enabled,
+                })
+                cur_id = ""
+                cur_prov = ""
+                cur_dir = ""
+                cur_tags = Vec.new<str>()
+                cur_enabled = true
+            }
+            let raw: [u8] = line
+            let hdr = std.text.from_utf8_lossy(raw[2..raw.len() - 2u64]).trim()
+            in_inst = hdr == "instance" || hdr == "instances"
+            continue
+        }
+
+        if in_inst {
+            if split_toml_kv(line) is .Some((k, v)) {
+                if k == "id" {
+                    cur_id = unquote_toml_str(v)
+                } else if k == "provider" {
+                    cur_prov = unquote_toml_str(v)
+                } else if k == "dir" || k == "path" {
+                    cur_dir = unquote_toml_str(v)
+                } else if k == "role_tags" || k == "tags" {
+                    cur_tags = parse_toml_string_array(v)
+                } else if k == "enabled" {
+                    let lv = unquote_toml_str(v)
+                    cur_enabled = !(lv == "false" || lv == "FALSE" || lv == "0")
+                }
+            }
+        }
+    }
+
+    if in_inst && cur_id.len() > 0u64 && cur_prov.len() > 0u64 && cur_dir.len() > 0u64 {
+        let norm_p = provider_name(parse_provider(cur_prov))
+        out.push(InstanceConfig {
+            id: cur_id,
+            provider: norm_p,
+            dir: expand_tilde(cur_dir),
+            role_tags: cur_tags,
+            enabled: cur_enabled,
+        })
+    }
+
+    out
+}
+
+pub fn load_instances_file(path: str) -> Vec<InstanceConfig> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text(path)?
+    let trimmed = text.trim()
+    if trimmed.starts_with("{") {
+        let cfg = std.json.decode<InstancesConfig>(trimmed)?
+        let out: Vec<InstanceConfig> = Vec.new<InstanceConfig>()
+        for inst in cfg.instances {
+            out.push(InstanceConfig {
+                id: inst.id.clone(),
+                provider: provider_name(parse_provider(inst.provider)),
+                dir: expand_tilde(inst.dir),
+                role_tags: inst.role_tags.clone(),
+                enabled: inst.enabled,
+            })
+        }
+        return out
+    }
+    parse_instances_toml(text)
+}
+
+priv fn path_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn list_dir_quiet(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.list(path)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>()
+    }
+}
+
+// Generic zero-config auto-discovery of local multi-account provider directories.
+// Assigns strictly anonymized sequential IDs (claude-1, claude-2, codex-1, antigravity-1,
+// factory-droid-1, muse-1) so private account names or hashes NEVER leak into output or reports.
+pub fn discover_local_instances() -> Vec<InstanceConfig> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<InstanceConfig> = Vec.new<InstanceConfig>()
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(h) => h,
+        .None => return out,
+    }
+    if home.len() == 0u64 { return out }
+
+    let home_entries = list_dir_quiet(home)
+    let claude_extras: Vec<str> = Vec.new<str>()
+    let codex_extras: Vec<str> = Vec.new<str>()
+    for e in home_entries {
+        if !(e.kind is std.sys.FileKind.Dir) { continue }
+        if e.name.starts_with(".claude-") {
+            claude_extras.push(e.name.clone())
+        } else if e.name.starts_with(".codex-") {
+            codex_extras.push(e.name.clone())
+        }
+    }
+    claude_extras.sort_by(|a: str, b: str| -> std.Ordering { std.bytes.cmp(a, b) })
+    codex_extras.sort_by(|a: str, b: str| -> std.Ordering { std.bytes.cmp(a, b) })
+
+    // 1. Claude accounts: ~/.claude/projects + ~/.claude-*/projects
+    let claude_idx: u64 = 1u64
+    let primary_claude = std.path.join(home, ".claude/projects")
+    if path_exists_quiet(primary_claude) {
+        out.push(InstanceConfig {
+            id: "claude-${claude_idx}",
+            provider: "claude",
+            dir: primary_claude,
+            role_tags: ["root", "worker"],
+            enabled: true,
+        })
+        claude_idx = claude_idx + 1u64
+    }
+    for cname in claude_extras {
+        let p = std.path.join(std.path.join(home, cname), "projects")
+        if path_exists_quiet(p) {
+            out.push(InstanceConfig {
+                id: "claude-${claude_idx}",
+                provider: "claude",
+                dir: p,
+                role_tags: ["worker"],
+                enabled: true,
+            })
+            claude_idx = claude_idx + 1u64
+        }
+    }
+
+    // 2. Codex accounts: ~/.codex/sessions + ~/.codex-*/sessions + ~/.t3/userdata/providers/codex/*
+    let codex_idx: u64 = 1u64
+    let primary_codex = std.path.join(home, ".codex/sessions")
+    if path_exists_quiet(primary_codex) {
+        out.push(InstanceConfig {
+            id: "codex-${codex_idx}",
+            provider: "codex",
+            dir: primary_codex,
+            role_tags: ["root", "worker"],
+            enabled: true,
+        })
+        codex_idx = codex_idx + 1u64
+    }
+    for xname in codex_extras {
+        let p = std.path.join(std.path.join(home, xname), "sessions")
+        if path_exists_quiet(p) {
+            out.push(InstanceConfig {
+                id: "codex-${codex_idx}",
+                provider: "codex",
+                dir: p,
+                role_tags: ["worker"],
+                enabled: true,
+            })
+            codex_idx = codex_idx + 1u64
+        }
+    }
+    let t3_codex_root = std.path.join(home, ".t3/userdata/providers/codex")
+    let t3_codex_dirs: Vec<str> = Vec.new<str>()
+    for e in list_dir_quiet(t3_codex_root) {
+        if e.kind is std.sys.FileKind.Dir { t3_codex_dirs.push(e.name.clone()) }
+    }
+    t3_codex_dirs.sort_by(|a: str, b: str| -> std.Ordering { std.bytes.cmp(a, b) })
+    for tname in t3_codex_dirs {
+        let base = std.path.join(t3_codex_root, tname)
+        let sess_dir = std.path.join(base, "sessions")
+        let target = if path_exists_quiet(sess_dir) { sess_dir } else { base }
+        if path_exists_quiet(target) {
+            out.push(InstanceConfig {
+                id: "codex-${codex_idx}",
+                provider: "codex",
+                dir: target,
+                role_tags: ["worker"],
+                enabled: true,
+            })
+            codex_idx = codex_idx + 1u64
+        }
+    }
+
+    // 3. Antigravity instances: ~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain
+    let ag_idx: u64 = 1u64
+    let ag_root = std.path.join(home, ".t3/userdata/providers/antigravity")
+    let ag_dirs: Vec<str> = Vec.new<str>()
+    for e in list_dir_quiet(ag_root) {
+        if e.kind is std.sys.FileKind.Dir { ag_dirs.push(e.name.clone()) }
+    }
+    ag_dirs.sort_by(|a: str, b: str| -> std.Ordering { std.bytes.cmp(a, b) })
+    for aname in ag_dirs {
+        let brain = std.path.join(std.path.join(ag_root, aname), "antigravity-acp/brain")
+        if path_exists_quiet(brain) {
+            let tags: Vec<str> = if bytes_contains_ci(aname, "fenced") {
+                ["fenced", "worker"]
+            } else {
+                ["worker"]
+            }
+            let id = if bytes_contains_ci(aname, "fenced") {
+                "antigravity-fenced"
+            } else {
+                "antigravity-${ag_idx}"
+            }
+            out.push(InstanceConfig {
+                id: id,
+                provider: "antigravity",
+                dir: brain,
+                role_tags: tags,
+                enabled: true,
+            })
+            ag_idx = ag_idx + 1u64
+        }
+    }
+
+    // 4. Factory Droid: ~/.factory/sessions
+    let fd_dir = std.path.join(home, ".factory/sessions")
+    if path_exists_quiet(fd_dir) {
+        out.push(InstanceConfig {
+            id: "factory-droid-1",
+            provider: "factory-droid",
+            dir: fd_dir,
+            role_tags: ["worker"],
+            enabled: true,
+        })
+    }
+
+    // 5. Muse: ~/.local/share/muse/sessions (or ~/.muse/sessions)
+    let muse_dir = std.path.join(home, ".local/share/muse/sessions")
+    let muse_alt = std.path.join(home, ".muse/sessions")
+    if path_exists_quiet(muse_dir) {
+        out.push(InstanceConfig {
+            id: "muse-1",
+            provider: "muse",
+            dir: muse_dir,
+            role_tags: ["worker"],
+            enabled: true,
+        })
+    } else if path_exists_quiet(muse_alt) {
+        out.push(InstanceConfig {
+            id: "muse-1",
+            provider: "muse",
+            dir: muse_alt,
+            role_tags: ["worker"],
+            enabled: true,
+        })
+    }
+
+    out
+}
+
+pub fn instances_from_legacy_dirs(claude_dir: str, codex_dir: str) -> Vec<InstanceConfig> {
+    let out: Vec<InstanceConfig> = Vec.new<InstanceConfig>()
+    if claude_dir.len() > 0u64 {
+        out.push(InstanceConfig {
+            id: "claude-1",
+            provider: "claude",
+            dir: claude_dir.clone(),
+            role_tags: ["root", "worker"],
+            enabled: true,
+        })
+    }
+    if codex_dir.len() > 0u64 {
+        out.push(InstanceConfig {
+            id: "codex-1",
+            provider: "codex",
+            dir: codex_dir.clone(),
+            role_tags: ["root", "worker"],
+            enabled: true,
+        })
+    }
+    out
+}
+
+pub fn clone_instances(src: Vec<InstanceConfig>) -> Vec<InstanceConfig> {
+    let out: Vec<InstanceConfig> = Vec.new<InstanceConfig>()
+    for inst in src {
+        out.push(InstanceConfig {
+            id: inst.id.clone(),
+            provider: inst.provider.clone(),
+            dir: inst.dir.clone(),
+            role_tags: inst.role_tags.clone(),
+            enabled: inst.enabled,
+        })
+    }
+    out
+}

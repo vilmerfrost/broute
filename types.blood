@@ -2,7 +2,7 @@ namespace broute
 
 // Shared types, constants, formatting helpers, and zero-copy byte utilities for broute.
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 pub const STREAM_BUF_CAP: u64 = 262144u64
 pub const MAX_LINE_BYTES: u64 = 4194304u64
 pub const ZERO_EDIT_BURN_THRESHOLD: u64 = 40000u64
@@ -14,6 +14,9 @@ pub const COOLDOWN_WINDOW_SECS: i64 = 900i64
 pub enum Provider {
     Claude,
     Codex,
+    Antigravity,
+    FactoryDroid,
+    Muse,
     Unknown,
 }
 
@@ -21,8 +24,25 @@ pub fn provider_name(p: Provider) -> str {
     match p {
         Provider.Claude => "claude",
         Provider.Codex => "codex",
+        Provider.Antigravity => "antigravity",
+        Provider.FactoryDroid => "factory-droid",
+        Provider.Muse => "muse",
         Provider.Unknown => "unknown",
     }
+}
+
+pub fn parse_provider(name: str) -> Provider {
+    let raw: [u8] = name.trim()
+    if bytes_contains_ci(raw, "claude") { return Provider.Claude }
+    if bytes_contains_ci(raw, "codex") || bytes_contains_ci(raw, "openai") { return Provider.Codex }
+    if bytes_contains_ci(raw, "antigravity") || bytes_eq(raw, "ag") || bytes_eq(raw, "agy") {
+        return Provider.Antigravity
+    }
+    if bytes_contains_ci(raw, "factory") || bytes_contains_ci(raw, "droid") {
+        return Provider.FactoryDroid
+    }
+    if bytes_contains_ci(raw, "muse") { return Provider.Muse }
+    Provider.Unknown
 }
 
 @derive(std.Eq, std.Hash, std.Show, Copy)
@@ -72,6 +92,20 @@ pub fn spin_kind_name(k: SpinKind) -> str {
 }
 
 @derive(std.Eq, std.Json)
+pub struct InstanceConfig {
+    pub id: str,
+    pub provider: str,
+    pub dir: str,
+    pub role_tags: Vec<str> = Vec.new<str>(),
+    pub enabled: bool = true,
+}
+
+@derive(std.Eq, std.Json)
+pub struct InstancesConfig {
+    pub instances: Vec<InstanceConfig>,
+}
+
+@derive(std.Eq, std.Json)
 pub struct BucketModelStat {
     pub bucket: str,
     pub model: str,
@@ -88,6 +122,8 @@ pub struct BucketModelStat {
     pub rate_limit_hits: u64,
     pub spin_sessions: u64,
     pub spin_count: u64,
+    pub superseded: bool = false,
+    pub superseded_by: str = "",
 }
 
 @derive(std.Eq, std.Json)
@@ -105,6 +141,7 @@ pub struct LearnReport {
 @derive(std.Eq, std.Json)
 pub struct SpinAlert {
     pub kind: str,
+    pub instance_id: str = "",
     pub provider: str,
     pub model: str,
     pub bucket: str,
@@ -126,8 +163,10 @@ pub struct SpinReport {
 
 @derive(std.Eq, std.Json)
 pub struct QuotaEntry {
+    pub instance_id: str = "",
     pub model: str,
     pub provider: str = "",
+    pub role_tags: Vec<str> = Vec.new<str>(),
     pub headroom_pct: f64,
     pub recent_429: u64 = 0u64,
     pub cooldown_active: bool = false,
@@ -143,6 +182,7 @@ pub struct QuotaEntry {
 @derive(std.Eq, std.Json)
 pub struct QuotaSnapshot {
     pub entries: Vec<QuotaEntry>,
+    pub superseded_filtered: Vec<str> = Vec.new<str>(),
 }
 
 @derive(std.Eq, std.Json)
@@ -155,12 +195,14 @@ pub struct QuotaReport {
     pub bytes_scanned: u64,
     pub elapsed_ms: f64,
     pub entries: Vec<QuotaEntry>,
+    pub superseded_filtered: Vec<str> = Vec.new<str>(),
 }
 
 @derive(std.Eq, std.Json)
 pub struct WatchAlert {
     pub timestamp: str,
     pub kind: str,
+    pub instance_id: str = "",
     pub provider: str,
     pub model: str,
     pub bucket: str,
@@ -192,6 +234,13 @@ pub struct WatchReport {
 }
 
 @derive(std.Eq, std.Json)
+pub struct DeprecatedRule {
+    pub model: str,
+    pub superseded_by: str = "",
+    pub reason: str = "",
+}
+
+@derive(std.Eq, std.Json)
 pub struct PolicyRule {
     pub bucket: str,
     pub qualified_models: Vec<str>,
@@ -199,11 +248,15 @@ pub struct PolicyRule {
 
 @derive(std.Eq, std.Json)
 pub struct PolicyConfig {
-    pub rules: Vec<PolicyRule>,
+    pub rules: Vec<PolicyRule> = Vec.new<PolicyRule>(),
+    pub deprecated: Vec<DeprecatedRule> = Vec.new<DeprecatedRule>(),
+    pub allowed_models: Vec<str> = Vec.new<str>(),
 }
 
 @derive(std.Eq, std.Json)
 pub struct PickCandidate {
+    pub instance_id: str = "",
+    pub provider: str = "",
     pub model: str,
     pub score: f64,
     pub win_rate: f64,
@@ -217,10 +270,13 @@ pub struct PickCandidate {
 pub struct PickResult {
     pub disabled: bool,
     pub bucket: str,
+    pub instance_id: str = "",
+    pub provider: str = "",
     pub model: str,
     pub fallbacks: Vec<str>,
     pub reason: str,
     pub latency_us: u64,
+    pub superseded_filtered: Vec<str> = Vec.new<str>(),
     pub candidates: Vec<PickCandidate>,
 }
 
@@ -231,6 +287,7 @@ pub struct SpinHit {
 }
 
 pub struct SessionSummary {
+    pub instance_id: str,
     pub provider: Provider,
     pub model: str,
     pub bucket: TaskBucket,
@@ -249,6 +306,7 @@ pub struct SessionSummary {
 
 pub struct FileEntry {
     pub path: str,
+    pub instance_id: str,
     pub provider: Provider,
     pub mtime_ns: i64,
     pub size: u64,
@@ -481,6 +539,21 @@ priv fn parse_ascii_digits(data: [u8], start: u64, count: u64) -> Option<i64> {
         i = i + 1u64
     }
     .Some(acc)
+}
+
+// Normalize Unix integer timestamps (seconds, milliseconds, microseconds, or nanoseconds) to nanoseconds.
+pub fn normalize_unix_ts_ns(raw_val: i64) -> i64 {
+    if raw_val <= 0i64 { return 0i64 }
+    if raw_val >= 100000000000000000i64 {
+        return raw_val
+    }
+    if raw_val >= 100000000000000i64 {
+        return raw_val * 1000i64
+    }
+    if raw_val >= 100000000000i64 {
+        return raw_val * 1000000i64
+    }
+    raw_val * 1000000000i64
 }
 
 // Fast zero-allocation RFC 3339 timestamp parser returning Unix nanoseconds.

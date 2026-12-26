@@ -192,7 +192,7 @@ test "watch_incremental_byte_offset_detects_appended_4x_tool_error_fast" {
         let init_len: u64 = init_text.len()
         write_fixture(session_path, init_text)?
 
-        let watcher = new_watch_state("/w_claude", "", alerts_dir, 0u64)
+        let watcher = new_watch_state_instances(instances_from_legacy_dirs("/w_claude", ""), alerts_dir, .None, 0u64)
 
         // Cycle 1: initial read -> reads init_len bytes, 0 spin alerts.
         let c1 = run_watch_cycle(mut watcher)

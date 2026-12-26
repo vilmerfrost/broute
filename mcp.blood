@@ -1,14 +1,13 @@
 namespace broute
 
 // Thin advisory MCP server over stdio JSON-RPC 2.0 (`broute mcp`).
-// Exposes `broute_pick`, `broute_spin_check`, and `broute_quota`.
-// Honors BROUTE_OFF=1 and never overrides explicit user model choices.
+// Exposes `broute_pick`, `broute_spin_check`, and `broute_quota` across multi-provider instances.
+// Honors BROUTE_OFF=1, never overrides explicit user model choices, and filters 100% of superseded models.
 
 pub struct McpConfig {
     pub stats_path: str,
     pub alerts_dir: str,
-    pub claude_dir: str,
-    pub codex_dir: str,
+    pub instances: Vec<InstanceConfig>,
     pub policy_path: str,
 }
 
@@ -24,10 +23,13 @@ pub struct McpPickPayload {
     pub advisory_only: bool,
     pub overridden: bool,
     pub explicit_model: str,
+    pub instance_id: str = "",
+    pub provider: str = "",
     pub model: str,
     pub recommended_model: str,
     pub bucket: str,
     pub fallbacks: Vec<str>,
+    pub superseded_filtered: Vec<str> = Vec.new<str>(),
     pub reason: str,
     pub latency_us: u64,
     pub candidates: Vec<PickCandidate>,
@@ -81,9 +83,9 @@ priv fn mcp_initialize_result() -> str {
 priv fn mcp_tools_list_result() -> str {
     let b = std.bytes.Bytes.with_capacity(2048u64)
     b.push_str("{\"tools\":[")
-    b.push_str("{\"name\":\"broute_pick\",\"description\":\"Advisory qualification-before-quota model picker. Honors BROUTE_OFF=1 and never overrides explicit user model choices.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"description\":\"Task description to classify and route\"},\"files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional target file paths\"},\"explicit_model\":{\"type\":\"string\",\"description\":\"If user explicitly chose a model, preserved without override\"},\"live_quota\":{\"type\":\"boolean\",\"description\":\"Scan live local transcripts for 5h/7d quota pressure before picking\"},\"quota_json\":{\"type\":\"string\",\"description\":\"Optional path to quota snapshot JSON\"}},\"required\":[\"task\"]}},")
-    b.push_str("{\"name\":\"broute_spin_check\",\"description\":\"Detect spinning/stuck local agent sessions (REPEATED_TOOL_ERROR, ZERO_EDIT_BURN, TEST_THRASH) or read watch alerts. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"hours\":{\"type\":\"integer\",\"description\":\"Rolling lookback hours (default 24)\"},\"session\":{\"type\":\"string\",\"description\":\"Optional single session JSONL path\"},\"from_alerts_dir\":{\"type\":\"boolean\",\"description\":\"Read compact alerts from configured --alerts-dir\"}}}},")
-    b.push_str("{\"name\":\"broute_quota\",\"description\":\"Read-only empirical 5h/7d quota headroom and 429 cooldown pressure scanner across local Claude and Codex transcripts. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"window_hours\":{\"type\":\"integer\",\"description\":\"Short rolling window in hours (default 5)\"},\"weekly_days\":{\"type\":\"integer\",\"description\":\"Weekly rolling window in days (default 7)\"}}}}")
+    b.push_str("{\"name\":\"broute_pick\",\"description\":\"Advisory fleet qualification-before-quota model & instance picker with strict latest-model supersession. Honors BROUTE_OFF=1 and never overrides explicit user model choices.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"description\":\"Task description to classify and route\"},\"files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional target file paths\"},\"explicit_model\":{\"type\":\"string\",\"description\":\"If user explicitly chose a model, preserved without override\"},\"tag\":{\"type\":\"string\",\"description\":\"Optional role/fence tag filter (e.g. fenced, root, worker)\"},\"live_quota\":{\"type\":\"boolean\",\"description\":\"Scan live local transcripts across instances for 5h/7d quota pressure before picking\"},\"quota_json\":{\"type\":\"string\",\"description\":\"Optional path to quota snapshot JSON\"}},\"required\":[\"task\"]}},")
+    b.push_str("{\"name\":\"broute_spin_check\",\"description\":\"Detect spinning/stuck local agent sessions (REPEATED_TOOL_ERROR, ZERO_EDIT_BURN, TEST_THRASH) across multi-provider instances or read watch alerts. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"hours\":{\"type\":\"integer\",\"description\":\"Rolling lookback hours (default 24)\"},\"session\":{\"type\":\"string\",\"description\":\"Optional single session JSONL path\"},\"from_alerts_dir\":{\"type\":\"boolean\",\"description\":\"Read compact alerts from configured --alerts-dir\"}}}},")
+    b.push_str("{\"name\":\"broute_quota\",\"description\":\"Read-only empirical 5h/7d fleet quota headroom and 429 cooldown scanner across local multi-account provider instances (filters superseded models). Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"window_hours\":{\"type\":\"integer\",\"description\":\"Short rolling window in hours (default 5)\"},\"weekly_days\":{\"type\":\"integer\",\"description\":\"Weekly rolling window in days (default 7)\"}}}}")
     b.push_str("]}")
     bytes_to_str(b)
 }
@@ -97,6 +99,7 @@ priv fn handle_tool_pick(
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
     let task: str = ""
     let explicit_model: str = ""
+    let tag: str = ""
     let live_quota: bool = false
     let quota_json_path: str = ""
     let files: Vec<str> = Vec.new<str>()
@@ -105,6 +108,7 @@ priv fn handle_tool_pick(
         if args.kind()? is .Object {
             if args.opt_str("task")? is .Some(t) { task = t }
             if args.opt_str("explicit_model")? is .Some(em) { explicit_model = em.trim() }
+            if args.opt_str("tag")? is .Some(tg) { tag = tg.trim() }
             live_quota = args.bool_or("live_quota", false)?
             if args.opt_str("quota_json")? is .Some(qp) { quota_json_path = qp }
             if args.opt_field("files")? is .Some(fc_raw) {
@@ -126,10 +130,13 @@ priv fn handle_tool_pick(
             advisory_only: true,
             overridden: false,
             explicit_model: explicit_model.clone(),
+            instance_id: "",
+            provider: "",
             model: explicit_model,
             recommended_model: "",
             bucket: "",
             fallbacks: Vec.new<str>(),
+            superseded_filtered: Vec.new<str>(),
             reason: "routing disabled via BROUTE_OFF=1",
             latency_us: 0u64,
             candidates: Vec.new<PickCandidate>(),
@@ -148,13 +155,21 @@ priv fn handle_tool_pick(
             std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None
         }
     } else if live_quota {
-        let qrep = run_quota(cfg.claude_dir, cfg.codex_dir, 5u64, 7u64)
+        let qrep = run_quota_instances(clone_instances(cfg.instances), 5u64, 7u64, policy_opt)
         .Some(quota_snapshot_from_report(qrep))
     } else {
         .None
     }
 
-    let picked = pick_model(report_opt, task, files, quota_opt, policy_opt)
+    let picked = pick_model_fleet(
+        report_opt,
+        task,
+        files,
+        quota_opt,
+        policy_opt,
+        clone_instances(cfg.instances),
+        tag,
+    )
     let eff_model: str = if explicit_model.len() > 0u64 {
         explicit_model.clone()
     } else {
@@ -171,10 +186,13 @@ priv fn handle_tool_pick(
         advisory_only: true,
         overridden: false,
         explicit_model: explicit_model,
+        instance_id: picked.instance_id,
+        provider: picked.provider,
         model: eff_model,
         recommended_model: picked.model,
         bucket: picked.bucket,
         fallbacks: picked.fallbacks,
+        superseded_filtered: picked.superseded_filtered,
         reason: eff_reason,
         latency_us: picked.latency_us,
         candidates: picked.candidates,
@@ -184,6 +202,7 @@ priv fn handle_tool_pick(
 
 priv fn handle_tool_spin_check(
     cfg: McpConfig,
+    policy_opt: Option<PolicyConfig>,
     args_opt: Option<std.json.Cursor>,
     id_raw: [u8],
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
@@ -218,12 +237,13 @@ priv fn handle_tool_spin_check(
         return mcp_tool_result(id_raw, std.json.encode(payload), false)
     }
 
-    let rep = run_spin_check(cfg.claude_dir, cfg.codex_dir, hours, session)
+    let rep = run_spin_check_instances(clone_instances(cfg.instances), hours, session, policy_opt)
     mcp_tool_result(id_raw, std.json.encode(rep), false)
 }
 
 priv fn handle_tool_quota(
     cfg: McpConfig,
+    policy_opt: Option<PolicyConfig>,
     args_opt: Option<std.json.Cursor>,
     id_raw: [u8],
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
@@ -244,7 +264,7 @@ priv fn handle_tool_quota(
         }
     }
 
-    let rep = run_quota(cfg.claude_dir, cfg.codex_dir, window_hours, weekly_days)
+    let rep = run_quota_instances(clone_instances(cfg.instances), window_hours, weekly_days, policy_opt)
     mcp_tool_result(id_raw, std.json.encode(rep), false)
 }
 
@@ -305,10 +325,10 @@ pub fn handle_mcp_request(
                     return .Some(handle_tool_pick(cfg, report_opt, policy_opt, args_opt, id_raw)?)
                 }
                 if bytes_eq(tname, "broute_spin_check") {
-                    return .Some(handle_tool_spin_check(cfg, args_opt, id_raw)?)
+                    return .Some(handle_tool_spin_check(cfg, policy_opt, args_opt, id_raw)?)
                 }
                 if bytes_eq(tname, "broute_quota") {
-                    return .Some(handle_tool_quota(cfg, args_opt, id_raw)?)
+                    return .Some(handle_tool_quota(cfg, policy_opt, args_opt, id_raw)?)
                 }
                 return .Some(mcp_jsonrpc_err(id_raw, -32602i64, "Unknown tool"))
             }

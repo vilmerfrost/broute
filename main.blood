@@ -1,38 +1,26 @@
 namespace broute
 
 // CLI entrypoint for broute: learn, spin-check, pick, quota, watch, mcp.
+// Supports repeatable --instance <id>:<provider>:<path>[:tags], --instances PATH (instances.toml),
+// zero-config local multi-account auto-discovery, --policy policy.toml, and --tag routing.
 
 pub fn version() -> str {
     VERSION
 }
 
 priv fn usage_text() -> str {
-    let b = std.bytes.Bytes.with_capacity(768u64)
+    let b = std.bytes.Bytes.with_capacity(1024u64)
     let ver = version()
-    b.push_str("broute ${ver} — Blood multi-provider win-rate router, quota estimator & spin watcher\n\n")
+    b.push_str("broute ${ver} — Blood multi-account fleet router, quota estimator & spin watcher\n\n")
     b.push_str("Usage:\n")
-    b.push_str("  broute learn [--claude-dir PATH] [--codex-dir PATH] [--days N] [--limit N] [--out PATH] [--json]\n")
-    b.push_str("  broute spin-check [--claude-dir PATH] [--codex-dir PATH] [--hours N] [--session PATH] [--json]\n")
-    b.push_str("  broute pick [--stats PATH] --task \"...\" [--files f1,f2] [--quota-json PATH] [--live-quota] [--policy PATH] [--json]\n")
-    b.push_str("  broute quota [--claude-dir PATH] [--codex-dir PATH] [--window-hours 5] [--weekly-days 7] [--out PATH] [--json]\n")
-    b.push_str("  broute watch [--claude-dir PATH] [--codex-dir PATH] [--alerts-dir PATH] [--interval-ms 1000] [--once] [--max-cycles N] [--json]\n")
-    b.push_str("  broute mcp [--stats PATH] [--alerts-dir PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH]\n")
+    b.push_str("  broute learn [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--days N] [--limit N] [--out PATH] [--json]\n")
+    b.push_str("  broute spin-check [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--hours N] [--session PATH] [--json]\n")
+    b.push_str("  broute pick [--stats PATH] --task \"...\" [--files f1,f2] [--tag TAG] [--quota-json PATH] [--live-quota] [--instance ID:PROV:PATH]... [--instances PATH] [--policy PATH] [--json]\n")
+    b.push_str("  broute quota [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--window-hours 5] [--weekly-days 7] [--out PATH] [--json]\n")
+    b.push_str("  broute watch [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--alerts-dir PATH] [--interval-ms 1000] [--once] [--max-cycles N] [--json]\n")
+    b.push_str("  broute mcp [--stats PATH] [--alerts-dir PATH] [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH]\n")
     b.push_str("  broute --version | --help\n")
     bytes_to_str(b)
-}
-
-priv fn default_claude_dir() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("HOME") is .Some(home) {
-        return std.path.join(home, ".claude/projects")
-    }
-    ""
-}
-
-priv fn default_codex_dir() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("HOME") is .Some(home) {
-        return std.path.join(home, ".codex/sessions")
-    }
-    ""
 }
 
 priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
@@ -77,9 +65,87 @@ priv fn take_opt_val(args: Vec<str>, mut i: u64, flag: str) -> Option<str> {
     .None
 }
 
+priv fn resolve_cli_instances(
+    cmd_name: str,
+    instances_file: str,
+    explicit_specs: Vec<str>,
+    claude_dir: str,
+    codex_dir: str,
+    has_explicit_sources: bool,
+) -> Option<Vec<InstanceConfig>> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if !has_explicit_sources {
+        return .Some(discover_local_instances())
+    }
+
+    let out: Vec<InstanceConfig> = Vec.new<InstanceConfig>()
+    if instances_file.len() > 0u64 {
+        let loaded_opt: Option<Vec<InstanceConfig>> = try {
+            .Some(load_instances_file(instances_file)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+                write_stderr("broute ${cmd_name}: failed to load --instances from ${instances_file}")
+                return .None
+            }
+        }
+        if loaded_opt is .Some(loaded) {
+            for inst in loaded {
+                out.push(InstanceConfig {
+                    id: inst.id.clone(),
+                    provider: inst.provider.clone(),
+                    dir: inst.dir.clone(),
+                    role_tags: inst.role_tags.clone(),
+                    enabled: inst.enabled,
+                })
+            }
+        }
+    }
+
+    for spec in explicit_specs {
+        if parse_instance_flag(spec) is .Some(inst) {
+            out.push(move inst)
+        } else {
+            write_stderr("broute ${cmd_name}: invalid --instance '${spec}' (expected id:provider:path[:tag1,tag2])")
+            return .None
+        }
+    }
+
+    for legacy in instances_from_legacy_dirs(
+        if claude_dir.len() > 0u64 { expand_tilde(claude_dir) } else { "" },
+        if codex_dir.len() > 0u64 { expand_tilde(codex_dir) } else { "" },
+    ) {
+        out.push(InstanceConfig {
+            id: legacy.id.clone(),
+            provider: legacy.provider.clone(),
+            dir: legacy.dir.clone(),
+            role_tags: legacy.role_tags.clone(),
+            enabled: legacy.enabled,
+        })
+    }
+
+    .Some(out)
+}
+
+priv fn load_opt_policy(cmd_name: str, policy_path: str) -> Option<Option<PolicyConfig>> needs { std.sys.Fs, std.sys.Stdio } {
+    if policy_path.len() == 0u64 {
+        return .Some(.None)
+    }
+    try {
+        .Some(.Some(load_policy_config(policy_path)?))
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+            write_stderr("broute ${cmd_name}: failed to load --policy from ${policy_path}")
+            .None
+        }
+    }
+}
+
 priv fn cmd_learn(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let claude_dir: str = default_claude_dir()
-    let codex_dir: str = default_codex_dir()
+    let claude_dir: str = ""
+    let codex_dir: str = ""
+    let instances_file: str = ""
+    let explicit_specs: Vec<str> = Vec.new<str>()
+    let has_explicit_sources: bool = false
+    let policy_path: str = ""
     let days: u64 = 14u64
     let limit: u64 = 0u64
     let out_path: str = ""
@@ -92,10 +158,20 @@ priv fn cmd_learn(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
             return write_stdout(usage_text())
         } else if a == "--json" {
             as_json = true
+        } else if take_opt_val(args, mut i, "--instance") is .Some(v) {
+            explicit_specs.push(v)
+            has_explicit_sources = true
+        } else if take_opt_val(args, mut i, "--instances") is .Some(v) {
+            instances_file = v
+            has_explicit_sources = true
         } else if take_opt_val(args, mut i, "--claude-dir") is .Some(v) {
             claude_dir = v
+            has_explicit_sources = true
         } else if take_opt_val(args, mut i, "--codex-dir") is .Some(v) {
             codex_dir = v
+            has_explicit_sources = true
+        } else if take_opt_val(args, mut i, "--policy") is .Some(v) {
+            policy_path = v
         } else if take_opt_val(args, mut i, "--days") is .Some(v) {
             days = try { std.num.parse_u64(v)? } catch {
                 std.Malformed { .. } | std.Overflow { .. } => {
@@ -119,7 +195,23 @@ priv fn cmd_learn(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         i = i + 1u64
     }
 
-    let rep = run_learn(claude_dir, codex_dir, days, limit)
+    let insts: Vec<InstanceConfig> = match resolve_cli_instances(
+        "learn",
+        instances_file,
+        explicit_specs,
+        claude_dir,
+        codex_dir,
+        has_explicit_sources,
+    ) {
+        .Some(v) => v,
+        .None => return 1u8,
+    }
+    let policy_opt: Option<PolicyConfig> = match load_opt_policy("learn", policy_path) {
+        .Some(p) => p,
+        .None => return 1u8,
+    }
+
+    let rep = run_learn_instances(insts, days, limit, policy_opt)
     let pretty: str = pretty_json(std.json.encode(rep))
 
     if out_path.len() > 0u64 {
@@ -151,8 +243,12 @@ priv fn cmd_learn(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
 }
 
 priv fn cmd_spin_check(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let claude_dir: str = default_claude_dir()
-    let codex_dir: str = default_codex_dir()
+    let claude_dir: str = ""
+    let codex_dir: str = ""
+    let instances_file: str = ""
+    let explicit_specs: Vec<str> = Vec.new<str>()
+    let has_explicit_sources: bool = false
+    let policy_path: str = ""
     let hours: u64 = 48u64
     let session_path: str = ""
     let as_json: bool = false
@@ -164,10 +260,20 @@ priv fn cmd_spin_check(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
             return write_stdout(usage_text())
         } else if a == "--json" {
             as_json = true
+        } else if take_opt_val(args, mut i, "--instance") is .Some(v) {
+            explicit_specs.push(v)
+            has_explicit_sources = true
+        } else if take_opt_val(args, mut i, "--instances") is .Some(v) {
+            instances_file = v
+            has_explicit_sources = true
         } else if take_opt_val(args, mut i, "--claude-dir") is .Some(v) {
             claude_dir = v
+            has_explicit_sources = true
         } else if take_opt_val(args, mut i, "--codex-dir") is .Some(v) {
             codex_dir = v
+            has_explicit_sources = true
+        } else if take_opt_val(args, mut i, "--policy") is .Some(v) {
+            policy_path = v
         } else if take_opt_val(args, mut i, "--hours") is .Some(v) {
             hours = try { std.num.parse_u64(v)? } catch {
                 std.Malformed { .. } | std.Overflow { .. } => {
@@ -184,7 +290,27 @@ priv fn cmd_spin_check(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
         i = i + 1u64
     }
 
-    let rep = run_spin_check(claude_dir, codex_dir, hours, session_path)
+    let insts: Vec<InstanceConfig> = if session_path.len() > 0u64 && !has_explicit_sources {
+        Vec.new<InstanceConfig>()
+    } else {
+        match resolve_cli_instances(
+            "spin-check",
+            instances_file,
+            explicit_specs,
+            claude_dir,
+            codex_dir,
+            has_explicit_sources,
+        ) {
+            .Some(v) => v,
+            .None => return 1u8,
+        }
+    }
+    let policy_opt: Option<PolicyConfig> = match load_opt_policy("spin-check", policy_path) {
+        .Some(p) => p,
+        .None => return 1u8,
+    }
+
+    let rep = run_spin_check_instances(insts, hours, session_path, policy_opt)
     if as_json {
         let pretty: str = pretty_json(std.json.encode(rep))
         return write_stdout("${pretty}\n")
@@ -196,10 +322,14 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     let stats_path: str = ""
     let task: str = ""
     let files_csv: str = ""
+    let tag: str = ""
     let quota_path: str = ""
     let live_quota: bool = false
-    let claude_dir: str = default_claude_dir()
-    let codex_dir: str = default_codex_dir()
+    let claude_dir: str = ""
+    let codex_dir: str = ""
+    let instances_file: str = ""
+    let explicit_specs: Vec<str> = Vec.new<str>()
+    let has_explicit_sources: bool = false
     let window_hours: u64 = 5u64
     let weekly_days: u64 = 7u64
     let policy_path: str = ""
@@ -220,12 +350,22 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             task = v
         } else if take_opt_val(args, mut i, "--files") is .Some(v) {
             files_csv = v
+        } else if take_opt_val(args, mut i, "--tag") is .Some(v) {
+            tag = v.trim()
         } else if take_opt_val(args, mut i, "--quota-json") is .Some(v) {
             quota_path = v
+        } else if take_opt_val(args, mut i, "--instance") is .Some(v) {
+            explicit_specs.push(v)
+            has_explicit_sources = true
+        } else if take_opt_val(args, mut i, "--instances") is .Some(v) {
+            instances_file = v
+            has_explicit_sources = true
         } else if take_opt_val(args, mut i, "--claude-dir") is .Some(v) {
             claude_dir = v
+            has_explicit_sources = true
         } else if take_opt_val(args, mut i, "--codex-dir") is .Some(v) {
             codex_dir = v
+            has_explicit_sources = true
         } else if take_opt_val(args, mut i, "--window-hours") is .Some(v) {
             window_hours = try { std.num.parse_u64(v)? } catch {
                 std.Malformed { .. } | std.Overflow { .. } => {
@@ -276,6 +416,27 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         .None
     }
 
+    let policy_opt: Option<PolicyConfig> = match load_opt_policy("pick", policy_path) {
+        .Some(p) => p,
+        .None => return 1u8,
+    }
+
+    let insts: Vec<InstanceConfig> = if has_explicit_sources || live_quota || tag.len() > 0u64 {
+        match resolve_cli_instances(
+            "pick",
+            instances_file,
+            explicit_specs,
+            claude_dir,
+            codex_dir,
+            has_explicit_sources,
+        ) {
+            .Some(v) => v,
+            .None => return 1u8,
+        }
+    } else {
+        Vec.new<InstanceConfig>()
+    }
+
     let quota_opt: Option<QuotaSnapshot> = if quota_path.len() > 0u64 {
         try {
             .Some(load_quota_snapshot(quota_path)?)
@@ -286,21 +447,8 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             }
         }
     } else if live_quota {
-        let qrep = run_quota(claude_dir, codex_dir, window_hours, weekly_days)
+        let qrep = run_quota_instances(clone_instances(insts), window_hours, weekly_days, policy_opt)
         .Some(quota_snapshot_from_report(qrep))
-    } else {
-        .None
-    }
-
-    let policy_opt: Option<PolicyConfig> = if policy_path.len() > 0u64 {
-        try {
-            .Some(load_policy_config(policy_path)?)
-        } catch {
-            std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
-                write_stderr("broute pick: failed to load --policy from ${policy_path}")
-                return 1u8
-            }
-        }
     } else {
         .None
     }
@@ -311,7 +459,7 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         Vec.new<str>()
     }
 
-    let res = pick_model(report_opt, task, files, quota_opt, policy_opt)
+    let res = pick_model_fleet(report_opt, task, files, quota_opt, policy_opt, insts, tag)
     if as_json {
         let pretty: str = pretty_json(std.json.encode(res))
         return write_stdout("${pretty}\n")
@@ -320,8 +468,12 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
 }
 
 priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let claude_dir: str = default_claude_dir()
-    let codex_dir: str = default_codex_dir()
+    let claude_dir: str = ""
+    let codex_dir: str = ""
+    let instances_file: str = ""
+    let explicit_specs: Vec<str> = Vec.new<str>()
+    let has_explicit_sources: bool = false
+    let policy_path: str = ""
     let window_hours: u64 = 5u64
     let weekly_days: u64 = 7u64
     let out_path: str = ""
@@ -334,10 +486,20 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
             return write_stdout(usage_text())
         } else if a == "--json" {
             as_json = true
+        } else if take_opt_val(args, mut i, "--instance") is .Some(v) {
+            explicit_specs.push(v)
+            has_explicit_sources = true
+        } else if take_opt_val(args, mut i, "--instances") is .Some(v) {
+            instances_file = v
+            has_explicit_sources = true
         } else if take_opt_val(args, mut i, "--claude-dir") is .Some(v) {
             claude_dir = v
+            has_explicit_sources = true
         } else if take_opt_val(args, mut i, "--codex-dir") is .Some(v) {
             codex_dir = v
+            has_explicit_sources = true
+        } else if take_opt_val(args, mut i, "--policy") is .Some(v) {
+            policy_path = v
         } else if take_opt_val(args, mut i, "--window-hours") is .Some(v) {
             window_hours = try { std.num.parse_u64(v)? } catch {
                 std.Malformed { .. } | std.Overflow { .. } => {
@@ -361,7 +523,23 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         i = i + 1u64
     }
 
-    let rep = run_quota(claude_dir, codex_dir, window_hours, weekly_days)
+    let insts: Vec<InstanceConfig> = match resolve_cli_instances(
+        "quota",
+        instances_file,
+        explicit_specs,
+        claude_dir,
+        codex_dir,
+        has_explicit_sources,
+    ) {
+        .Some(v) => v,
+        .None => return 1u8,
+    }
+    let policy_opt: Option<PolicyConfig> = match load_opt_policy("quota", policy_path) {
+        .Some(p) => p,
+        .None => return 1u8,
+    }
+
+    let rep = run_quota_instances(insts, window_hours, weekly_days, policy_opt)
     let pretty: str = pretty_json(std.json.encode(rep))
 
     if out_path.len() > 0u64 {
@@ -393,8 +571,12 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
 }
 
 priv fn cmd_watch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let claude_dir: str = default_claude_dir()
-    let codex_dir: str = default_codex_dir()
+    let claude_dir: str = ""
+    let codex_dir: str = ""
+    let instances_file: str = ""
+    let explicit_specs: Vec<str> = Vec.new<str>()
+    let has_explicit_sources: bool = false
+    let policy_path: str = ""
     let alerts_dir: str = ""
     let interval_ms: u64 = 1000u64
     let once: bool = false
@@ -410,10 +592,20 @@ priv fn cmd_watch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
             once = true
         } else if a == "--json" {
             as_json = true
+        } else if take_opt_val(args, mut i, "--instance") is .Some(v) {
+            explicit_specs.push(v)
+            has_explicit_sources = true
+        } else if take_opt_val(args, mut i, "--instances") is .Some(v) {
+            instances_file = v
+            has_explicit_sources = true
         } else if take_opt_val(args, mut i, "--claude-dir") is .Some(v) {
             claude_dir = v
+            has_explicit_sources = true
         } else if take_opt_val(args, mut i, "--codex-dir") is .Some(v) {
             codex_dir = v
+            has_explicit_sources = true
+        } else if take_opt_val(args, mut i, "--policy") is .Some(v) {
+            policy_path = v
         } else if take_opt_val(args, mut i, "--alerts-dir") is .Some(v) {
             alerts_dir = v
         } else if take_opt_val(args, mut i, "--interval-ms") is .Some(v) {
@@ -437,7 +629,23 @@ priv fn cmd_watch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         i = i + 1u64
     }
 
-    let rep = run_watch(claude_dir, codex_dir, alerts_dir, interval_ms, once, max_cycles)
+    let insts: Vec<InstanceConfig> = match resolve_cli_instances(
+        "watch",
+        instances_file,
+        explicit_specs,
+        claude_dir,
+        codex_dir,
+        has_explicit_sources,
+    ) {
+        .Some(v) => v,
+        .None => return 1u8,
+    }
+    let policy_opt: Option<PolicyConfig> = match load_opt_policy("watch", policy_path) {
+        .Some(p) => p,
+        .None => return 1u8,
+    }
+
+    let rep = run_watch_instances(insts, alerts_dir, policy_opt, interval_ms, once, max_cycles)
     if as_json {
         let pretty: str = pretty_json(std.json.encode(rep))
         return write_stdout("${pretty}\n")
@@ -448,8 +656,11 @@ priv fn cmd_watch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
 priv fn cmd_mcp(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let stats_path: str = ""
     let alerts_dir: str = ""
-    let claude_dir: str = default_claude_dir()
-    let codex_dir: str = default_codex_dir()
+    let claude_dir: str = ""
+    let codex_dir: str = ""
+    let instances_file: str = ""
+    let explicit_specs: Vec<str> = Vec.new<str>()
+    let has_explicit_sources: bool = false
     let policy_path: str = ""
 
     let i: u64 = 1u64
@@ -461,10 +672,18 @@ priv fn cmd_mcp(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.C
             stats_path = v
         } else if take_opt_val(args, mut i, "--alerts-dir") is .Some(v) {
             alerts_dir = v
+        } else if take_opt_val(args, mut i, "--instance") is .Some(v) {
+            explicit_specs.push(v)
+            has_explicit_sources = true
+        } else if take_opt_val(args, mut i, "--instances") is .Some(v) {
+            instances_file = v
+            has_explicit_sources = true
         } else if take_opt_val(args, mut i, "--claude-dir") is .Some(v) {
             claude_dir = v
+            has_explicit_sources = true
         } else if take_opt_val(args, mut i, "--codex-dir") is .Some(v) {
             codex_dir = v
+            has_explicit_sources = true
         } else if take_opt_val(args, mut i, "--policy") is .Some(v) {
             policy_path = v
         } else {
@@ -474,11 +693,22 @@ priv fn cmd_mcp(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.C
         i = i + 1u64
     }
 
+    let insts: Vec<InstanceConfig> = match resolve_cli_instances(
+        "mcp",
+        instances_file,
+        explicit_specs,
+        claude_dir,
+        codex_dir,
+        has_explicit_sources,
+    ) {
+        .Some(v) => v,
+        .None => return 1u8,
+    }
+
     let cfg = McpConfig {
         stats_path: stats_path,
         alerts_dir: alerts_dir,
-        claude_dir: claude_dir,
-        codex_dir: codex_dir,
+        instances: insts,
         policy_path: policy_path,
     }
     run_mcp_server(cfg)
@@ -526,5 +756,5 @@ pub fn main() -> u8 {
 }
 
 test "version_nonempty" {
-    assert(version() == "0.1.0")
+    assert(version() == "0.2.0")
 }
