@@ -1,0 +1,430 @@
+namespace broute
+
+// Sub-2ms qualification-before-quota model picker.
+// Enforces strict task-tier qualification so high-risk tasks never downgrade to unqualified models.
+
+pub fn default_qualified_models(bucket: TaskBucket) -> Vec<str> {
+    match bucket {
+        TaskBucket.MultiFileImpl => [
+            "claude-opus-5-6",
+            "gpt-6.3-astra",
+            "claude-opus-4-6",
+            "gemini-4-neon",
+        ],
+        TaskBucket.BloodPkg => [
+            "claude-opus-5-6",
+            "gpt-6.3-astra",
+            "claude-opus-4-6",
+            "gemini-4-neon",
+        ],
+        TaskBucket.ReviewAudit => [
+            "gpt-6.3-astra",
+            "claude-opus-5-6",
+            "claude-sonnet-5-5",
+            "gpt-6.1-sol",
+            "gemini-4-neon",
+        ],
+        TaskBucket.OpsDebug => [
+            "gpt-6.3-astra",
+            "claude-opus-5-6",
+            "claude-sonnet-5-5",
+            "gpt-6.1-sol",
+            "gpt-6.2-sol",
+            "gemini-4-neon",
+        ],
+        TaskBucket.TightFix => [
+            "gpt-6.3-astra",
+            "claude-opus-5-6",
+            "claude-sonnet-5-5",
+            "gpt-6.1-sol",
+            "gpt-6.2-sol",
+            "gemini-4-neon",
+        ],
+        TaskBucket.DocsLint => [
+            "gpt-6.3-astra",
+            "gpt-6.1-sol",
+            "gpt-6.2-sol",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-opus-5-6",
+            "gemini-4-neon",
+        ],
+    }
+}
+
+pub fn suggest_qualified_fallback(bucket: TaskBucket, current_model: str) -> str {
+    let tier = default_qualified_models(bucket)
+    for m in tier {
+        if m != current_model {
+            return m.clone()
+        }
+    }
+    if tier.len() > 0u64 {
+        return tier[0u64].clone()
+    }
+    "claude-opus-5-6"
+}
+
+priv fn is_doc_file(f: str) -> bool {
+    let fb: [u8] = f
+    bytes_ends_with_ci(fb, ".md")
+        || bytes_ends_with_ci(fb, ".mdx")
+        || bytes_ends_with_ci(fb, ".txt")
+        || bytes_ends_with_ci(fb, ".rst")
+        || bytes_ends_with_ci(fb, ".json")
+        || bytes_ends_with_ci(fb, ".yaml")
+        || bytes_ends_with_ci(fb, ".yml")
+        || bytes_ends_with_ci(fb, ".toml")
+        || bytes_ends_with_ci(fb, ".gitignore")
+        || bytes_contains_ci(fb, "readme")
+        || bytes_contains_ci(fb, "changelog")
+        || bytes_contains_ci(fb, "license")
+}
+
+pub fn classify_task(task: str, files: Vec<str>) -> TaskBucket {
+    let tb: [u8] = task
+    let blood_file: bool = false
+    let doc_files: u64 = 0u64
+    let non_empty_files: u64 = 0u64
+
+    for f in files {
+        let trimmed = f.trim()
+        if trimmed.len() == 0u64 { continue }
+        non_empty_files = non_empty_files + 1u64
+        let fb: [u8] = trimmed
+        if bytes_ends_with_ci(fb, ".blood") || bytes_contains_ci(fb, "package.blood") {
+            blood_file = true
+        }
+        if is_doc_file(trimmed) {
+            doc_files = doc_files + 1u64
+        }
+    }
+
+    // 1. Blood package work.
+    if blood_file
+        || bytes_contains_ci(tb, ".blood")
+        || bytes_contains_ci(tb, "package.blood")
+        || bytes_contains_ci(tb, "blood check")
+        || bytes_contains_ci(tb, "blood test")
+        || bytes_contains_ci(tb, "blood package")
+        || bytes_contains_ci(tb, "in blood")
+    {
+        return TaskBucket.BloodPkg
+    }
+
+    let wants_review: bool = bytes_contains_ci(tb, "review")
+        || bytes_contains_ci(tb, "audit")
+        || bytes_contains_ci(tb, "inspect")
+        || bytes_contains_ci(tb, "critique")
+        || bytes_contains_ci(tb, "read-only")
+    let wants_impl: bool = bytes_contains_ci(tb, "implement")
+        || bytes_contains_ci(tb, "build")
+        || bytes_contains_ci(tb, "refactor")
+        || bytes_contains_ci(tb, "migrate")
+        || bytes_contains_ci(tb, "migration")
+        || bytes_contains_ci(tb, "add ")
+        || bytes_contains_ci(tb, "create ")
+        || bytes_contains_ci(tb, "fix ")
+    let wants_docs: bool = bytes_contains_ci(tb, "docs")
+        || bytes_contains_ci(tb, "readme")
+        || bytes_contains_ci(tb, "markdown")
+        || bytes_contains_ci(tb, "lint")
+        || bytes_contains_ci(tb, "format")
+        || bytes_contains_ci(tb, "typo")
+        || bytes_contains_ci(tb, "changelog")
+    let wants_ops: bool = bytes_contains_ci(tb, "deploy")
+        || bytes_contains_ci(tb, "docker")
+        || bytes_contains_ci(tb, "kubectl")
+        || bytes_contains_ci(tb, "systemd")
+        || bytes_contains_ci(tb, "launchctl")
+        || bytes_contains_ci(tb, "ssh")
+        || bytes_contains_ci(tb, "ops")
+        || bytes_contains_ci(tb, "incident")
+        || bytes_contains_ci(tb, "debug service")
+        || bytes_contains_ci(tb, "ci pipeline")
+        || bytes_contains_ci(tb, "daemon")
+    let wants_multi: bool = bytes_contains_ci(tb, "multi-file")
+        || bytes_contains_ci(tb, "end-to-end")
+        || bytes_contains_ci(tb, "e2e")
+        || bytes_contains_ci(tb, "architecture")
+        || bytes_contains_ci(tb, "auth")
+        || bytes_contains_ci(tb, "security")
+        || bytes_contains_ci(tb, "orchestrat")
+        || bytes_contains_ci(tb, "migration")
+        || bytes_contains_ci(tb, "refactor")
+        || bytes_contains_ci(tb, "slice ")
+
+    // 2. Review / audit (read-only).
+    if wants_review && !wants_impl {
+        return TaskBucket.ReviewAudit
+    }
+
+    // 3. Docs / lint / config only.
+    if non_empty_files > 0u64 && doc_files == non_empty_files {
+        return TaskBucket.DocsLint
+    }
+    if wants_docs && non_empty_files < 4u64 && !wants_multi && !wants_ops {
+        return TaskBucket.DocsLint
+    }
+
+    // 4. Ops / service debugging.
+    if wants_ops && non_empty_files < 4u64 {
+        return TaskBucket.OpsDebug
+    }
+
+    // 5. Multi-file / high-risk implementation.
+    if non_empty_files >= 4u64 || wants_multi {
+        return TaskBucket.MultiFileImpl
+    }
+
+    // 6. Tight fix (1-3 files or small scoped change).
+    TaskBucket.TightFix
+}
+
+priv fn qualified_for_bucket(bucket: TaskBucket, policy: Option<PolicyConfig>) -> Vec<str> {
+    let bname = bucket_name(bucket)
+    if policy is .Some(p) {
+        for r in p.rules {
+            if r.bucket == bname && r.qualified_models.len() > 0u64 {
+                let out: Vec<str> = Vec.new<str>()
+                for m in r.qualified_models {
+                    out.push(m.clone())
+                }
+                return out
+            }
+        }
+    }
+    default_qualified_models(bucket)
+}
+
+priv fn find_bucket_stat(rep: LearnReport, bname: str, model: str) -> Option<BucketModelStat> {
+    for s in rep.stats {
+        if s.bucket == bname && s.model == model {
+            return .Some(BucketModelStat {
+                bucket: s.bucket.clone(),
+                model: s.model.clone(),
+                sessions: s.sessions,
+                clean_sessions: s.clean_sessions,
+                clean_rate: s.clean_rate,
+                avg_turns: s.avg_turns,
+                avg_input_tokens: s.avg_input_tokens,
+                avg_output_tokens: s.avg_output_tokens,
+                avg_tokens: s.avg_tokens,
+                avg_files_edited: s.avg_files_edited,
+                compaction_sessions: s.compaction_sessions,
+                compaction_rate: s.compaction_rate,
+                rate_limit_hits: s.rate_limit_hits,
+                spin_sessions: s.spin_sessions,
+                spin_count: s.spin_count,
+            })
+        }
+    }
+    .None
+}
+
+priv fn model_global_prior(rep: LearnReport, model: str) -> f64 {
+    let sess: u64 = 0u64
+    let clean: u64 = 0u64
+    for s in rep.stats {
+        if s.model == model {
+            sess = sess + s.sessions
+            clean = clean + s.clean_sessions
+        }
+    }
+    if sess == 0u64 { return 0.72 }
+    (clean.to_f64() + 1.44) / (sess.to_f64() + 2.0)
+}
+
+priv fn lookup_quota(q: Option<QuotaSnapshot>, model: str) -> (f64, u64) {
+    if q is .Some(snap) {
+        for e in snap.entries {
+            if e.model == model {
+                let pct: f64 = std.num.clamp(e.headroom_pct, 0.0, 100.0)
+                return (pct, e.recent_429)
+            }
+        }
+    }
+    (80.0, 0u64)
+}
+
+pub fn pick_model(
+    report: Option<LearnReport>,
+    task: str,
+    files: Vec<str>,
+    quota: Option<QuotaSnapshot>,
+    policy: Option<PolicyConfig>,
+) -> PickResult needs { std.sys.Env, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+
+    if is_broute_off() {
+        let us: u64 = timer.elapsed_ns() / 1000u64
+        return PickResult {
+            disabled: true,
+            bucket: "",
+            model: "",
+            fallbacks: Vec.new<str>(),
+            reason: "routing disabled via BROUTE_OFF=1",
+            latency_us: us,
+            candidates: Vec.new<PickCandidate>(),
+        }
+    }
+
+    let bucket = classify_task(task, files)
+    let bname = bucket_name(bucket)
+    let qualified = qualified_for_bucket(bucket, policy)
+    let candidates: Vec<PickCandidate> = Vec.new<PickCandidate>()
+
+    let tier_idx: u64 = 0u64
+    while tier_idx < qualified.len() {
+        let model = qualified[tier_idx]
+        let (headroom_pct, q_429) = lookup_quota(quota, model)
+
+        let prior: f64 = 0.72
+        let win_rate: f64 = 0.72
+        let compaction_rate: f64 = 0.0
+        let spin_rate: f64 = 0.0
+        let efficiency: f64 = 0.65
+        let hist_429_rate: f64 = 0.0
+        let sessions: u64 = 0u64
+
+        if report is .Some(rep) {
+            prior = model_global_prior(rep, model)
+            if find_bucket_stat(rep, bname, model) is .Some(st) {
+                sessions = st.sessions
+                let denom: f64 = st.sessions.to_f64() + 2.0
+                win_rate = (st.clean_sessions.to_f64() + 2.0 * prior) / denom
+                compaction_rate = st.compaction_rate
+                spin_rate = if st.sessions > 0u64 {
+                    st.spin_sessions.to_f64() / st.sessions.to_f64()
+                } else {
+                    0.0
+                }
+                efficiency = 1.0 / (1.0 + st.avg_turns / 20.0 + st.avg_tokens.to_f64() / 200000.0)
+                hist_429_rate = if st.sessions > 0u64 {
+                    st.rate_limit_hits.to_f64() / st.sessions.to_f64()
+                } else {
+                    0.0
+                }
+            } else {
+                win_rate = prior
+            }
+        }
+
+        let reliability: f64 = std.num.clamp(win_rate - 0.15 * compaction_rate - 0.25 * spin_rate, 0.0, 1.0)
+        let headroom_norm: f64 = headroom_pct / 100.0
+        let penalty_raw: f64 = q_429.to_f64() * 0.10 + hist_429_rate * 0.15
+        let penalty: f64 = if penalty_raw > 0.35 { 0.35 } else { penalty_raw }
+        let tier_bonus: f64 = if tier_idx < 10u64 {
+            1.0 - tier_idx.to_f64() * 0.10
+        } else {
+            0.0
+        }
+
+        let raw_score: f64 = 0.45 * reliability + 0.15 * efficiency + 0.30 * headroom_norm + 0.10 * tier_bonus - penalty
+        let score: f64 = round3(if raw_score < 0.0 { 0.0 } else { raw_score })
+
+        candidates.push(PickCandidate {
+            model: model.clone(),
+            score: score,
+            win_rate: round3(win_rate),
+            quota_headroom_pct: round2(headroom_pct),
+            recent_429: q_429,
+            sessions: sessions,
+        })
+        tier_idx = tier_idx + 1u64
+    }
+
+    // Sort highest score first; deterministic tie-breaks.
+    candidates.sort_by(|a: PickCandidate, b: PickCandidate| -> std.Ordering {
+        if a.score > b.score { return std.Ordering.Less }
+        if a.score < b.score { return std.Ordering.Greater }
+        if a.win_rate > b.win_rate { return std.Ordering.Less }
+        if a.win_rate < b.win_rate { return std.Ordering.Greater }
+        if a.quota_headroom_pct > b.quota_headroom_pct { return std.Ordering.Less }
+        if a.quota_headroom_pct < b.quota_headroom_pct { return std.Ordering.Greater }
+        std.bytes.cmp(a.model, b.model)
+    })
+
+    let top_model: str = if candidates.len() > 0u64 { candidates[0u64].model.clone() } else { "claude-opus-5-6" }
+    let fallbacks: Vec<str> = Vec.new<str>()
+    let fi: u64 = 1u64
+    while fi < candidates.len() {
+        fallbacks.push(candidates[fi].model.clone())
+        fi = fi + 1u64
+    }
+
+    let reason: str = if candidates.len() > 0u64 {
+        let top = candidates[0u64]
+        let win_pct = fmt_fixed1(top.win_rate * 100.0)
+        let q_pct = fmt_fixed1(top.quota_headroom_pct)
+        if top.quota_headroom_pct < 10.0 {
+            "qualified for ${bname} (win=${win_pct}%, n=${top.sessions}, quota=${q_pct}% — qualified-only; quota tight)"
+        } else {
+            "qualified for ${bname} (win=${win_pct}%, n=${top.sessions}, quota=${q_pct}%, 429=${top.recent_429})"
+        }
+    } else {
+        "default qualified pick for ${bname}"
+    }
+
+    let latency_us: u64 = timer.elapsed_ns() / 1000u64
+    PickResult {
+        disabled: false,
+        bucket: bname,
+        model: top_model,
+        fallbacks: fallbacks,
+        reason: reason,
+        latency_us: latency_us,
+        candidates: candidates,
+    }
+}
+
+pub fn load_learn_report(path: str) -> LearnReport needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text(path)?
+    std.json.decode<LearnReport>(text)?
+}
+
+pub fn load_quota_snapshot(path: str) -> QuotaSnapshot needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text(path)?
+    std.json.decode<QuotaSnapshot>(text)?
+}
+
+pub fn load_policy_config(path: str) -> PolicyConfig needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text(path)?
+    std.json.decode<PolicyConfig>(text)?
+}
+
+pub fn format_pick_result(res: PickResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    if res.disabled {
+        out.push_str("broute pick: disabled (BROUTE_OFF=1) [")
+        out.push_u64(res.latency_us)
+        out.push_str(" us]\n")
+        return bytes_to_str(out)
+    }
+    out.push_str("pick: ")
+    out.push_str(res.model)
+    out.push_str(" | bucket: ")
+    out.push_str(res.bucket)
+    out.push_str(" | latency: ")
+    if res.latency_us >= 1000u64 {
+        out.push_str(fmt_fixed2(res.latency_us.to_f64() / 1000.0))
+        out.push_str(" ms")
+    } else {
+        out.push_u64(res.latency_us)
+        out.push_str(" us")
+    }
+    out.push_byte(10u8)
+
+    out.push_str("fallbacks: ")
+    if res.fallbacks.len() == 0u64 {
+        out.push_str("(none)")
+    } else {
+        out.push_str(std.text.join(res.fallbacks, ", "))
+    }
+    out.push_byte(10u8)
+
+    out.push_str("reason: ")
+    out.push_str(res.reason)
+    out.push_byte(10u8)
+    bytes_to_str(out)
+}

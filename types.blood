@@ -1,0 +1,414 @@
+namespace broute
+
+// Shared types, constants, formatting helpers, and zero-copy byte utilities for broute.
+
+pub const VERSION: str = "0.1.0"
+pub const STREAM_BUF_CAP: u64 = 262144u64
+pub const MAX_LINE_BYTES: u64 = 4194304u64
+pub const ZERO_EDIT_BURN_THRESHOLD: u64 = 40000u64
+pub const REPEATED_ERROR_THRESHOLD: u64 = 4u64
+pub const TEST_THRASH_THRESHOLD: u64 = 3u64
+
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum Provider {
+    Claude,
+    Codex,
+    Unknown,
+}
+
+pub fn provider_name(p: Provider) -> str {
+    match p {
+        Provider.Claude => "claude",
+        Provider.Codex => "codex",
+        Provider.Unknown => "unknown",
+    }
+}
+
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum TaskBucket {
+    MultiFileImpl,
+    TightFix,
+    ReviewAudit,
+    BloodPkg,
+    DocsLint,
+    OpsDebug,
+}
+
+pub fn bucket_name(b: TaskBucket) -> str {
+    match b {
+        TaskBucket.MultiFileImpl => "multi_file_impl",
+        TaskBucket.TightFix => "tight_fix",
+        TaskBucket.ReviewAudit => "review_audit",
+        TaskBucket.BloodPkg => "blood_pkg",
+        TaskBucket.DocsLint => "docs_lint",
+        TaskBucket.OpsDebug => "ops_debug",
+    }
+}
+
+pub fn parse_bucket(name: str) -> Option<TaskBucket> {
+    if name == "multi_file_impl" { return .Some(TaskBucket.MultiFileImpl) }
+    if name == "tight_fix" { return .Some(TaskBucket.TightFix) }
+    if name == "review_audit" { return .Some(TaskBucket.ReviewAudit) }
+    if name == "blood_pkg" { return .Some(TaskBucket.BloodPkg) }
+    if name == "docs_lint" { return .Some(TaskBucket.DocsLint) }
+    if name == "ops_debug" { return .Some(TaskBucket.OpsDebug) }
+    .None
+}
+
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum SpinKind {
+    RepeatedToolError,
+    ZeroEditBurn,
+    TestThrash,
+}
+
+pub fn spin_kind_name(k: SpinKind) -> str {
+    match k {
+        SpinKind.RepeatedToolError => "REPEATED_TOOL_ERROR",
+        SpinKind.ZeroEditBurn => "ZERO_EDIT_BURN",
+        SpinKind.TestThrash => "TEST_THRASH",
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct BucketModelStat {
+    pub bucket: str,
+    pub model: str,
+    pub sessions: u64,
+    pub clean_sessions: u64,
+    pub clean_rate: f64,
+    pub avg_turns: f64,
+    pub avg_input_tokens: u64,
+    pub avg_output_tokens: u64,
+    pub avg_tokens: u64,
+    pub avg_files_edited: f64,
+    pub compaction_sessions: u64,
+    pub compaction_rate: f64,
+    pub rate_limit_hits: u64,
+    pub spin_sessions: u64,
+    pub spin_count: u64,
+}
+
+@derive(std.Eq, std.Json)
+pub struct LearnReport {
+    pub version: str,
+    pub days: u64,
+    pub files_scanned: u64,
+    pub sessions_parsed: u64,
+    pub bytes_scanned: u64,
+    pub elapsed_ms: f64,
+    pub throughput_mb_s: f64,
+    pub stats: Vec<BucketModelStat>,
+}
+
+@derive(std.Eq, std.Json)
+pub struct SpinAlert {
+    pub kind: str,
+    pub provider: str,
+    pub model: str,
+    pub bucket: str,
+    pub session_tag: str,
+    pub metric: u64,
+    pub tool: str,
+    pub diagnosis: str,
+    pub suggested_fallback: str,
+}
+
+@derive(std.Eq, std.Json)
+pub struct SpinReport {
+    pub hours: u64,
+    pub files_scanned: u64,
+    pub bytes_scanned: u64,
+    pub elapsed_ms: f64,
+    pub alerts: Vec<SpinAlert>,
+}
+
+@derive(std.Eq, std.Json)
+pub struct QuotaEntry {
+    pub model: str,
+    pub headroom_pct: f64,
+    pub recent_429: u64 = 0u64,
+}
+
+@derive(std.Eq, std.Json)
+pub struct QuotaSnapshot {
+    pub entries: Vec<QuotaEntry>,
+}
+
+@derive(std.Eq, std.Json)
+pub struct PolicyRule {
+    pub bucket: str,
+    pub qualified_models: Vec<str>,
+}
+
+@derive(std.Eq, std.Json)
+pub struct PolicyConfig {
+    pub rules: Vec<PolicyRule>,
+}
+
+@derive(std.Eq, std.Json)
+pub struct PickCandidate {
+    pub model: str,
+    pub score: f64,
+    pub win_rate: f64,
+    pub quota_headroom_pct: f64,
+    pub recent_429: u64,
+    pub sessions: u64,
+}
+
+@derive(std.Eq, std.Json)
+pub struct PickResult {
+    pub disabled: bool,
+    pub bucket: str,
+    pub model: str,
+    pub fallbacks: Vec<str>,
+    pub reason: str,
+    pub latency_us: u64,
+    pub candidates: Vec<PickCandidate>,
+}
+
+pub struct SpinHit {
+    pub kind: SpinKind,
+    pub metric: u64,
+    pub tool: str,
+}
+
+pub struct SessionSummary {
+    pub provider: Provider,
+    pub model: str,
+    pub bucket: TaskBucket,
+    pub turns: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub files_edited: u64,
+    pub clean_completion: bool,
+    pub compacted: bool,
+    pub rate_limit_hits: u64,
+    pub spin_count: u64,
+    pub spins: Vec<SpinHit>,
+    pub has_unresolved_final_error: bool,
+    pub bytes_scanned: u64,
+}
+
+pub struct FileEntry {
+    pub path: str,
+    pub provider: Provider,
+    pub mtime_ns: i64,
+    pub size: u64,
+}
+
+// Fast FNV-1a 64-bit hash over raw bytes.
+@overflow(wrap)
+pub fn fnv1a_bytes(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    let n: u64 = data.len()
+    while i < n {
+        h = (h ^ data[i].to_u64()) * 1099511628211u64
+        i = i + 1u64
+    }
+    h
+}
+
+// Normalized FNV-1a hash ignoring digits and excess whitespace (for error signatures).
+@overflow(wrap)
+pub fn fnv1a_error_sig(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    let limit: u64 = std.num.min(data.len(), 512u64)
+    let prev_space: bool = false
+    while i < limit {
+        let b: u8 = data[i]
+        // Skip ASCII digits so timestamps/line-numbers/durations don't break identical error signatures.
+        if b >= 48u8 && b <= 57u8 {
+            i = i + 1u64
+            continue
+        }
+        let norm: u8 = if b >= 65u8 && b <= 90u8 {
+            b + 32u8
+        } else if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            32u8
+        } else {
+            b
+        }
+        if norm == 32u8 {
+            if !prev_space {
+                h = (h ^ 32u64) * 1099511628211u64
+                prev_space = true
+            }
+        } else {
+            h = (h ^ norm.to_u64()) * 1099511628211u64
+            prev_space = false
+        }
+        i = i + 1u64
+    }
+    h
+}
+
+pub fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+pub fn hex_tag(h: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    b.push_str("s-")
+    let digits: [u8] = "0123456789abcdef"
+    let shift: u64 = 28u64
+    let done: bool = false
+    while !done {
+        let nib: u64 = (h >> shift) & 15u64
+        b.push_byte(digits[nib])
+        if shift == 0u64 {
+            done = true
+        } else {
+            shift = shift - 4u64
+        }
+    }
+    bytes_to_str(b)
+}
+
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    let n: u64 = a.len()
+    while i < n {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn bytes_starts_with(data: [u8], prefix: [u8]) -> bool {
+    if data.len() < prefix.len() { return false }
+    let i: u64 = 0u64
+    let n: u64 = prefix.len()
+    while i < n {
+        if data[i] != prefix[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn bytes_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 { return true }
+    if hay.len() < needle.len() { return false }
+    std.bytes.find(hay, 0u64, hay.len(), needle) < hay.len()
+}
+
+pub fn bytes_contains_ci(hay: [u8], needle_lower: [u8]) -> bool {
+    let nl: u64 = needle_lower.len()
+    if nl == 0u64 { return true }
+    let hl: u64 = hay.len()
+    if hl < nl { return false }
+    let first: u8 = needle_lower[0u64]
+    let first_up: u8 = if first >= 97u8 && first <= 122u8 { first - 32u8 } else { first }
+    let max_i: u64 = hl - nl
+    let i: u64 = 0u64
+    while i <= max_i {
+        let b0: u8 = hay[i]
+        if b0 == first || b0 == first_up {
+            let j: u64 = 1u64
+            let ok: bool = true
+            while j < nl {
+                let hb: u8 = hay[i + j]
+                let lb: u8 = if hb >= 65u8 && hb <= 90u8 { hb + 32u8 } else { hb }
+                if lb != needle_lower[j] {
+                    ok = false
+                    break
+                }
+                j = j + 1u64
+            }
+            if ok { return true }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn bytes_ends_with_ci(hay: [u8], suffix_lower: [u8]) -> bool {
+    let sl: u64 = suffix_lower.len()
+    let hl: u64 = hay.len()
+    if hl < sl { return false }
+    let start: u64 = hl - sl
+    let i: u64 = 0u64
+    while i < sl {
+        let hb: u8 = hay[start + i]
+        let lb: u8 = if hb >= 65u8 && hb <= 90u8 { hb + 32u8 } else { hb }
+        if lb != suffix_lower[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn round2(v: f64) -> f64 {
+    let scaled: i64 = (v * 100.0 + if v >= 0.0 { 0.5 } else { -0.5 }).to_i64()
+    scaled.to_f64() / 100.0
+}
+
+pub fn round3(v: f64) -> f64 {
+    let scaled: i64 = (v * 1000.0 + if v >= 0.0 { 0.5 } else { -0.5 }).to_i64()
+    scaled.to_f64() / 1000.0
+}
+
+pub fn fmt_fixed1(v: f64) -> str {
+    let neg: bool = v < 0.0
+    let abs_v: f64 = if neg { 0.0 - v } else { v }
+    let tenths: u64 = (abs_v * 10.0 + 0.5).to_u64()
+    let whole: u64 = tenths / 10u64
+    let frac: u64 = tenths % 10u64
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    if neg { b.push_byte(45u8) }
+    b.push_u64(whole)
+    b.push_byte(46u8)
+    b.push_u64(frac)
+    bytes_to_str(b)
+}
+
+pub fn fmt_fixed2(v: f64) -> str {
+    let neg: bool = v < 0.0
+    let abs_v: f64 = if neg { 0.0 - v } else { v }
+    let hundredths: u64 = (abs_v * 100.0 + 0.5).to_u64()
+    let whole: u64 = hundredths / 100u64
+    let frac: u64 = hundredths % 100u64
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    if neg { b.push_byte(45u8) }
+    b.push_u64(whole)
+    b.push_byte(46u8)
+    if frac < 10u64 { b.push_byte(48u8) }
+    b.push_u64(frac)
+    bytes_to_str(b)
+}
+
+pub fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let b = std.bytes.Bytes.with_capacity(width)
+    b.push_str(s)
+    let rem: u64 = width - s.len()
+    let i: u64 = 0u64
+    while i < rem {
+        b.push_byte(32u8)
+        i = i + 1u64
+    }
+    bytes_to_str(b)
+}
+
+pub fn pad_left(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let b = std.bytes.Bytes.with_capacity(width)
+    let rem: u64 = width - s.len()
+    let i: u64 = 0u64
+    while i < rem {
+        b.push_byte(32u8)
+        i = i + 1u64
+    }
+    b.push_str(s)
+    bytes_to_str(b)
+}
+
+pub fn is_broute_off() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("BROUTE_OFF") is .Some(v) {
+        let t = v.trim()
+        return t == "1" || t == "true" || t == "TRUE" || t == "yes" || t == "YES"
+    }
+    false
+}

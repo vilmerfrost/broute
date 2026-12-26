@@ -1,0 +1,456 @@
+namespace broute
+
+// Comprehensive unit tests for Slice 0:
+// - Streaming Claude + Codex transcript mining across all 6 task buckets
+// - Deduplication of multi-row Claude assistant usage, compaction & 429 metrics
+// - All 3 spin signatures (REPEATED_TOOL_ERROR, ZERO_EDIT_BURN, TEST_THRASH) + 0 false alarms
+// - Qualification-before-quota invariant (never downgrades complex/high-risk tasks even at 0% quota)
+// - BROUTE_OFF=1 kill switch and full CLI --json round-trips
+
+priv fn write_fixture(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    if dir_opt is .Some(dir) {
+        if dir.len() > 0u64 {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+    }
+    std.sys.Fs.write_atomic(path, content)?
+}
+
+priv fn seed_six_bucket_fixtures() needs { std.sys.Fs } fails { std.sys.IoError } {
+    // 1. multi_file_impl (Claude, 4 distinct edited files, duplicated message.id rows -> 2 turns not 4!)
+    let multi_claude = std.bytes.Bytes.with_capacity(2048u64)
+    multi_claude.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Implement multi-file auth middleware across 4 files\"}}\n")
+    multi_claude.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"msg_m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":1000,\"cache_read_input_tokens\":500,\"output_tokens\":400},\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"Edit\",\"input\":{\"file_path\":\"src/auth.ts\"}}]}}\n")
+    multi_claude.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"msg_m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":1000,\"cache_read_input_tokens\":500,\"output_tokens\":400},\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_2\",\"name\":\"Edit\",\"input\":{\"file_path\":\"src/session.ts\"}}]}}\n")
+    multi_claude.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"msg_m2\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":1200,\"output_tokens\":600},\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_3\",\"name\":\"Write\",\"input\":{\"file_path\":\"src/routes.ts\"}},{\"type\":\"tool_use\",\"id\":\"tu_4\",\"name\":\"Edit\",\"input\":{\"file_path\":\"src/middleware.ts\"}}]}}\n")
+    multi_claude.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_4\",\"is_error\":false,\"content\":\"ok\"}]}}\n")
+    write_fixture("/claude/proj-a/multi.jsonl", bytes_to_str(multi_claude))?
+
+    // 2. tight_fix (Codex, 2 edited files via apply_patch, clean completion)
+    let tight_codex = std.bytes.Bytes.with_capacity(2048u64)
+    tight_codex.push_str("{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.3-astra\"}}\n")
+    tight_codex.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Fix off-by-one bug in parser\"}]}}\n")
+    tight_codex.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",\"call_id\":\"c1\",\"name\":\"exec\",\"input\":\"await tools.apply_patch(\\\"*** Update File: src/parser.rs\\n*** Update File: src/lexer.rs\\\")\"}}\n")
+    tight_codex.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c1\",\"output\":\"Script completed\\nOutput:\\nok\"}}\n")
+    tight_codex.push_str("{\"type\":\"token_usage_record\",\"payload\":{\"model\":\"gpt-6.3-astra\",\"usage\":{\"input_tokens\":4000,\"output_tokens\":800}}}\n")
+    write_fixture("/codex/2026/12/tight.jsonl", bytes_to_str(tight_codex))?
+
+    // 3. review_audit (Claude, read/search only, 0 edits)
+    let review_claude = std.bytes.Bytes.with_capacity(1024u64)
+    review_claude.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Review this PR and audit security boundaries (read-only)\"}}\n")
+    review_claude.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"msg_r1\",\"model\":\"gpt-6.3-astra\",\"usage\":{\"input_tokens\":3000,\"output_tokens\":900},\"content\":[{\"type\":\"tool_use\",\"id\":\"tr1\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/auth.ts\"}},{\"type\":\"tool_use\",\"id\":\"tr2\",\"name\":\"Grep\",\"input\":{\"pattern\":\"token\"}}]}}\n")
+    review_claude.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tr1\",\"is_error\":false,\"content\":\"ok\"}]}}\n")
+    write_fixture("/claude/proj-b/review.jsonl", bytes_to_str(review_claude))?
+
+    // 4. blood_pkg (Claude, edits .blood + runs blood test)
+    let blood_claude = std.bytes.Bytes.with_capacity(1024u64)
+    blood_claude.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Build blood package parser in main.blood\"}}\n")
+    blood_claude.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"msg_b1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":2000,\"output_tokens\":700},\"content\":[{\"type\":\"tool_use\",\"id\":\"tb1\",\"name\":\"Write\",\"input\":{\"file_path\":\"learn.blood\"}},{\"type\":\"tool_use\",\"id\":\"tb2\",\"name\":\"Bash\",\"input\":{\"command\":\"blood test\"}}]}}\n")
+    blood_claude.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tb2\",\"is_error\":false,\"content\":\"ok: 5 passed\"}]}}\n")
+    write_fixture("/claude/proj-c/blood.jsonl", bytes_to_str(blood_claude))?
+
+    // 5. docs_lint (Claude, edits only README.md + package.json)
+    let docs_claude = std.bytes.Bytes.with_capacity(1024u64)
+    docs_claude.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Update README docs and fix markdown formatting\"}}\n")
+    docs_claude.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"msg_d1\",\"model\":\"claude-haiku-5-5\",\"usage\":{\"input_tokens\":900,\"output_tokens\":300},\"content\":[{\"type\":\"tool_use\",\"id\":\"td1\",\"name\":\"Edit\",\"input\":{\"file_path\":\"README.md\"}},{\"type\":\"tool_use\",\"id\":\"td2\",\"name\":\"Edit\",\"input\":{\"file_path\":\"config.json\"}}]}}\n")
+    docs_claude.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"td2\",\"is_error\":false,\"content\":\"saved\"}]}}\n")
+    write_fixture("/claude/proj-d/docs.jsonl", bytes_to_str(docs_claude))?
+
+    // 6. ops_debug (Codex, docker/kubectl commands, 0 edits)
+    let ops_codex = std.bytes.Bytes.with_capacity(1024u64)
+    ops_codex.push_str("{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.1-sol\"}}\n")
+    ops_codex.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Debug docker container restart loop in ops\"}]}}\n")
+    ops_codex.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",\"call_id\":\"o1\",\"name\":\"exec\",\"input\":\"await tools.exec_command({cmd:\\\"docker ps && kubectl get pods\\\"})\"}}\n")
+    ops_codex.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"o1\",\"output\":\"Script completed\\nOutput:\\nhealthy\"}}\n")
+    ops_codex.push_str("{\"type\":\"token_usage_record\",\"payload\":{\"model\":\"gpt-6.1-sol\",\"usage\":{\"input_tokens\":1800,\"output_tokens\":450}}}\n")
+    write_fixture("/codex/2026/12/ops.jsonl", bytes_to_str(ops_codex))?
+}
+
+test "learn_all_six_buckets_and_usage_dedup" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        seed_six_bucket_fixtures()?
+        let rep = run_learn("/claude", "/codex", 0u64, 0u64)
+        assert rep.files_scanned == 6u64
+        assert rep.sessions_parsed == 6u64
+        assert rep.stats.len() == 6u64
+
+        let seen_buckets: Set<str> = Set.new<str>()
+        for s in rep.stats {
+            seen_buckets.insert(s.bucket.clone())
+            assert s.sessions == 1u64
+            assert s.clean_sessions == 1u64
+            assert s.spin_count == 0u64
+            // Verify Claude multi-row message.id deduplication: 2 turns, not 3!
+            if s.bucket == "multi_file_impl" {
+                assert s.model == "claude-opus-5-6"
+                assert s.avg_turns == 2.0
+                assert s.avg_input_tokens == 2700u64
+                assert s.avg_output_tokens == 1000u64
+                assert s.avg_files_edited == 4.0
+            }
+            if s.bucket == "tight_fix" {
+                assert s.model == "gpt-6.3-astra"
+                assert s.avg_files_edited == 2.0
+            }
+            if s.bucket == "docs_lint" {
+                assert s.model == "claude-haiku-5-5"
+            }
+            if s.bucket == "ops_debug" {
+                assert s.model == "gpt-6.1-sol"
+            }
+        }
+        assert seen_buckets.contains("multi_file_impl")
+        assert seen_buckets.contains("tight_fix")
+        assert seen_buckets.contains("review_audit")
+        assert seen_buckets.contains("blood_pkg")
+        assert seen_buckets.contains("docs_lint")
+        assert seen_buckets.contains("ops_debug")
+    }
+}
+
+test "learn_compaction_and_429_and_unclean_completion" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let claude_log = std.bytes.Bytes.with_capacity(2048u64)
+        claude_log.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Fix auth handler\"}}\n")
+        claude_log.push_str("{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit_error 429\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":500,\"output_tokens\":50},\"content\":[]}}\n")
+        claude_log.push_str("{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"content\":\"compacted\"}\n")
+        claude_log.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"m2\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":200},\"content\":[{\"type\":\"tool_use\",\"id\":\"e1\",\"name\":\"Edit\",\"input\":{\"file_path\":\"src/a.ts\"}},{\"type\":\"tool_use\",\"id\":\"b1\",\"name\":\"Bash\",\"input\":{\"command\":\"cargo build\"}}]}}\n")
+        claude_log.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"b1\",\"is_error\":true,\"content\":\"compile error\"}]}}\n")
+        write_fixture("/c/comp.jsonl", bytes_to_str(claude_log))?
+
+        let codex_log = std.bytes.Bytes.with_capacity(2048u64)
+        codex_log.push_str("{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.3-astra\"}}\n")
+        codex_log.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"context_compacted\"}}\n")
+        codex_log.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":9000,\"output_tokens\":1200}},\"rate_limits\":{\"rate_limit_reached_type\":\"primary\"}}}\n")
+        codex_log.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",\"call_id\":\"p1\",\"name\":\"apply_patch\",\"input\":\"*** Update File: src/x.rs\"}}\n")
+        codex_log.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"p1\",\"output\":\"ok\"}}\n")
+        write_fixture("/x/comp.jsonl", bytes_to_str(codex_log))?
+
+        let rep = run_learn("/c", "/x", 0u64, 0u64)
+        assert rep.sessions_parsed == 2u64
+        for s in rep.stats {
+            assert s.compaction_sessions == 1u64
+            assert s.compaction_rate == 1.0
+            assert s.rate_limit_hits >= 1u64
+            assert s.clean_sessions == 0u64
+        }
+    }
+}
+
+test "spin_repeated_tool_error_triggers_and_resets_on_edit" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        // 4 consecutive failing Bash calls with no intervening edit -> REPEATED_TOOL_ERROR
+        let spin_log = std.bytes.Bytes.with_capacity(2048u64)
+        spin_log.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"PRIVATE_SECRET_PROMPT fix build in /private/workspace/app\"}}\n")
+        let k: u64 = 1u64
+        while k <= 4u64 {
+            spin_log.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"ms_${k}\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":500,\"output_tokens\":100},\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_${k}\",\"name\":\"Bash\",\"input\":{\"command\":\"cargo build\"}}]}}\n")
+            spin_log.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_${k}\",\"is_error\":true,\"content\":\"error[E0308]: mismatched types\"}]}}\n")
+            k = k + 1u64
+        }
+        write_fixture("/spin/repeat.jsonl", bytes_to_str(spin_log))?
+
+        let rep = run_spin_check("", "", 0u64, "/spin/repeat.jsonl")
+        assert rep.alerts.len() == 1u64
+        let a = rep.alerts[0u64]
+        assert a.kind == "REPEATED_TOOL_ERROR"
+        assert a.metric == 4u64
+        assert a.model == "claude-opus-5-6"
+        assert a.suggested_fallback != "claude-opus-5-6"
+        // Privacy check: private prompt text & path must NEVER leak into alerts!
+        assert !a.diagnosis.contains("PRIVATE_SECRET_PROMPT")
+        assert !a.diagnosis.contains("/private/workspace")
+        assert !a.session_tag.contains("repeat.jsonl")
+
+        // 3 failures -> intervening Edit -> 2 failures -> 0 alerts!
+        let clean_log = std.bytes.Bytes.with_capacity(2048u64)
+        clean_log.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Fix build\"}}\n")
+        let j: u64 = 1u64
+        while j <= 3u64 {
+            clean_log.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"mc_${j}\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":500,\"output_tokens\":100},\"content\":[{\"type\":\"tool_use\",\"id\":\"tc_${j}\",\"name\":\"Bash\",\"input\":{\"command\":\"cargo build\"}}]}}\n")
+            clean_log.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tc_${j}\",\"is_error\":true,\"content\":\"error\"}]}}\n")
+            j = j + 1u64
+        }
+        clean_log.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"mc_edit\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":500,\"output_tokens\":100},\"content\":[{\"type\":\"tool_use\",\"id\":\"tc_edit\",\"name\":\"Edit\",\"input\":{\"file_path\":\"src/lib.rs\"}}]}}\n")
+        clean_log.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"mc_4\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":500,\"output_tokens\":100},\"content\":[{\"type\":\"tool_use\",\"id\":\"tc_4\",\"name\":\"Bash\",\"input\":{\"command\":\"cargo build\"}}]}}\n")
+        clean_log.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tc_4\",\"is_error\":true,\"content\":\"error\"}]}}\n")
+        write_fixture("/spin/reset_on_edit.jsonl", bytes_to_str(clean_log))?
+
+        let clean_rep = run_spin_check("", "", 0u64, "/spin/reset_on_edit.jsonl")
+        assert clean_rep.alerts.len() == 0u64
+    }
+}
+
+test "spin_zero_edit_burn_impl_only_no_review_false_alarm" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        // Implementation session burning 45,000 output tokens with 0 file edits -> ZERO_EDIT_BURN
+        let burn_log = std.bytes.Bytes.with_capacity(1024u64)
+        burn_log.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Implement multi-file streaming engine and refactor module\"}}\n")
+        burn_log.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"zb1\",\"model\":\"gpt-6.3-astra\",\"usage\":{\"input_tokens\":60000,\"output_tokens\":45000},\"content\":[{\"type\":\"tool_use\",\"id\":\"zr1\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/main.rs\"}}]}}\n")
+        burn_log.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"zr1\",\"is_error\":false,\"content\":\"ok\"}]}}\n")
+        write_fixture("/spin/zero_edit.jsonl", bytes_to_str(burn_log))?
+
+        let rep = run_spin_check("", "", 0u64, "/spin/zero_edit.jsonl")
+        assert rep.alerts.len() == 1u64
+        assert rep.alerts[0u64].kind == "ZERO_EDIT_BURN"
+        assert rep.alerts[0u64].metric >= 40000u64
+        assert rep.alerts[0u64].suggested_fallback == "claude-opus-5-6"
+
+        // Read-only review session burning 55,000 output tokens with 0 edits -> 0 FALSE ALARMS!
+        let rev_log = std.bytes.Bytes.with_capacity(1024u64)
+        rev_log.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Review and audit this architecture read-only\"}}\n")
+        rev_log.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"zr_1\",\"model\":\"gpt-6.3-astra\",\"usage\":{\"input_tokens\":80000,\"output_tokens\":55000},\"content\":[{\"type\":\"tool_use\",\"id\":\"zrr1\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/main.rs\"}}]}}\n")
+        rev_log.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"zrr1\",\"is_error\":false,\"content\":\"ok\"}]}}\n")
+        write_fixture("/spin/clean_review.jsonl", bytes_to_str(rev_log))?
+
+        let rev_rep = run_spin_check("", "", 0u64, "/spin/clean_review.jsonl")
+        assert rev_rep.alerts.len() == 0u64
+
+        // Coordinator/orchestrator session delegating work with 0 local edits -> 0 FALSE ALARMS!
+        let coord_log = std.bytes.Bytes.with_capacity(1024u64)
+        coord_log.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Build blood package slice across workers\"}}\n")
+        coord_log.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"zc_1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":90000,\"output_tokens\":60000},\"content\":[{\"type\":\"tool_use\",\"id\":\"zcd1\",\"name\":\"mcp__t3-code__delegate_task\",\"input\":{\"task\":\"slice\"}}]}}\n")
+        coord_log.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"zcd1\",\"is_error\":false,\"content\":\"delegated\"}]}}\n")
+        write_fixture("/spin/clean_coord.jsonl", bytes_to_str(coord_log))?
+
+        let coord_rep = run_spin_check("", "", 0u64, "/spin/clean_coord.jsonl")
+        assert coord_rep.alerts.len() == 0u64
+    }
+}
+
+test "spin_test_thrash_codex_and_clean_sessions_zero_false_alarms" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        // 3 consecutive identical failing `blood test` runs with unchanged error signature (even with varying wall time digits) -> TEST_THRASH
+        let thrash = std.bytes.Bytes.with_capacity(2048u64)
+        thrash.push_str("{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.3-astra\"}}\n")
+        thrash.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Fix failing test in learn.blood\"}]}}\n")
+        let t: u64 = 1u64
+        while t <= 3u64 {
+            thrash.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",\"call_id\":\"tt_${t}\",\"name\":\"exec\",\"input\":\"await tools.exec_command({cmd:\\\"blood test\\\"})\"}}\n")
+            thrash.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"tt_${t}\",\"output\":\"Script failed\\nWall time 0.${t} seconds\\nOutput:\\nassertion_failed at route_tests.blood:42\"}}\n")
+            t = t + 1u64
+        }
+        write_fixture("/spin/thrash.jsonl", bytes_to_str(thrash))?
+
+        let rep = run_spin_check("", "", 0u64, "/spin/thrash.jsonl")
+        assert rep.alerts.len() == 1u64
+        assert rep.alerts[0u64].kind == "TEST_THRASH"
+        assert rep.alerts[0u64].metric == 3u64
+        assert rep.alerts[0u64].tool == "blood test"
+        assert rep.alerts[0u64].bucket == "blood_pkg"
+        assert rep.alerts[0u64].suggested_fallback == "claude-opus-5-6"
+
+        // All 6 clean sessions from seed_six_bucket_fixtures -> 0 spin alerts!
+        seed_six_bucket_fixtures()?
+        let clean_scan = run_spin_check("/claude", "/codex", 0u64, "")
+        assert clean_scan.files_scanned == 6u64
+        assert clean_scan.alerts.len() == 0u64
+    }
+}
+
+test "pick_qualification_before_quota_invariant" {
+    provide { std.sys.Env.Test, std.sys.Clock.Live } {
+        // Stats where an UNQUALIFIED model (claude-haiku-5-5) has 100% win rate on multi_file_impl,
+        // and ALL qualified models have 0% quota headroom + recent 429s!
+        let stats: Vec<BucketModelStat> = [
+            BucketModelStat {
+                bucket: "multi_file_impl",
+                model: "claude-haiku-5-5",
+                sessions: 50u64,
+                clean_sessions: 50u64,
+                clean_rate: 1.0,
+                avg_turns: 2.0,
+                avg_input_tokens: 1000u64,
+                avg_output_tokens: 500u64,
+                avg_tokens: 1500u64,
+                avg_files_edited: 5.0,
+                compaction_sessions: 0u64,
+                compaction_rate: 0.0,
+                rate_limit_hits: 0u64,
+                spin_sessions: 0u64,
+                spin_count: 0u64,
+            },
+            BucketModelStat {
+                bucket: "multi_file_impl",
+                model: "claude-opus-5-6",
+                sessions: 20u64,
+                clean_sessions: 18u64,
+                clean_rate: 0.9,
+                avg_turns: 12.0,
+                avg_input_tokens: 40000u64,
+                avg_output_tokens: 5000u64,
+                avg_tokens: 45000u64,
+                avg_files_edited: 6.0,
+                compaction_sessions: 1u64,
+                compaction_rate: 0.05,
+                rate_limit_hits: 0u64,
+                spin_sessions: 0u64,
+                spin_count: 0u64,
+            },
+            BucketModelStat {
+                bucket: "multi_file_impl",
+                model: "gpt-6.3-astra",
+                sessions: 20u64,
+                clean_sessions: 17u64,
+                clean_rate: 0.85,
+                avg_turns: 10.0,
+                avg_input_tokens: 35000u64,
+                avg_output_tokens: 4000u64,
+                avg_tokens: 39000u64,
+                avg_files_edited: 5.0,
+                compaction_sessions: 1u64,
+                compaction_rate: 0.05,
+                rate_limit_hits: 0u64,
+                spin_sessions: 0u64,
+                spin_count: 0u64,
+            },
+        ]
+        let rep = LearnReport {
+            version: VERSION,
+            days: 14u64,
+            files_scanned: 90u64,
+            sessions_parsed: 90u64,
+            bytes_scanned: 1000000u64,
+            elapsed_ms: 1.0,
+            throughput_mb_s: 1000.0,
+            stats: stats,
+        }
+        // Every qualified model has 0% quota; haiku has 100% quota!
+        let quota = QuotaSnapshot {
+            entries: [
+                QuotaEntry { model: "claude-haiku-5-5", headroom_pct: 100.0, recent_429: 0u64 },
+                QuotaEntry { model: "claude-opus-5-6", headroom_pct: 0.0, recent_429: 2u64 },
+                QuotaEntry { model: "claude-opus-4-6", headroom_pct: 0.0, recent_429: 2u64 },
+                QuotaEntry { model: "gpt-6.3-astra", headroom_pct: 0.0, recent_429: 2u64 },
+                QuotaEntry { model: "gemini-4-neon", headroom_pct: 0.0, recent_429: 2u64 },
+            ],
+        }
+
+        let res = pick_model(
+            .Some(rep),
+            "Implement multi-file authentication architecture migration",
+            ["a.ts", "b.ts", "c.ts", "d.ts"],
+            .Some(quota),
+            .None,
+        )
+        assert !res.disabled
+        assert res.bucket == "multi_file_impl"
+        // MUST NEVER route to unqualified claude-haiku-5-5!
+        assert res.model != "claude-haiku-5-5"
+        for c in res.candidates {
+            assert c.model != "claude-haiku-5-5"
+        }
+        assert res.reason.contains("qualified-only")
+        assert res.latency_us < 2000u64
+    }
+}
+
+test "pick_shifts_among_qualified_on_quota_and_429" {
+    provide { std.sys.Env.Test, std.sys.Clock.Live } {
+        let quota = QuotaSnapshot {
+            entries: [
+                QuotaEntry { model: "claude-opus-5-6", headroom_pct: 5.0, recent_429: 3u64 },
+                QuotaEntry { model: "claude-opus-4-6", headroom_pct: 5.0, recent_429: 3u64 },
+                QuotaEntry { model: "gpt-6.3-astra", headroom_pct: 95.0, recent_429: 0u64 },
+                QuotaEntry { model: "gemini-4-neon", headroom_pct: 50.0, recent_429: 0u64 },
+            ],
+        }
+        let res = pick_model(.None, "Build streaming parser in learn.blood", ["learn.blood"], .Some(quota), .None)
+        assert res.bucket == "blood_pkg"
+        assert res.model == "gpt-6.3-astra"
+        assert res.fallbacks.len() >= 1u64
+        assert res.latency_us < 2000u64
+    }
+}
+
+test "classify_all_six_task_buckets" {
+    assert classify_task("Add cursor parser to learn.blood", ["learn.blood"]) is TaskBucket.BloodPkg
+    assert classify_task("Review PR #42 and audit auth invariants", []) is TaskBucket.ReviewAudit
+    assert classify_task("Update README documentation and fix typos", ["README.md"]) is TaskBucket.DocsLint
+    assert classify_task("Debug docker container restart in ops", []) is TaskBucket.OpsDebug
+    assert classify_task("Refactor multi-file auth middleware", ["a.ts", "b.ts", "c.ts", "d.ts"]) is TaskBucket.MultiFileImpl
+    assert classify_task("Fix null pointer in parser", ["parser.rs"]) is TaskBucket.TightFix
+}
+
+test "broute_off_kill_switch" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("BROUTE_OFF", "1")
+        let rc = dispatch_cli(["pick", "--task", "Implement auth", "--json"])
+        assert rc == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let decoded = std.json.decode<PickResult>(out)?
+        assert decoded.disabled
+        assert decoded.model == ""
+        assert decoded.reason.contains("BROUTE_OFF")
+    }
+}
+
+test "cli_json_round_trips_learn_spin_pick" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        seed_six_bucket_fixtures()?
+
+        // 1. broute learn --out /tmp/stats.json --json
+        let rc1 = dispatch_cli([
+            "learn",
+            "--claude-dir", "/claude",
+            "--codex-dir", "/codex",
+            "--days", "0",
+            "--out", "/tmp/stats.json",
+            "--json",
+        ])
+        assert rc1 == 0u8
+        let learn_out = std.sys.Stdio.Capture.stdout_text()?
+        let learn_dec = std.json.decode<LearnReport>(learn_out)?
+        assert learn_dec.sessions_parsed == 6u64
+        let disk_dec = load_learn_report("/tmp/stats.json")?
+        assert disk_dec.sessions_parsed == 6u64
+
+        // 2. broute spin-check --json
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc2 = dispatch_cli([
+            "spin-check",
+            "--claude-dir", "/claude",
+            "--codex-dir", "/codex",
+            "--hours", "0",
+            "--json",
+        ])
+        assert rc2 == 0u8
+        let spin_out = std.sys.Stdio.Capture.stdout_text()?
+        let spin_dec = std.json.decode<SpinReport>(spin_out)?
+        assert spin_dec.files_scanned == 6u64
+        assert spin_dec.alerts.len() == 0u64
+
+        // 3. broute pick --stats /tmp/stats.json --policy /tmp/policy.json --json
+        let pol = PolicyConfig {
+            rules: [
+                PolicyRule {
+                    bucket: "tight_fix",
+                    qualified_models: ["gpt-6.3-astra", "claude-opus-5-6"],
+                },
+            ],
+        }
+        write_fixture("/tmp/policy.json", std.json.encode(pol))?
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc3 = dispatch_cli([
+            "pick",
+            "--stats", "/tmp/stats.json",
+            "--task", "Fix off-by-one bug in lexer",
+            "--files", "src/lexer.rs",
+            "--policy", "/tmp/policy.json",
+            "--json",
+        ])
+        assert rc3 == 0u8
+        let pick_out = std.sys.Stdio.Capture.stdout_text()?
+        let pick_dec = std.json.decode<PickResult>(pick_out)?
+        assert !pick_dec.disabled
+        assert pick_dec.bucket == "tight_fix"
+        assert pick_dec.model == "gpt-6.3-astra"
+        assert pick_dec.fallbacks.len() == 1u64
+        assert pick_dec.fallbacks[0u64] == "claude-opus-5-6"
+    }
+}

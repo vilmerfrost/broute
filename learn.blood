@@ -1,0 +1,1426 @@
+namespace broute
+
+// Streaming read-only transcript miner for Claude and Codex JSONL logs.
+// Uses a reusable 256 KB buffer + zero-copy std.json.Cursor with fast byte pre-filtering.
+
+priv struct PendingTool {
+    pub tool_sig: u64,
+    pub tool_label: str,
+    pub is_test: bool,
+    pub test_cmd_sig: u64,
+    pub test_label: str,
+}
+
+priv struct SessionState {
+    pub provider: Provider,
+    pub model_counts: Map<str, u64>,
+    pub primary_model: str,
+    pub seen_msg_ids: Set<u64>,
+    pub turns: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub codex_max_input: u64,
+    pub codex_max_output: u64,
+    pub edited_files: Set<u64>,
+    pub blood_edits: u64,
+    pub docs_edits: u64,
+    pub code_edits: u64,
+    pub blood_cmds: u64,
+    pub read_ops: u64,
+    pub ops_cmds: u64,
+    pub test_cmds: u64,
+    pub coord_ops: u64,
+    pub prompt_captured: bool,
+    pub prompt_blood: bool,
+    pub prompt_review: bool,
+    pub prompt_docs: bool,
+    pub prompt_ops: bool,
+    pub prompt_impl: bool,
+    pub prompt_multi: bool,
+    pub compacted: bool,
+    pub rate_limit_hits: u64,
+    pub last_tool_errored: bool,
+    pub pending_tools: Map<u64, PendingTool>,
+    // Spin signature 1: REPEATED_TOOL_ERROR (>= 4 consecutive failures of same tool/cmd with no intervening file edit)
+    pub last_err_tool_sig: u64,
+    pub consec_tool_errors: u64,
+    pub max_consec_tool_errors: u64,
+    pub repeat_err_tool_label: str,
+    pub repeat_err_fired: bool,
+    // Spin signature 2: ZERO_EDIT_BURN (>= 40,000 output/tool tokens on impl session with 0 edits)
+    pub tool_result_bytes_before_edit: u64,
+    pub zero_edit_fired: bool,
+    // Spin signature 3: TEST_THRASH (>= 3 consecutive identical failing test cmds with unchanged error sig)
+    pub last_test_cmd_sig: u64,
+    pub last_test_err_sig: u64,
+    pub consec_test_thrash: u64,
+    pub max_consec_test_thrash: u64,
+    pub test_thrash_label: str,
+    pub test_thrash_fired: bool,
+    pub spin_count: u64,
+    pub spins: Vec<SpinHit>,
+    pub bytes_scanned: u64,
+    pub malformed_lines: u64,
+}
+
+priv fn new_session_state(provider: Provider) -> SessionState {
+    SessionState {
+        provider: provider,
+        model_counts: Map.new<str, u64>(),
+        primary_model: "",
+        seen_msg_ids: Set.new<u64>(),
+        turns: 0u64,
+        input_tokens: 0u64,
+        output_tokens: 0u64,
+        codex_max_input: 0u64,
+        codex_max_output: 0u64,
+        edited_files: Set.new<u64>(),
+        blood_edits: 0u64,
+        docs_edits: 0u64,
+        code_edits: 0u64,
+        blood_cmds: 0u64,
+        read_ops: 0u64,
+        ops_cmds: 0u64,
+        test_cmds: 0u64,
+        coord_ops: 0u64,
+        prompt_captured: false,
+        prompt_blood: false,
+        prompt_review: false,
+        prompt_docs: false,
+        prompt_ops: false,
+        prompt_impl: false,
+        prompt_multi: false,
+        compacted: false,
+        rate_limit_hits: 0u64,
+        last_tool_errored: false,
+        pending_tools: Map.new<u64, PendingTool>(),
+        last_err_tool_sig: 0u64,
+        consec_tool_errors: 0u64,
+        max_consec_tool_errors: 0u64,
+        repeat_err_tool_label: "",
+        repeat_err_fired: false,
+        tool_result_bytes_before_edit: 0u64,
+        zero_edit_fired: false,
+        last_test_cmd_sig: 0u64,
+        last_test_err_sig: 0u64,
+        consec_test_thrash: 0u64,
+        max_consec_test_thrash: 0u64,
+        test_thrash_label: "",
+        test_thrash_fired: false,
+        spin_count: 0u64,
+        spins: Vec.new<SpinHit>(),
+        bytes_scanned: 0u64,
+        malformed_lines: 0u64,
+    }
+}
+
+priv fn is_doc_or_config_path(p: [u8]) -> bool {
+    bytes_ends_with_ci(p, ".md")
+        || bytes_ends_with_ci(p, ".mdx")
+        || bytes_ends_with_ci(p, ".txt")
+        || bytes_ends_with_ci(p, ".rst")
+        || bytes_ends_with_ci(p, ".json")
+        || bytes_ends_with_ci(p, ".yaml")
+        || bytes_ends_with_ci(p, ".yml")
+        || bytes_ends_with_ci(p, ".toml")
+        || bytes_ends_with_ci(p, ".gitignore")
+        || bytes_ends_with_ci(p, ".eslintrc")
+        || bytes_ends_with_ci(p, ".prettierrc")
+        || bytes_contains_ci(p, "readme")
+        || bytes_contains_ci(p, "changelog")
+        || bytes_contains_ci(p, "license")
+}
+
+priv fn is_blood_path(p: [u8]) -> bool {
+    bytes_ends_with_ci(p, ".blood") || bytes_contains_ci(p, "package.blood")
+}
+
+priv fn record_file_edit(mut st: SessionState, path_raw: [u8]) {
+    if path_raw.len() == 0u64 { return }
+    let h: u64 = fnv1a_bytes(path_raw)
+    let inserted: bool = st.edited_files.insert(move h)
+    if inserted {
+        if is_blood_path(path_raw) {
+            st.blood_edits = st.blood_edits + 1u64
+        } else if is_doc_or_config_path(path_raw) {
+            st.docs_edits = st.docs_edits + 1u64
+        } else {
+            st.code_edits = st.code_edits + 1u64
+        }
+    }
+    // Any intervening file edit resets consecutive REPEATED_TOOL_ERROR streak.
+    st.consec_tool_errors = 0u64
+    st.last_err_tool_sig = 0u64
+}
+
+priv fn record_model(mut st: SessionState, raw: [u8]) {
+    if raw.len() == 0u64 { return }
+    if bytes_eq(raw, "<synthetic>") { return }
+    let name: str = std.text.from_utf8_lossy(raw)
+    let prev: u64 = match st.model_counts.lookup(name) {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+    let next: u64 = prev + 1u64
+    let cur_best: u64 = if st.primary_model.len() == 0u64 {
+        0u64
+    } else {
+        match st.model_counts.lookup(st.primary_model) {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+    }
+    if next > cur_best {
+        st.primary_model = name.clone()
+    }
+    st.model_counts.insert(move name, move next)
+}
+
+priv fn scan_prompt_hints(mut st: SessionState, raw: [u8]) {
+    if st.prompt_captured || raw.len() == 0u64 { return }
+    // Ignore tiny system/meta pings or pure tool result wrappers.
+    if raw.len() < 4u64 { return }
+    st.prompt_captured = true
+    let limit: u64 = std.num.min(raw.len(), 4096u64)
+    let slice: [u8] = raw[0..limit]
+    if bytes_contains_ci(slice, ".blood")
+        || bytes_contains_ci(slice, "package.blood")
+        || bytes_contains_ci(slice, "blood check")
+        || bytes_contains_ci(slice, "blood test")
+        || bytes_contains_ci(slice, "in blood")
+        || bytes_contains_ci(slice, "blood package")
+    {
+        st.prompt_blood = true
+    }
+    if bytes_contains_ci(slice, "review")
+        || bytes_contains_ci(slice, "audit")
+        || bytes_contains_ci(slice, "inspect")
+        || bytes_contains_ci(slice, "critique")
+        || bytes_contains_ci(slice, "read-only")
+        || bytes_contains_ci(slice, "analyze")
+        || bytes_contains_ci(slice, "explain")
+    {
+        st.prompt_review = true
+    }
+    if bytes_contains_ci(slice, "readme")
+        || bytes_contains_ci(slice, "documentation")
+        || bytes_contains_ci(slice, "docs")
+        || bytes_contains_ci(slice, "markdown")
+        || bytes_contains_ci(slice, "lint")
+        || bytes_contains_ci(slice, "format")
+        || bytes_contains_ci(slice, "typo")
+    {
+        st.prompt_docs = true
+    }
+    if bytes_contains_ci(slice, "deploy")
+        || bytes_contains_ci(slice, "docker")
+        || bytes_contains_ci(slice, "kubectl")
+        || bytes_contains_ci(slice, "systemd")
+        || bytes_contains_ci(slice, "launchctl")
+        || bytes_contains_ci(slice, "service")
+        || bytes_contains_ci(slice, "debug")
+        || bytes_contains_ci(slice, "incident")
+        || bytes_contains_ci(slice, "ssh")
+        || bytes_contains_ci(slice, "ops")
+    {
+        st.prompt_ops = true
+    }
+    if bytes_contains_ci(slice, "implement")
+        || bytes_contains_ci(slice, "build")
+        || bytes_contains_ci(slice, "fix")
+        || bytes_contains_ci(slice, "refactor")
+        || bytes_contains_ci(slice, "create")
+        || bytes_contains_ci(slice, "write")
+        || bytes_contains_ci(slice, "add ")
+        || bytes_contains_ci(slice, "patch")
+        || bytes_contains_ci(slice, "edit")
+        || bytes_contains_ci(slice, "slice ")
+        || bytes_contains_ci(slice, "feature")
+    {
+        st.prompt_impl = true
+    }
+    if bytes_contains_ci(slice, "multi-file")
+        || bytes_contains_ci(slice, "end-to-end")
+        || bytes_contains_ci(slice, "e2e")
+        || bytes_contains_ci(slice, "architecture")
+        || bytes_contains_ci(slice, "migration")
+        || bytes_contains_ci(slice, "slice ")
+    {
+        st.prompt_multi = true
+    }
+}
+
+// Sanitized command runner classifier (never returns raw user arguments/paths/secrets).
+priv fn detect_test_runner(cmd: [u8]) -> str {
+    if bytes_contains_ci(cmd, "blood test") { return "blood test" }
+    if bytes_contains_ci(cmd, "cargo test") { return "cargo test" }
+    if bytes_contains_ci(cmd, "pytest") { return "pytest" }
+    if bytes_contains_ci(cmd, "vitest") { return "vitest" }
+    if bytes_contains_ci(cmd, "jest") { return "jest" }
+    if bytes_contains_ci(cmd, "go test") { return "go test" }
+    if bytes_contains_ci(cmd, "npm test") || bytes_contains_ci(cmd, "npm run test") { return "npm test" }
+    if bytes_contains_ci(cmd, "pnpm test") || bytes_contains_ci(cmd, "pnpm run test") { return "pnpm test" }
+    if bytes_contains_ci(cmd, "bun test") { return "bun test" }
+    if bytes_contains_ci(cmd, "make test") { return "make test" }
+    if bytes_contains_ci(cmd, "unittest") { return "unittest" }
+    if bytes_contains_ci(cmd, "rspec") { return "rspec" }
+    if bytes_contains_ci(cmd, "ctest") { return "ctest" }
+    ""
+}
+
+priv fn is_blood_command(cmd: [u8]) -> bool {
+    bytes_contains_ci(cmd, "blood check")
+        || bytes_contains_ci(cmd, "blood test")
+        || bytes_contains_ci(cmd, "blood build")
+        || bytes_contains_ci(cmd, "blood lint")
+        || bytes_contains_ci(cmd, "blood run")
+}
+
+priv fn is_ops_command(cmd: [u8]) -> bool {
+    bytes_contains_ci(cmd, "docker")
+        || bytes_contains_ci(cmd, "kubectl")
+        || bytes_contains_ci(cmd, "systemctl")
+        || bytes_contains_ci(cmd, "launchctl")
+        || bytes_contains_ci(cmd, "journalctl")
+        || bytes_contains_ci(cmd, "ssh ")
+        || bytes_contains_ci(cmd, "curl ")
+        || bytes_contains_ci(cmd, "lsof ")
+        || bytes_contains_ci(cmd, "terraform")
+        || bytes_contains_ci(cmd, "helm ")
+        || bytes_contains_ci(cmd, "wrangler")
+        || bytes_contains_ci(cmd, "fly ")
+        || bytes_contains_ci(cmd, "ps ")
+}
+
+priv fn is_read_command(cmd: [u8]) -> bool {
+    bytes_contains_ci(cmd, "git diff")
+        || bytes_contains_ci(cmd, "git log")
+        || bytes_contains_ci(cmd, "git status")
+        || bytes_contains_ci(cmd, "rg ")
+        || bytes_contains_ci(cmd, "grep ")
+}
+
+priv fn sanitized_tool_label(tool_name: [u8], cmd: [u8]) -> str {
+    let runner = detect_test_runner(cmd)
+    if runner.len() > 0u64 { return runner }
+    if bytes_contains_ci(cmd, "blood check") { return "blood check" }
+    if bytes_contains_ci(cmd, "blood build") { return "blood build" }
+    if bytes_contains_ci(cmd, "blood lint") { return "blood lint" }
+    if bytes_contains_ci(cmd, "cargo build") || bytes_contains_ci(cmd, "cargo check") { return "cargo" }
+    if bytes_contains_ci(cmd, "git ") { return "git" }
+    if bytes_contains_ci(cmd, "docker") { return "docker" }
+    if bytes_contains_ci(cmd, "npm ") || bytes_contains_ci(cmd, "pnpm ") || bytes_contains_ci(cmd, "bun ") {
+        return "node-pkg"
+    }
+    if bytes_contains_ci(cmd, "python") { return "python" }
+    if bytes_eq(tool_name, "Bash") { return "Bash" }
+    if bytes_eq(tool_name, "exec") { return "exec" }
+    if bytes_eq(tool_name, "exec_command") || bytes_eq(tool_name, "shell_command") { return "shell" }
+    if bytes_eq(tool_name, "Edit") || bytes_eq(tool_name, "Write") || bytes_eq(tool_name, "MultiEdit") {
+        return std.text.from_utf8_lossy(tool_name)
+    }
+    if bytes_eq(tool_name, "apply_patch") { return "apply_patch" }
+    // Keep only short ASCII identifier characters for tool names.
+    let b = std.bytes.Bytes.with_capacity(48u64)
+    let limit: u64 = std.num.min(tool_name.len(), 48u64)
+    let i: u64 = 0u64
+    while i < limit {
+        let ch: u8 = tool_name[i]
+        let ok: bool = (ch >= 65u8 && ch <= 90u8)
+            || (ch >= 97u8 && ch <= 122u8)
+            || (ch >= 48u8 && ch <= 57u8)
+            || ch == 95u8
+            || ch == 45u8
+        if ok { b.push_byte(ch) }
+        i = i + 1u64
+    }
+    if b.len() == 0u64 { return "tool" }
+    bytes_to_str(b)
+}
+
+priv fn record_tool_outcome(
+    mut st: SessionState,
+    call_id_hash: u64,
+    is_error: bool,
+    err_body: [u8],
+    result_bytes: u64,
+) {
+    if st.edited_files.len() == 0u64 {
+        st.tool_result_bytes_before_edit = st.tool_result_bytes_before_edit + result_bytes
+    }
+    st.last_tool_errored = is_error
+
+    let has_pending: bool = st.pending_tools.contains(call_id_hash)
+    let tool_sig: u64 = 0u64
+    let tool_label: str = "tool"
+    let is_test: bool = false
+    let test_cmd_sig: u64 = 0u64
+    let test_label: str = ""
+    if has_pending {
+        if st.pending_tools.remove(call_id_hash) is .Some(pt) {
+            tool_sig = pt.tool_sig
+            tool_label = pt.tool_label
+            is_test = pt.is_test
+            test_cmd_sig = pt.test_cmd_sig
+            test_label = pt.test_label
+        }
+    }
+
+    if is_error {
+        // Signature 1: REPEATED_TOOL_ERROR
+        let eff_sig: u64 = if tool_sig != 0u64 { tool_sig } else { 1u64 }
+        if eff_sig == st.last_err_tool_sig {
+            st.consec_tool_errors = st.consec_tool_errors + 1u64
+        } else {
+            st.last_err_tool_sig = eff_sig
+            st.consec_tool_errors = 1u64
+        }
+        if st.consec_tool_errors > st.max_consec_tool_errors {
+            st.max_consec_tool_errors = st.consec_tool_errors
+            st.repeat_err_tool_label = tool_label.clone()
+        }
+        if st.consec_tool_errors >= REPEATED_ERROR_THRESHOLD && !st.repeat_err_fired {
+            st.repeat_err_fired = true
+            st.spin_count = st.spin_count + 1u64
+        }
+
+        // Signature 3: TEST_THRASH
+        if is_test {
+            let err_sig: u64 = fnv1a_error_sig(err_body)
+            if test_cmd_sig == st.last_test_cmd_sig && err_sig == st.last_test_err_sig {
+                st.consec_test_thrash = st.consec_test_thrash + 1u64
+            } else {
+                st.last_test_cmd_sig = test_cmd_sig
+                st.last_test_err_sig = err_sig
+                st.consec_test_thrash = 1u64
+            }
+            if st.consec_test_thrash > st.max_consec_test_thrash {
+                st.max_consec_test_thrash = st.consec_test_thrash
+                st.test_thrash_label = test_label.clone()
+            }
+            if st.consec_test_thrash >= TEST_THRASH_THRESHOLD && !st.test_thrash_fired {
+                st.test_thrash_fired = true
+                st.spin_count = st.spin_count + 1u64
+            }
+        }
+    } else {
+        // Non-error tool execution breaks consecutive identical-error streak.
+        st.consec_tool_errors = 0u64
+        st.last_err_tool_sig = 0u64
+        if is_test {
+            st.consec_test_thrash = 0u64
+            st.last_test_cmd_sig = 0u64
+            st.last_test_err_sig = 0u64
+        }
+    }
+}
+
+priv fn register_tool_call(mut st: SessionState, call_id_raw: [u8], name_raw: [u8], cmd_raw: [u8]) {
+    if is_blood_command(cmd_raw) {
+        st.blood_cmds = st.blood_cmds + 1u64
+    }
+    if is_ops_command(cmd_raw) {
+        st.ops_cmds = st.ops_cmds + 1u64
+    }
+    if is_read_command(cmd_raw) {
+        st.read_ops = st.read_ops + 1u64
+    }
+    let runner = detect_test_runner(cmd_raw)
+    let is_test: bool = runner.len() > 0u64
+    if is_test {
+        st.test_cmds = st.test_cmds + 1u64
+    }
+    if call_id_raw.len() == 0u64 { return }
+    let cid: u64 = fnv1a_bytes(call_id_raw)
+    let sig_base: u64 = if cmd_raw.len() > 0u64 {
+        fnv1a_bytes(cmd_raw)
+    } else {
+        fnv1a_bytes(name_raw)
+    }
+    let t_sig: u64 = if is_test { fnv1a_bytes(cmd_raw) } else { 0u64 }
+    let label = sanitized_tool_label(name_raw, cmd_raw)
+    let pt = PendingTool {
+        tool_sig: sig_base,
+        tool_label: label,
+        is_test: is_test,
+        test_cmd_sig: t_sig,
+        test_label: runner,
+    }
+    st.pending_tools.insert(move cid, move pt)
+}
+
+// Extract file paths from apply_patch / Codex exec scripts (e.g. "*** Update File: foo.blood").
+priv fn scan_codex_patch_paths(mut st: SessionState, text: [u8]) {
+    let n: u64 = text.len()
+    let markers: Vec<str> = ["*** Update File: ", "*** Add File: ", "*** Delete File: "]
+    for m in markers {
+        let mb: [u8] = m
+        let pos: u64 = 0u64
+        while pos < n {
+            let idx: u64 = std.bytes.find(text, pos, n, mb)
+            if idx >= n { break }
+            let start: u64 = idx + mb.len()
+            let end: u64 = start
+            while end < n {
+                let c: u8 = text[end]
+                if c == 10u8 || c == 13u8 || c == 34u8 || c == 39u8 || c == 92u8 {
+                    break
+                }
+                end = end + 1u64
+            }
+            if end > start {
+                record_file_edit(mut st, text[start..end])
+            }
+            pos = end
+        }
+    }
+    // Also catch JS tools.write / tools.edit calls inside Codex exec scripts.
+    if bytes_contains(text, "tools.write") || bytes_contains(text, "tools.edit") {
+        // Look for path:"..." or file_path:"..."
+        let p_markers: Vec<str> = ["path:\"", "path: \"", "file_path:\"", "file_path: \""]
+        let found_any: bool = false
+        for pm in p_markers {
+            let pmb: [u8] = pm
+            let pos: u64 = 0u64
+            while pos < n {
+                let idx: u64 = std.bytes.find(text, pos, n, pmb)
+                if idx >= n { break }
+                let start: u64 = idx + pmb.len()
+                let end: u64 = start
+                while end < n && text[end] != 34u8 && text[end] != 92u8 && text[end] != 10u8 {
+                    end = end + 1u64
+                }
+                if end > start {
+                    record_file_edit(mut st, text[start..end])
+                    found_any = true
+                }
+                pos = end + 1u64
+            }
+        }
+        if !found_any {
+            record_file_edit(mut st, "codex_exec_write")
+        }
+    }
+}
+
+priv fn is_codex_output_error(out: [u8]) -> bool {
+    if out.len() == 0u64 { return false }
+    if bytes_contains(out, "Script failed") { return true }
+    if bytes_contains(out, "apply_patch verification failed") { return true }
+    if bytes_contains(out, "\"is_error\":true") || bytes_contains(out, "\"is_error\": true") { return true }
+    // Check "Exit code: N" or "exited with code N" where N != 0.
+    let markers: Vec<str> = ["Exit code: ", "exited with code ", "exited with status ", "\"exit_code\":"]
+    let n: u64 = out.len()
+    for m in markers {
+        let mb: [u8] = m
+        let idx: u64 = std.bytes.find(out, 0u64, n, mb)
+        if idx < n {
+            let p: u64 = idx + mb.len()
+            while p < n && out[p] == 32u8 { p = p + 1u64 }
+            if p < n && out[p] >= 49u8 && out[p] <= 57u8 {
+                return true
+            }
+            if p < n && out[p] == 45u8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Fast check to skip known high-volume non-signal Claude/Codex lines before JSON parsing.
+priv fn should_skip_line_fast(line: [u8]) -> bool {
+    let n: u64 = line.len()
+    if n < 10u64 { return true }
+    if bytes_starts_with(line, "{\"type\":\"api-request") { return true }
+    if bytes_starts_with(line, "{\"type\":\"data-flow-records\"") { return true }
+    if bytes_starts_with(line, "{\"type\":\"atis-latch\"") { return true }
+    if bytes_starts_with(line, "{\"type\":\"custom-title\"") { return true }
+    if bytes_starts_with(line, "{\"type\":\"session-owner\"") { return true }
+    if bytes_starts_with(line, "{\"type\":\"queue-operation\"") { return true }
+    if bytes_starts_with(line, "{\"type\":\"last-prompt\"") { return true }
+    if bytes_starts_with(line, "{\"type\":\"tools-used\"") { return true }
+    if bytes_starts_with(line, "{\"type\":\"call-started\"") { return true }
+    if bytes_starts_with(line, "{\"type\":\"cost-state\"") { return true }
+    if bytes_starts_with(line, "{\"type\":\"agent-name\"") { return true }
+    if bytes_starts_with(line, "{\"type\":\"pr-link\"") { return true }
+    if bytes_starts_with(line, "{\"type\":\"mode\"") { return true }
+    if bytes_starts_with(line, "{\"type\":\"derived-from\"") { return true }
+    // Check early prefix (first 320 bytes) for Claude attachment or Codex world_state / item_completed.
+    let probe_end: u64 = std.num.min(n, 320u64)
+    let head: [u8] = line[0..probe_end]
+    if bytes_contains(head, "\"type\":\"attachment\"") { return true }
+    if bytes_contains(head, "\"type\":\"world_state\"") { return true }
+    if bytes_contains(head, "\"type\":\"item_completed\"") { return true }
+    if bytes_contains(head, "\"type\":\"reasoning\"") { return true }
+    if bytes_contains(head, "\"type\":\"thread_settings_applied\"") { return true }
+    false
+}
+
+priv fn parse_claude_tool_use(mut st: SessionState, item: std.json.Cursor) fails { std.json.Bad } {
+    let tool_id: [u8] = match item.opt_str_raw("id")? {
+        .Some(s) => s,
+        .None => "",
+    }
+    let tool_name: [u8] = match item.opt_str_raw("name")? {
+        .Some(s) => s,
+        .None => "",
+    }
+    if tool_name.len() == 0u64 { return }
+
+    let is_edit: bool = bytes_eq(tool_name, "Edit")
+        || bytes_eq(tool_name, "Write")
+        || bytes_eq(tool_name, "MultiEdit")
+        || bytes_eq(tool_name, "NotebookEdit")
+        || bytes_eq(tool_name, "edit_file")
+        || bytes_eq(tool_name, "write_file")
+    let is_read: bool = bytes_eq(tool_name, "Read")
+        || bytes_eq(tool_name, "Grep")
+        || bytes_eq(tool_name, "Glob")
+        || bytes_contains(tool_name, "code_search")
+        || bytes_contains(tool_name, "code_read")
+        || bytes_contains(tool_name, "git_inspect")
+        || bytes_contains(tool_name, "code_outline")
+        || bytes_contains(tool_name, "repo_docs")
+    let is_coord: bool = bytes_contains(tool_name, "delegate_task")
+        || bytes_contains(tool_name, "t3_thread_send")
+        || bytes_contains(tool_name, "t3_thread_launch")
+        || bytes_contains(tool_name, "t3_project_update")
+        || bytes_contains(tool_name, "html_preview")
+        || bytes_contains(tool_name, "agent-fleet__lanes")
+        || bytes_contains(tool_name, "agent-fleet__master")
+    let is_bash: bool = bytes_eq(tool_name, "Bash") || bytes_eq(tool_name, "bash") || bytes_eq(tool_name, "run_command")
+
+    if is_read {
+        st.read_ops = st.read_ops + 1u64
+    }
+    if is_coord {
+        st.coord_ops = st.coord_ops + 1u64
+    }
+
+    let cmd_raw: [u8] = ""
+    let file_raw: [u8] = ""
+    if item.opt_field("input")? is .Some(inp) {
+        if inp.kind()? is .Object {
+            if is_edit {
+                if inp.opt_str_raw("file_path")? is .Some(p) {
+                    file_raw = p
+                } else if inp.opt_str_raw("path")? is .Some(p) {
+                    file_raw = p
+                } else if inp.opt_str_raw("notebook_path")? is .Some(p) {
+                    file_raw = p
+                }
+            } else if is_bash {
+                if inp.opt_str_raw("command")? is .Some(c) {
+                    cmd_raw = c
+                } else if inp.opt_str_raw("cmd")? is .Some(c) {
+                    cmd_raw = c
+                }
+            }
+        }
+    }
+
+    if is_bash && cmd_raw.len() > 0u64 {
+        // Detect shell-based file edits (heredoc redirect, sed -i, apply_patch, git apply).
+        if bytes_contains(cmd_raw, "cat <<")
+            || bytes_contains(cmd_raw, "sed -i")
+            || bytes_contains(cmd_raw, "git apply")
+            || bytes_contains(cmd_raw, "apply_patch")
+        {
+            record_file_edit(mut st, cmd_raw)
+        }
+    }
+
+    if is_edit {
+        if file_raw.len() > 0u64 {
+            record_file_edit(mut st, file_raw)
+        } else {
+            record_file_edit(mut st, tool_name)
+        }
+    }
+
+    register_tool_call(mut st, tool_id, tool_name, cmd_raw)
+}
+
+priv fn parse_claude_message(mut st: SessionState, msg: std.json.Cursor, is_assistant: bool) fails { std.json.Bad } {
+    if is_assistant {
+        if msg.opt_str_raw("model")? is .Some(model_raw) {
+            record_model(mut st, model_raw)
+        }
+        // Deduplicate multi-block Claude assistant rows sharing the same message.id.
+        let count_turn: bool = true
+        if msg.opt_str_raw("id")? is .Some(msg_id) {
+            if msg_id.len() > 0u64 {
+                let mh: u64 = fnv1a_bytes(msg_id)
+                count_turn = st.seen_msg_ids.insert(move mh)
+            }
+        }
+        if count_turn {
+            st.turns = st.turns + 1u64
+            if msg.opt_field("usage")? is .Some(uc_raw) {
+                if uc_raw.kind()? is .Object {
+                    let uc = uc_raw
+                    while uc.next_field()? is .Some(uf) {
+                        if bytes_eq(uf.key_raw, "input_tokens")
+                            || bytes_eq(uf.key_raw, "cache_creation_input_tokens")
+                            || bytes_eq(uf.key_raw, "cache_read_input_tokens")
+                        {
+                            if uf.value.kind()? is .Number {
+                                st.input_tokens = st.input_tokens + uf.value.as_u64()?
+                            }
+                        } else if bytes_eq(uf.key_raw, "output_tokens") {
+                            if uf.value.kind()? is .Number {
+                                st.output_tokens = st.output_tokens + uf.value.as_u64()?
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let content_opt = msg.opt_field("content")?
+    if content_opt is .Some(content_cur) {
+        let ck = content_cur.kind()?
+        if ck is .Str {
+            let s: [u8] = content_cur.as_str_raw()?
+            if !is_assistant {
+                scan_prompt_hints(mut st, s)
+            }
+            return
+        }
+        if !(ck is .Array) { return }
+
+        let ac = content_cur
+        while ac.next_elem()? is .Some(el) {
+            if !(el.kind()? is .Object) { continue }
+            let item_type: [u8] = match el.opt_str_raw("type")? {
+                .Some(s) => s,
+                .None => "",
+            }
+            if is_assistant && bytes_eq(item_type, "tool_use") {
+                parse_claude_tool_use(mut st, el)?
+            } else if !is_assistant && bytes_eq(item_type, "tool_result") {
+                let cid: u64 = match el.opt_str_raw("tool_use_id")? {
+                    .Some(tid) => if tid.len() > 0u64 { fnv1a_bytes(tid) } else { 0u64 },
+                    .None => 0u64,
+                }
+                let is_err: bool = el.bool_or("is_error", false)?
+                let text_raw: [u8] = ""
+                let raw_content_len: u64 = 0u64
+                if el.opt_field("content")? is .Some(cf) {
+                    let raw_slice: [u8] = cf.raw()?
+                    raw_content_len = raw_slice.len()
+                    if cf.kind()? is .Str {
+                        text_raw = cf.as_str_raw()?
+                    } else {
+                        text_raw = raw_slice
+                    }
+                }
+                record_tool_outcome(mut st, cid, is_err, text_raw, raw_content_len)
+            } else if !is_assistant && bytes_eq(item_type, "text") {
+                if el.opt_str_raw("text")? is .Some(t) {
+                    scan_prompt_hints(mut st, t)
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_codex_usage_obj(mut st: SessionState, usage: std.json.Cursor, is_cumulative: bool) fails { std.json.Bad } {
+    let uc = usage
+    let in_tok: u64 = 0u64
+    let out_tok: u64 = 0u64
+    while uc.next_field()? is .Some(uf) {
+        if bytes_eq(uf.key_raw, "input_tokens") {
+            if uf.value.kind()? is .Number { in_tok = uf.value.as_u64()? }
+        } else if bytes_eq(uf.key_raw, "output_tokens") {
+            if uf.value.kind()? is .Number { out_tok = out_tok + uf.value.as_u64()? }
+        }
+    }
+    if is_cumulative {
+        if in_tok > st.codex_max_input { st.codex_max_input = in_tok }
+        if out_tok > st.codex_max_output { st.codex_max_output = out_tok }
+    } else {
+        st.input_tokens = st.input_tokens + in_tok
+        st.output_tokens = st.output_tokens + out_tok
+    }
+}
+
+priv fn parse_codex_payload(mut st: SessionState, top_type: [u8], payload: std.json.Cursor) fails { std.json.Bad } {
+    if !(payload.kind()? is .Object) { return }
+
+    if bytes_eq(top_type, "turn_context") {
+        if payload.opt_str_raw("model")? is .Some(m) {
+            record_model(mut st, m)
+        }
+        return
+    }
+
+    if bytes_eq(top_type, "token_usage_record") {
+        if payload.opt_str_raw("model")? is .Some(m) {
+            record_model(mut st, m)
+        }
+        if payload.opt_field("thread_token_usage")? is .Some(tu) {
+            if tu.kind()? is .Object { parse_codex_usage_obj(mut st, tu, true)? }
+        }
+        if payload.opt_field("usage")? is .Some(u) {
+            if u.kind()? is .Object {
+                st.turns = st.turns + 1u64
+                parse_codex_usage_obj(mut st, u, false)?
+            }
+        }
+        return
+    }
+
+    if bytes_eq(top_type, "event_msg") {
+        let ptype: [u8] = match payload.opt_str_raw("type")? {
+            .Some(s) => s,
+            .None => "",
+        }
+        if bytes_eq(ptype, "context_compacted") || bytes_eq(ptype, "compacted") {
+            st.compacted = true
+        } else if bytes_eq(ptype, "task_started") {
+            if st.turns == 0u64 { st.turns = 1u64 }
+        } else if bytes_eq(ptype, "token_count") {
+            if payload.opt_field("info")? is .Some(info_cur) {
+                if info_cur.kind()? is .Object {
+                    if info_cur.opt_field("total_token_usage")? is .Some(ttu) {
+                        if ttu.kind()? is .Object {
+                            parse_codex_usage_obj(mut st, ttu, true)?
+                        }
+                    }
+                }
+            }
+            if payload.opt_field("rate_limits")? is .Some(rl_cur) {
+                if rl_cur.kind()? is .Object {
+                    if rl_cur.opt_field("rate_limit_reached_type")? is .Some(_r) {
+                        st.rate_limit_hits = st.rate_limit_hits + 1u64
+                    }
+                }
+            }
+        } else if bytes_eq(ptype, "error") || bytes_eq(ptype, "warning") {
+            let err_msg: [u8] = match payload.opt_str_raw("message")? {
+                .Some(s) => s,
+                .None => match payload.opt_str_raw("error")? {
+                    .Some(s2) => s2,
+                    .None => "",
+                },
+            }
+            if bytes_contains_ci(err_msg, "429")
+                || bytes_contains_ci(err_msg, "rate limit")
+                || bytes_contains_ci(err_msg, "rate_limit")
+            {
+                st.rate_limit_hits = st.rate_limit_hits + 1u64
+            }
+            if bytes_contains_ci(err_msg, "context_length")
+                || bytes_contains_ci(err_msg, "context window")
+                || bytes_contains_ci(err_msg, "compacted")
+            {
+                st.compacted = true
+            }
+        }
+        return
+    }
+
+    if bytes_eq(top_type, "response_item") {
+        let ptype: [u8] = match payload.opt_str_raw("type")? {
+            .Some(s) => s,
+            .None => "",
+        }
+        if bytes_eq(ptype, "message") {
+            if st.prompt_captured { return }
+            let role: [u8] = match payload.opt_str_raw("role")? {
+                .Some(s) => s,
+                .None => "",
+            }
+            if !bytes_eq(role, "user") { return }
+            if payload.opt_field("content")? is .Some(content_cur) {
+                let ck = content_cur.kind()?
+                if ck is .Str {
+                    scan_prompt_hints(mut st, content_cur.as_str_raw()?)
+                } else if ck is .Array {
+                    let ac = content_cur
+                    while ac.next_elem()? is .Some(el) {
+                        if el.kind()? is .Object {
+                            if el.opt_str_raw("text")? is .Some(t) {
+                                scan_prompt_hints(mut st, t)
+                            }
+                        }
+                    }
+                }
+            }
+        } else if bytes_eq(ptype, "custom_tool_call") || bytes_eq(ptype, "function_call") {
+            let name_raw: [u8] = match payload.opt_str_raw("name")? {
+                .Some(s) => s,
+                .None => "",
+            }
+            let call_id: [u8] = match payload.opt_str_raw("call_id")? {
+                .Some(s) => s,
+                .None => "",
+            }
+            let input_raw: [u8] = if payload.opt_field("input")? is .Some(f) {
+                if f.kind()? is .Str { f.as_str_raw()? } else { f.raw()? }
+            } else if payload.opt_field("arguments")? is .Some(f) {
+                if f.kind()? is .Str { f.as_str_raw()? } else { f.raw()? }
+            } else {
+                ""
+            }
+            let is_patch: bool = bytes_eq(name_raw, "apply_patch")
+                || bytes_eq(name_raw, "write_file")
+                || bytes_eq(name_raw, "edit_file")
+                || bytes_eq(name_raw, "patch_file")
+            if is_patch {
+                scan_codex_patch_paths(mut st, input_raw)
+                if st.edited_files.len() == 0u64 {
+                    record_file_edit(mut st, name_raw)
+                }
+            } else if bytes_eq(name_raw, "exec") {
+                scan_codex_patch_paths(mut st, input_raw)
+            }
+            if bytes_contains(name_raw, "read") || bytes_contains(name_raw, "search") || bytes_contains(name_raw, "grep") {
+                st.read_ops = st.read_ops + 1u64
+            }
+            if bytes_contains(name_raw, "delegate_task") || bytes_contains(name_raw, "t3_thread_") {
+                st.coord_ops = st.coord_ops + 1u64
+            }
+            register_tool_call(mut st, call_id, name_raw, input_raw)
+        } else if bytes_eq(ptype, "custom_tool_call_output") || bytes_eq(ptype, "function_call_output") {
+            let call_id: [u8] = match payload.opt_str_raw("call_id")? {
+                .Some(s) => s,
+                .None => "",
+            }
+            let output_raw: [u8] = if payload.opt_field("output")? is .Some(f) {
+                if f.kind()? is .Str { f.as_str_raw()? } else { f.raw()? }
+            } else {
+                ""
+            }
+            let cid: u64 = if call_id.len() > 0u64 { fnv1a_bytes(call_id) } else { 0u64 }
+            let is_err: bool = is_codex_output_error(output_raw)
+            record_tool_outcome(mut st, cid, is_err, output_raw, output_raw.len())
+        }
+    }
+}
+
+priv fn process_jsonl_line(mut st: SessionState, line: [u8]) {
+    if should_skip_line_fast(line) { return }
+    try {
+        let cur = std.json.Cursor.new(line)
+        if !(cur.kind()? is .Object) { return }
+
+        let top_type: [u8] = match cur.opt_str_raw("type")? {
+            .Some(s) => s,
+            .None => "",
+        }
+
+        // Auto-detect provider if Unknown.
+        if st.provider is Provider.Unknown {
+            if bytes_eq(top_type, "session_meta")
+                || bytes_eq(top_type, "turn_context")
+                || bytes_eq(top_type, "event_msg")
+                || bytes_eq(top_type, "response_item")
+                || bytes_eq(top_type, "token_usage_record")
+            {
+                st.provider = Provider.Codex
+            } else if bytes_eq(top_type, "assistant")
+                || bytes_eq(top_type, "user")
+                || bytes_eq(top_type, "system")
+            {
+                st.provider = Provider.Claude
+            }
+        }
+
+        // Rate-limit / compaction signals on Claude records.
+        let is_api_err: bool = cur.bool_or("isApiErrorMessage", false)?
+        let err_field: [u8] = if cur.opt_field("error")? is .Some(ef) {
+            if ef.kind()? is .Str { ef.as_str_raw()? } else { ef.raw()? }
+        } else {
+            ""
+        }
+        if is_api_err || err_field.len() > 0u64 {
+            if bytes_contains_ci(err_field, "429")
+                || bytes_contains_ci(err_field, "rate_limit")
+                || bytes_contains_ci(err_field, "rate limit")
+                || bytes_contains_ci(err_field, "overloaded")
+            {
+                st.rate_limit_hits = st.rate_limit_hits + 1u64
+            }
+            if bytes_contains_ci(err_field, "context_length")
+                || bytes_contains_ci(err_field, "prompt is too long")
+            {
+                st.compacted = true
+            }
+        }
+
+        if bytes_eq(top_type, "assistant") {
+            if cur.opt_field("message")? is .Some(m) {
+                if m.kind()? is .Object { parse_claude_message(mut st, m, true)? }
+            }
+        } else if bytes_eq(top_type, "user") {
+            if cur.opt_field("message")? is .Some(m) {
+                if m.kind()? is .Object { parse_claude_message(mut st, m, false)? }
+            }
+        } else if bytes_eq(top_type, "system") {
+            let subtype: [u8] = match cur.opt_str_raw("subtype")? {
+                .Some(s) => s,
+                .None => "",
+            }
+            if bytes_eq(subtype, "compact_boundary") || bytes_eq(subtype, "microcompact_boundary") {
+                st.compacted = true
+            } else if bytes_eq(subtype, "api_error") {
+                if bytes_contains_ci(line, "429") || bytes_contains_ci(line, "rate_limit") || bytes_contains_ci(line, "overloaded") {
+                    st.rate_limit_hits = st.rate_limit_hits + 1u64
+                }
+            }
+        } else if bytes_eq(top_type, "compacted") {
+            st.compacted = true
+        } else if cur.opt_field("payload")? is .Some(payload_cur) {
+            parse_codex_payload(mut st, top_type, payload_cur)?
+        }
+    } catch {
+        std.json.Bad { .. } => {
+            st.malformed_lines = st.malformed_lines + 1u64
+        }
+    }
+}
+
+priv fn classify_session_bucket(st: SessionState) -> TaskBucket {
+    let edited: u64 = st.edited_files.len()
+
+    // 1. Blood package work (strong signal from .blood edits, blood CLI commands, or non-coord Blood impl prompt).
+    if st.blood_edits > 0u64 || st.blood_cmds > 0u64 || (st.prompt_blood && st.coord_ops == 0u64 && !st.prompt_review) {
+        return TaskBucket.BloodPkg
+    }
+
+    // 2. Docs / lint / config only edits (or docs-only prompt with no code edits).
+    if edited > 0u64 && st.code_edits == 0u64 && st.docs_edits == edited {
+        return TaskBucket.DocsLint
+    }
+    if edited == 0u64 && st.prompt_docs && !st.prompt_ops && !st.prompt_review && !st.prompt_impl {
+        return TaskBucket.DocsLint
+    }
+
+    // 3. Multi-file implementation (4+ distinct files edited).
+    if edited >= 4u64 {
+        return TaskBucket.MultiFileImpl
+    }
+
+    // 4. Tight fix (1-3 distinct files edited).
+    if edited >= 1u64 && edited <= 3u64 {
+        return TaskBucket.TightFix
+    }
+
+    // 5. Zero edits: distinguish review/audit, ops/debug, and zero-edit impl attempts.
+    if st.ops_cmds > 0u64 && (st.prompt_ops || st.ops_cmds >= st.read_ops) {
+        return TaskBucket.OpsDebug
+    }
+    if st.prompt_ops && !st.prompt_review {
+        return TaskBucket.OpsDebug
+    }
+    if st.prompt_review || (st.read_ops > 0u64 && !st.prompt_impl) {
+        return TaskBucket.ReviewAudit
+    }
+    if st.prompt_multi {
+        return TaskBucket.MultiFileImpl
+    }
+    if st.prompt_impl {
+        return TaskBucket.TightFix
+    }
+    if st.ops_cmds > 0u64 {
+        return TaskBucket.OpsDebug
+    }
+    TaskBucket.ReviewAudit
+}
+
+priv fn finalize_session(move st: SessionState) -> SessionSummary {
+    let total_in: u64 = if st.codex_max_input > st.input_tokens { st.codex_max_input } else { st.input_tokens }
+    let total_out: u64 = if st.codex_max_output > st.output_tokens { st.codex_max_output } else { st.output_tokens }
+    let bucket = classify_session_bucket(st)
+
+    // Evaluate Signature 2: ZERO_EDIT_BURN on implementation sessions with 0 edits.
+    // Coordinator/orchestrator sessions legitimately delegate edits to workers and are excluded.
+    let is_impl_session: bool = st.coord_ops == 0u64
+        && !st.prompt_review
+        && ((bucket is TaskBucket.MultiFileImpl)
+            || (bucket is TaskBucket.TightFix)
+            || (bucket is TaskBucket.BloodPkg)
+            || st.prompt_impl)
+    let est_tool_tokens: u64 = st.tool_result_bytes_before_edit / 4u64
+    let burn_tokens: u64 = total_out + est_tool_tokens
+    if is_impl_session && st.edited_files.len() == 0u64 && burn_tokens >= ZERO_EDIT_BURN_THRESHOLD {
+        st.zero_edit_fired = true
+        st.spin_count = st.spin_count + 1u64
+    }
+
+    // Collect crisp SpinHit records for spin-check.
+    if st.repeat_err_fired {
+        st.spins.push(SpinHit {
+            kind: SpinKind.RepeatedToolError,
+            metric: st.max_consec_tool_errors,
+            tool: if st.repeat_err_tool_label.len() > 0u64 { st.repeat_err_tool_label.clone() } else { "tool" },
+        })
+    }
+    if st.zero_edit_fired {
+        st.spins.push(SpinHit {
+            kind: SpinKind.ZeroEditBurn,
+            metric: burn_tokens,
+            tool: "no-edits",
+        })
+    }
+    if st.test_thrash_fired {
+        st.spins.push(SpinHit {
+            kind: SpinKind.TestThrash,
+            metric: st.max_consec_test_thrash,
+            tool: if st.test_thrash_label.len() > 0u64 { st.test_thrash_label.clone() } else { "test" },
+        })
+    }
+
+    let clean: bool = !st.last_tool_errored && !st.compacted && st.spin_count == 0u64
+    let model = if st.primary_model.len() > 0u64 { st.primary_model.clone() } else { "unknown" }
+
+    SessionSummary {
+        provider: st.provider,
+        model: model,
+        bucket: bucket,
+        turns: st.turns,
+        input_tokens: total_in,
+        output_tokens: total_out,
+        files_edited: st.edited_files.len(),
+        clean_completion: clean,
+        compacted: st.compacted,
+        rate_limit_hits: st.rate_limit_hits,
+        spin_count: st.spin_count,
+        spins: st.spins,
+        has_unresolved_final_error: st.last_tool_errored,
+        bytes_scanned: st.bytes_scanned,
+    }
+}
+
+// Stream a single JSONL file read-only using a reusable 256 KB buffer.
+pub fn analyze_transcript_file(
+    path: str,
+    provider: Provider,
+    mut buf: std.bytes.Bytes,
+) -> SessionSummary needs { std.sys.Fs } fails { std.sys.IoError } {
+    buf.clear()
+    let st = new_session_state(provider)
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    let skipping_oversized: bool = false
+
+    loop {
+        let n: u64 = try {
+            std.sys.Fs.read_some_max(fd, mut buf, STREAM_BUF_CAP)?
+        } catch {
+            e => {
+                std.sys.Fs.close_quiet(move fd)
+                fail e
+            }
+        }
+        st.bytes_scanned = st.bytes_scanned + n
+
+        let pos: u64 = 0u64
+        let blen: u64 = buf.len()
+        while pos < blen {
+            let nl: u64 = std.bytes.find_byte(buf.view_of(), pos, blen, 10u8)
+            if nl >= blen {
+                break
+            }
+            if skipping_oversized {
+                skipping_oversized = false
+            } else {
+                let end: u64 = if nl > pos && buf.view_of()[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+                if end > pos {
+                    process_jsonl_line(mut st, buf.view_of()[pos..end])
+                }
+            }
+            pos = nl + 1u64
+        }
+
+        if pos > 0u64 {
+            buf.consume(pos)
+        }
+
+        // Guard RAM on giant single-line records (e.g. multi-MB api-request-blob or base64 image).
+        if buf.len() >= STREAM_BUF_CAP {
+            if skipping_oversized {
+                buf.clear()
+            } else if should_skip_line_fast(buf.view_of()) || buf.len() >= MAX_LINE_BYTES {
+                skipping_oversized = true
+                buf.clear()
+            }
+        }
+
+        if n == 0u64 {
+            if !skipping_oversized && buf.len() > 0u64 {
+                let end: u64 = buf.len()
+                if end > 0u64 && buf.view_of()[end - 1u64] == 13u8 { end = end - 1u64 }
+                if end > 0u64 {
+                    process_jsonl_line(mut st, buf.view_of()[0..end])
+                }
+            }
+            break
+        }
+    }
+
+    std.sys.Fs.close_quiet(move fd)
+    finalize_session(move st)
+}
+
+// Recursively collect *.jsonl transcript files filtered by mtime cutoff (>= cutoff_ns).
+pub fn collect_jsonl_files(
+    root: str,
+    provider: Provider,
+    cutoff_ns: i64,
+    mut out: Vec<FileEntry>,
+) needs { std.sys.Fs } {
+    let stack: Vec<str> = Vec.new<str>()
+    stack.push(root.clone())
+
+    while stack.len() > 0u64 {
+        let dir: str = try {
+            stack.pop()?
+        } catch {
+            std.NotFound { .. } => break
+        }
+        let entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(dir)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        for e in entries {
+            let full: str = std.path.join(dir, e.name)
+            if e.kind is std.sys.FileKind.Dir {
+                stack.push(move full)
+            } else if e.kind is std.sys.FileKind.File {
+                if e.name.ends_with(".jsonl") {
+                    let st_res = try {
+                        std.sys.Fs.stat(full)?
+                    } catch {
+                        std.sys.IoError { .. } => continue
+                    }
+                    if cutoff_ns <= 0i64 || st_res.modified.ns >= cutoff_ns {
+                        out.push(FileEntry {
+                            path: move full,
+                            provider: provider,
+                            mtime_ns: st_res.modified.ns,
+                            size: st_res.len,
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv struct AggRow {
+    pub bucket: str,
+    pub model: str,
+    pub sessions: u64,
+    pub clean_sessions: u64,
+    pub total_turns: u64,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_files_edited: u64,
+    pub compaction_sessions: u64,
+    pub rate_limit_hits: u64,
+    pub spin_sessions: u64,
+    pub spin_count: u64,
+}
+
+pub fn run_learn(
+    claude_dir: str,
+    codex_dir: str,
+    days: u64,
+    limit: u64,
+) -> LearnReport needs { std.sys.Fs, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let now_ns: i64 = std.time.wall_ns()
+    let cutoff_ns: i64 = if days > 0u64 {
+        let span: i64 = days.to_i64() * 86400i64 * 1000000000i64
+        if now_ns > span { now_ns - span } else { 0i64 }
+    } else {
+        0i64
+    }
+
+    let files: Vec<FileEntry> = Vec.new<FileEntry>()
+    if claude_dir.len() > 0u64 {
+        collect_jsonl_files(claude_dir, Provider.Claude, cutoff_ns, mut files)
+    }
+    if codex_dir.len() > 0u64 {
+        collect_jsonl_files(codex_dir, Provider.Codex, cutoff_ns, mut files)
+    }
+
+    // Sort newest-first so --limit N always samples the most recent sessions.
+    files.sort_by(|a: FileEntry, b: FileEntry| -> std.Ordering {
+        if a.mtime_ns > b.mtime_ns {
+            std.Ordering.Less
+        } else if a.mtime_ns < b.mtime_ns {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+
+    let target_n: u64 = if limit > 0u64 && limit < files.len() { limit } else { files.len() }
+    let buf = std.bytes.Bytes.with_capacity(STREAM_BUF_CAP)
+    let agg: Map<str, AggRow> = Map.new<str, AggRow>()
+    let files_scanned: u64 = 0u64
+    let sessions_parsed: u64 = 0u64
+    let bytes_scanned: u64 = 0u64
+
+    let idx: u64 = 0u64
+    while idx < target_n {
+        let fe = files[idx]
+        let sum_opt: Option<SessionSummary> = try {
+            .Some(analyze_transcript_file(fe.path, fe.provider, mut buf)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if sum_opt is .Some(s) {
+            files_scanned = files_scanned + 1u64
+            bytes_scanned = bytes_scanned + s.bytes_scanned
+            if s.model != "unknown" && (s.turns > 0u64 || s.input_tokens > 0u64 || s.output_tokens > 0u64 || s.files_edited > 0u64) {
+                sessions_parsed = sessions_parsed + 1u64
+                let bname = bucket_name(s.bucket)
+                let key = "${bname}\t${s.model}"
+                let row: AggRow = match agg.remove(key) {
+                    .Some(prev) => AggRow {
+                        bucket: prev.bucket,
+                        model: prev.model,
+                        sessions: prev.sessions + 1u64,
+                        clean_sessions: prev.clean_sessions + if s.clean_completion { 1u64 } else { 0u64 },
+                        total_turns: prev.total_turns + s.turns,
+                        total_input_tokens: prev.total_input_tokens + s.input_tokens,
+                        total_output_tokens: prev.total_output_tokens + s.output_tokens,
+                        total_files_edited: prev.total_files_edited + s.files_edited,
+                        compaction_sessions: prev.compaction_sessions + if s.compacted { 1u64 } else { 0u64 },
+                        rate_limit_hits: prev.rate_limit_hits + s.rate_limit_hits,
+                        spin_sessions: prev.spin_sessions + if s.spin_count > 0u64 { 1u64 } else { 0u64 },
+                        spin_count: prev.spin_count + s.spin_count,
+                    },
+                    .None => AggRow {
+                        bucket: bname,
+                        model: s.model,
+                        sessions: 1u64,
+                        clean_sessions: if s.clean_completion { 1u64 } else { 0u64 },
+                        total_turns: s.turns,
+                        total_input_tokens: s.input_tokens,
+                        total_output_tokens: s.output_tokens,
+                        total_files_edited: s.files_edited,
+                        compaction_sessions: if s.compacted { 1u64 } else { 0u64 },
+                        rate_limit_hits: s.rate_limit_hits,
+                        spin_sessions: if s.spin_count > 0u64 { 1u64 } else { 0u64 },
+                        spin_count: s.spin_count,
+                    },
+                }
+                agg.insert(move key, move row)
+            }
+        }
+        idx = idx + 1u64
+    }
+
+    let stats: Vec<BucketModelStat> = Vec.new<BucketModelStat>()
+    agg.for_each(|_k: str, r: AggRow| {
+        let denom: f64 = if r.sessions > 0u64 { r.sessions.to_f64() } else { 1.0 }
+        let avg_in: u64 = if r.sessions > 0u64 { r.total_input_tokens / r.sessions } else { 0u64 }
+        let avg_out: u64 = if r.sessions > 0u64 { r.total_output_tokens / r.sessions } else { 0u64 }
+        stats.push(BucketModelStat {
+            bucket: r.bucket.clone(),
+            model: r.model.clone(),
+            sessions: r.sessions,
+            clean_sessions: r.clean_sessions,
+            clean_rate: round3(r.clean_sessions.to_f64() / denom),
+            avg_turns: round2(r.total_turns.to_f64() / denom),
+            avg_input_tokens: avg_in,
+            avg_output_tokens: avg_out,
+            avg_tokens: avg_in + avg_out,
+            avg_files_edited: round2(r.total_files_edited.to_f64() / denom),
+            compaction_sessions: r.compaction_sessions,
+            compaction_rate: round3(r.compaction_sessions.to_f64() / denom),
+            rate_limit_hits: r.rate_limit_hits,
+            spin_sessions: r.spin_sessions,
+            spin_count: r.spin_count,
+        })
+    })
+
+    // Deterministic sort: by bucket asc, then sessions desc, then model asc.
+    stats.sort_by(|a: BucketModelStat, b: BucketModelStat| -> std.Ordering {
+        let bc = std.bytes.cmp(a.bucket, b.bucket)
+        if !(bc is std.Ordering.Equal) { return bc }
+        if a.sessions > b.sessions { return std.Ordering.Less }
+        if a.sessions < b.sessions { return std.Ordering.Greater }
+        std.bytes.cmp(a.model, b.model)
+    })
+
+    let elapsed_ns: u64 = timer.elapsed_ns()
+    let elapsed_ms: f64 = round2(elapsed_ns.to_f64() / 1000000.0)
+    let mb: f64 = bytes_scanned.to_f64() / (1024.0 * 1024.0)
+    let secs: f64 = elapsed_ns.to_f64() / 1000000000.0
+    let throughput: f64 = if secs > 0.000001 { round2(mb / secs) } else { 0.0 }
+
+    LearnReport {
+        version: VERSION,
+        days: days,
+        files_scanned: files_scanned,
+        sessions_parsed: sessions_parsed,
+        bytes_scanned: bytes_scanned,
+        elapsed_ms: elapsed_ms,
+        throughput_mb_s: throughput,
+        stats: stats,
+    }
+}
+
+pub fn format_learn_table(rep: LearnReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    let mb: f64 = rep.bytes_scanned.to_f64() / (1024.0 * 1024.0)
+    out.push_str("broute learn — anonymized scorecard (window: ")
+    if rep.days == 0u64 {
+        out.push_str("all")
+    } else {
+        out.push_u64(rep.days)
+        out.push_str("d")
+    }
+    out.push_str(")\n")
+    out.push_str("scanned: ")
+    out.push_u64(rep.files_scanned)
+    out.push_str(" files, ")
+    out.push_u64(rep.sessions_parsed)
+    out.push_str(" sessions, ")
+    out.push_str(fmt_fixed1(mb))
+    out.push_str(" MB in ")
+    out.push_str(fmt_fixed1(rep.elapsed_ms))
+    out.push_str(" ms (")
+    out.push_str(fmt_fixed1(rep.throughput_mb_s))
+    out.push_str(" MB/s)\n\n")
+
+    if rep.stats.len() == 0u64 {
+        out.push_str("No matching sessions found.\n")
+        return bytes_to_str(out)
+    }
+
+    out.push_str(pad_right("BUCKET", 17u64))
+    out.push_str(pad_right("MODEL", 24u64))
+    out.push_str(pad_left("SESS", 6u64))
+    out.push_str(pad_left("CLEAN%", 8u64))
+    out.push_str(pad_left("TURNS", 7u64))
+    out.push_str(pad_left("AVG_TOK", 10u64))
+    out.push_str(pad_left("COMP%", 7u64))
+    out.push_str(pad_left("429s", 6u64))
+    out.push_str(pad_left("SPINS", 6u64))
+    out.push_byte(10u8)
+
+    for s in rep.stats {
+        out.push_str(pad_right(s.bucket, 17u64))
+        out.push_str(pad_right(s.model, 24u64))
+        out.push_str(pad_left(std.text.show(s.sessions), 6u64))
+        out.push_str(pad_left("${fmt_fixed1(s.clean_rate * 100.0)}%", 8u64))
+        out.push_str(pad_left(fmt_fixed1(s.avg_turns), 7u64))
+        out.push_str(pad_left(std.text.show(s.avg_tokens), 10u64))
+        out.push_str(pad_left("${fmt_fixed1(s.compaction_rate * 100.0)}%", 7u64))
+        out.push_str(pad_left(std.text.show(s.rate_limit_hits), 6u64))
+        out.push_str(pad_left(std.text.show(s.spin_count), 6u64))
+        out.push_byte(10u8)
+    }
+
+    bytes_to_str(out)
+}

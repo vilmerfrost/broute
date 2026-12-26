@@ -1,16 +1,323 @@
 namespace broute
 
+// CLI entrypoint for broute: learn, spin-check, pick.
+
 pub fn version() -> str {
-    "0.1.0"
+    VERSION
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    try {
-        std.sys.Stdio.write_out("broute 0.1.0 — Blood multi-provider win-rate router & spin-loop detector\n")?
-    } catch {
-        _ => return 1
+priv fn usage_text() -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    let ver = version()
+    b.push_str("broute ${ver} — Blood multi-provider win-rate router & spin-loop detector\n\n")
+    b.push_str("Usage:\n")
+    b.push_str("  broute learn [--claude-dir PATH] [--codex-dir PATH] [--days N] [--limit N] [--out PATH] [--json]\n")
+    b.push_str("  broute spin-check [--claude-dir PATH] [--codex-dir PATH] [--hours N] [--session PATH] [--json]\n")
+    b.push_str("  broute pick [--stats PATH] --task \"...\" [--files f1,f2] [--quota-json PATH] [--policy PATH] [--json]\n")
+    b.push_str("  broute --version | --help\n")
+    bytes_to_str(b)
+}
+
+priv fn default_claude_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(home) {
+        return std.path.join(home, ".claude/projects")
     }
-    0
+    ""
+}
+
+priv fn default_codex_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(home) {
+        return std.path.join(home, ".codex/sessions")
+    }
+    ""
+}
+
+priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+priv fn pretty_json(raw: str) -> str {
+    try {
+        std.json.format_pretty(raw)?
+    } catch {
+        std.json.Bad { .. } => raw
+    }
+}
+
+priv fn write_stderr(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+priv fn split_flag_eq(arg: str, flag: str) -> Option<str> {
+    let prefix = "${flag}="
+    if arg.starts_with(prefix) {
+        let rest: view str = arg[prefix.len()..arg.len()]
+        return .Some(rest.to_owned())
+    }
+    .None
+}
+
+priv fn take_opt_val(args: Vec<str>, mut i: u64, flag: str) -> Option<str> {
+    let cur = args[i]
+    if split_flag_eq(cur, flag) is .Some(v) {
+        return .Some(v)
+    }
+    if cur == flag && i + 1u64 < args.len() {
+        i = i + 1u64
+        return .Some(args[i].clone())
+    }
+    .None
+}
+
+priv fn cmd_learn(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let claude_dir: str = default_claude_dir()
+    let codex_dir: str = default_codex_dir()
+    let days: u64 = 14u64
+    let limit: u64 = 0u64
+    let out_path: str = ""
+    let as_json: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            return write_stdout(usage_text())
+        } else if a == "--json" {
+            as_json = true
+        } else if take_opt_val(args, mut i, "--claude-dir") is .Some(v) {
+            claude_dir = v
+        } else if take_opt_val(args, mut i, "--codex-dir") is .Some(v) {
+            codex_dir = v
+        } else if take_opt_val(args, mut i, "--days") is .Some(v) {
+            days = try { std.num.parse_u64(v)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    write_stderr("broute learn: invalid --days value: ${v}")
+                    return 2u8
+                }
+            }
+        } else if take_opt_val(args, mut i, "--limit") is .Some(v) {
+            limit = try { std.num.parse_u64(v)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    write_stderr("broute learn: invalid --limit value: ${v}")
+                    return 2u8
+                }
+            }
+        } else if take_opt_val(args, mut i, "--out") is .Some(v) {
+            out_path = v
+        } else {
+            write_stderr("broute learn: unknown argument: ${a}")
+            return 2u8
+        }
+        i = i + 1u64
+    }
+
+    let rep = run_learn(claude_dir, codex_dir, days, limit)
+    let pretty: str = pretty_json(std.json.encode(rep))
+
+    if out_path.len() > 0u64 {
+        let out_with_nl = "${pretty}\n"
+        try {
+            let parent_opt: Option<str> = try {
+                .Some(std.path.parent(out_path)?)
+            } catch {
+                std.NotFound { .. } => .None
+            }
+            if parent_opt is .Some(dir) {
+                if dir.len() > 0u64 {
+                    std.sys.Fs.make_dir_all(dir)?
+                }
+            }
+            std.sys.Fs.write_atomic(out_path, out_with_nl)?
+        } catch {
+            e => {
+                write_stderr("broute learn: failed writing ${out_path}: ${e.kind.message()}")
+                return 1u8
+            }
+        }
+    }
+
+    if as_json {
+        return write_stdout("${pretty}\n")
+    }
+    write_stdout(format_learn_table(rep))
+}
+
+priv fn cmd_spin_check(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let claude_dir: str = default_claude_dir()
+    let codex_dir: str = default_codex_dir()
+    let hours: u64 = 48u64
+    let session_path: str = ""
+    let as_json: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            return write_stdout(usage_text())
+        } else if a == "--json" {
+            as_json = true
+        } else if take_opt_val(args, mut i, "--claude-dir") is .Some(v) {
+            claude_dir = v
+        } else if take_opt_val(args, mut i, "--codex-dir") is .Some(v) {
+            codex_dir = v
+        } else if take_opt_val(args, mut i, "--hours") is .Some(v) {
+            hours = try { std.num.parse_u64(v)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    write_stderr("broute spin-check: invalid --hours value: ${v}")
+                    return 2u8
+                }
+            }
+        } else if take_opt_val(args, mut i, "--session") is .Some(v) {
+            session_path = v
+        } else {
+            write_stderr("broute spin-check: unknown argument: ${a}")
+            return 2u8
+        }
+        i = i + 1u64
+    }
+
+    let rep = run_spin_check(claude_dir, codex_dir, hours, session_path)
+    if as_json {
+        let pretty: str = pretty_json(std.json.encode(rep))
+        return write_stdout("${pretty}\n")
+    }
+    write_stdout(format_spin_report(rep))
+}
+
+priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let stats_path: str = ""
+    let task: str = ""
+    let files_csv: str = ""
+    let quota_path: str = ""
+    let policy_path: str = ""
+    let as_json: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            return write_stdout(usage_text())
+        } else if a == "--json" {
+            as_json = true
+        } else if take_opt_val(args, mut i, "--stats") is .Some(v) {
+            stats_path = v
+        } else if take_opt_val(args, mut i, "--task") is .Some(v) {
+            task = v
+        } else if take_opt_val(args, mut i, "--files") is .Some(v) {
+            files_csv = v
+        } else if take_opt_val(args, mut i, "--quota-json") is .Some(v) {
+            quota_path = v
+        } else if take_opt_val(args, mut i, "--policy") is .Some(v) {
+            policy_path = v
+        } else {
+            write_stderr("broute pick: unknown argument: ${a}")
+            return 2u8
+        }
+        i = i + 1u64
+    }
+
+    if is_broute_off() {
+        let res = pick_model(.None, task, Vec.new<str>(), .None, .None)
+        if as_json {
+            let pretty = pretty_json(std.json.encode(res))
+            return write_stdout("${pretty}\n")
+        }
+        return write_stdout(format_pick_result(res))
+    }
+
+    if task.len() == 0u64 {
+        write_stderr("broute pick: missing required --task \"...\"")
+        return 2u8
+    }
+
+    let report_opt: Option<LearnReport> = if stats_path.len() > 0u64 {
+        try {
+            .Some(load_learn_report(stats_path)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+                write_stderr("broute pick: failed to load --stats from ${stats_path}")
+                return 1u8
+            }
+        }
+    } else {
+        .None
+    }
+
+    let quota_opt: Option<QuotaSnapshot> = if quota_path.len() > 0u64 {
+        try {
+            .Some(load_quota_snapshot(quota_path)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+                write_stderr("broute pick: failed to load --quota-json from ${quota_path}")
+                return 1u8
+            }
+        }
+    } else {
+        .None
+    }
+
+    let policy_opt: Option<PolicyConfig> = if policy_path.len() > 0u64 {
+        try {
+            .Some(load_policy_config(policy_path)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+                write_stderr("broute pick: failed to load --policy from ${policy_path}")
+                return 1u8
+            }
+        }
+    } else {
+        .None
+    }
+
+    let files: Vec<str> = if files_csv.len() > 0u64 {
+        files_csv.split(",")
+    } else {
+        Vec.new<str>()
+    }
+
+    let res = pick_model(report_opt, task, files, quota_opt, policy_opt)
+    if as_json {
+        let pretty: str = pretty_json(std.json.encode(res))
+        return write_stdout("${pretty}\n")
+    }
+    write_stdout(format_pick_result(res))
+}
+
+pub fn dispatch_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if args.len() == 0u64 {
+        return write_stdout(usage_text())
+    }
+    let cmd = args[0u64]
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        let ver = version()
+        return write_stdout("broute ${ver}\n")
+    }
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        return write_stdout(usage_text())
+    }
+    if cmd == "learn" {
+        return cmd_learn(args)
+    }
+    if cmd == "spin-check" {
+        return cmd_spin_check(args)
+    }
+    if cmd == "pick" {
+        return cmd_pick(args)
+    }
+    write_stderr("broute: unknown subcommand '${cmd}'\n${usage_text()}")
+    2u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        dispatch_cli(args)
+    }
 }
 
 test "version_nonempty" {
