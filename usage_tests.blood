@@ -1,0 +1,177 @@
+namespace broute
+
+test "usage provider exact limits survive heavy siblings, cache hits and window expiry" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1700000000000000000i64 })
+        let ts = format_ns_rfc3339(std.time.wall_ns())
+        let log = "{\"timestamp\":\"$ts\",\"type\":\"token_usage_record\",\"payload\":{\"model\":\"gpt-6.2-sol\",\"usage\":{\"input_tokens\":65000000}}}\n"
+        log.push("{\"timestamp\":\"$ts\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.3-astra\"}}\n")
+        log.push("{\"timestamp\":\"$ts\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"primary\":{\"used_percent\":12.0,\"resets_at\":1700000040.0},\"secondary\":{\"used_percent\":9,\"resets_at\":1700003600}}}}\n")
+        write_fixture("/logs/session.jsonl", log)?
+        let fleet: Vec<InstanceConfig> = [InstanceConfig { id: "codex", provider: "codex", dir: "/logs" }]
+        let path = "/cache/quota.json"
+        let report = run_quota_instances_cached(fleet, 5u64, 7u64, .None, path, "")
+        assert report.entries.len() == 2u64
+        for e in report.entries {
+            assert e.headroom_pct == 88.0 && e.account_headroom_pct == 88.0
+            assert e.quota_source == "provider" && e.resets_in_min == .Some(1i64)
+            assert e.resets_at == .Some("2023-11-14T22:14:00Z")
+        }
+        let .Some(first) = cached_pick_quota(fleet, path) else { assert false; return }
+        assert first.entries[0u64].headroom_pct == 88.0
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 40000000000i64 })
+        let .Some(next) = cached_pick_quota(fleet, path) else { assert false; return }
+        for e in next.entries {
+            assert e.headroom_pct == 91.0 && e.quota_source == "provider"
+            assert e.resets_at == .Some("2023-11-14T23:13:20Z") && e.resets_in_min == .Some(59i64)
+        }
+        let warm = run_quota_instances_cached(fleet, 5u64, 7u64, .None, path, "")
+        assert warm.bytes_scanned == 0u64 && warm.entries[0u64].headroom_pct == 91.0
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 3600000000000i64 })
+        let expired = run_quota_instances_cached(fleet, 5u64, 7u64, .None, path, "")
+        assert expired.entries[0u64].quota_source == "estimate"
+        assert expired.entries[0u64].resets_at.is_none()
+    }
+}
+
+test "usage Claude weights cached prompts without capping raw totals" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let ts = format_ns_rfc3339(std.time.wall_ns())
+        let log = "{\"timestamp\":\"$ts\",\"type\":\"assistant\",\"message\":{\"id\":\"a\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":200,\"cache_creation_input_tokens\":4000,\"cache_read_input_tokens\":300000000}}}\n"
+        write_fixture("/logs/a.jsonl", log)?
+        let fleet = instances_from_legacy_dirs("/logs", "")
+        let q = run_quota_instances(fleet, 5u64, 7u64, .None)
+        let e = q.entries[0u64]
+        assert e.billed_5h == .Some(15003000u64) && e.account_tokens_5h == 300005200u64
+        assert e.quota_source == "estimate" && e.headroom_pct == 39.19
+        write_fixture("/logs/b.jsonl", log)?
+        let heavy = run_quota_instances(fleet, 5u64, 7u64, .None)
+        assert heavy.entries[0u64].headroom_pct == 1.0 && !heavy.entries[0u64].cooldown_active
+    }
+}
+
+priv fn usage_fixture() -> str {
+    r#"{"schema":1,"collected_at":"2023-11-14T22:13:20Z","accounts":[
+        {"id":"shared","provider":"claude","status":"ok","label":"Example","reading_at":"2023-11-14T22:13:20Z","windows":[
+            {"kind":"session","used_percent":100,"resets_at":"2023-11-14T22:13:20Z"},
+            {"kind":"session","used_percent":20,"resets_at":null,"model":null},
+            {"kind":"week","used_percent":59.0,"resets_at":"2023-11-14T23:13:51Z","pace":"on_pace","runs_out_at":null},
+            {"kind":"model","model":"Fable","used_percent":0},
+            {"kind":"model","model":"SONNET","used_percent":85}]},
+        {"id":"bad","provider":"claude","status":"error","windows":[{"kind":"week","used_percent":100}]},
+        {"id":"empty","provider":"claude","status":"ok","windows":[]},
+        {"id":"codex-100","provider":"codex","status":"ok","windows":[{"kind":"week","used_percent":9}]},
+        {"id":"codex-200","provider":"codex","status":"ok","windows":[{"kind":"week","used_percent":12}]},
+        {"id":"one","provider":"factory","status":"ok","windows":[{"kind":"session","used_percent":43}]}
+    ]}"#
+}
+
+test "usage snapshot constraints, model matching, identity, per-account fallback and freshness" {
+    let data = std.json.decode<UsageSnapshot>(usage_fixture())?
+    let now = 1700000000000000000i64
+    let r = QuotaReading { pct: 5.0 }
+    apply_usage(data, "a", "claude", "shared", now, "claude-opus-5-6", mut r)
+    assert r.source == "snapshot" && r.pct == 41.0
+    assert r.reset == .Some("2023-11-14T23:13:51Z") && reset_minutes(usage_time(r.reset), now) == .Some(61i64)
+    apply_usage(data, "shared", "claude", "", now, "claude-sonnet-5-6", mut r)
+    assert r.pct == 15.0 && r.reset.is_none()
+    for id in ["bad", "empty", "unmapped"] {
+        let local = QuotaReading { pct: 76.0, source: "estimate" }
+        apply_usage(data, id, "claude", "", now, "claude-sonnet-5-6", mut local)
+        assert local.pct == 76.0 && local.source == "estimate"
+    }
+    apply_usage(data, "custom-droid", "factory-droid", "", now, "any", mut r)
+    assert r.pct == 57.0
+    apply_usage(data, "codex", "codex", "", now, "any", mut r)
+    assert r.pct == 88.0
+    apply_usage(data, "codex_100", "codex", "", now, "any", mut r)
+    assert r.pct == 91.0
+    let later = now + 1801000000000i64
+    let fresh = QuotaReading { pct: 71.0, source: "provider", at: later }
+    apply_usage(data, "codex", "codex", "", later, "any", mut fresh)
+    assert fresh.pct == 71.0 && fresh.source == "provider"
+    fresh.at = now - 1i64
+    apply_usage(data, "codex", "codex", "", later, "any", mut fresh)
+    assert fresh.pct == 88.0 && fresh.source == "snapshot"
+}
+
+test "usage pool totals cover fenced and custom profiles without joining separate accounts" {
+    let rows = Vec.new<QuotaEntry>()
+    for id in ["antigravity", "antigravity-fenced", "muse", "muse-fenced", "factory", "acpRegistry_factory_droid", "custom"] {
+        let provider = if id == "custom" { "factory-droid" } else { provider_name(parse_provider(id)) }
+        rows.push(QuotaEntry { instance_id: id.clone(), provider: provider, model: "test", headroom_pct: if id.ends_with("-fenced") || id == "custom" { 57.0 } else { 90.0 }, tokens_5h: 50u64 })
+    }
+    for id in ["claudeAgent", "claudeAgent_2", "codex", "codex_100"] {
+        rows.push(QuotaEntry { instance_id: id.clone(), provider: provider_name(parse_provider(id)), model: "test", headroom_pct: 80.0, tokens_5h: 25u64 })
+    }
+    let pools = Map.new<str, AccountPool>()
+    collect_account_usage(mut pools, rows)
+    apply_account_usage(pools, mut rows)
+    for e in rows {
+        if e.provider == "claude" || e.provider == "codex" {
+            assert e.account_tokens_5h == 25u64 && e.headroom_pct == 80.0
+        } else {
+            assert e.headroom_pct == 57.0
+            assert e.account_tokens_5h == (if e.provider == "factory-droid" { 150u64 } else { 100u64 })
+        }
+    }
+}
+
+test "usage CLI discovery precedence, policy pooling, status alias and compact picks" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1700000000000000000i64 })
+        std.sys.Env.Test.set("HOME", "/fixture")
+        write_fixture("/fixture/.cache/broute/usage-snapshot.json", usage_fixture())?
+        assert load_usage_snapshot("", .None).accounts.len() == 6u64
+        write_fixture("/invalid.json", r#"{"schema":2,"accounts":[]}"#)?
+        assert load_usage_snapshot("/invalid.json", .None).schema == 0u64
+        write_fixture("/partial.json", r#"{"schema":1,"accounts":[{"windows":null},{"id":"ok","provider":"muse","status":"ok","windows":[{"kind":"week","used_percent":10}]}]}"#)?
+        let partial = load_usage_snapshot("/partial.json", .None)
+        assert partial.accounts.len() == 1u64 && partial.accounts[0u64].id == "ok"
+        write_fixture("/fixture/.config/broute/policy.json", r#"{"usage_snapshot_path":"/policy.json","account_pools":{"a":"shared","b":"shared"}}"#)?
+        write_fixture("/policy.json", usage_fixture().replace("59.0", "44.0"))?
+        write_fixture("/env.json", usage_fixture().replace("59.0", "24.0"))?
+        write_fixture("/flag.json", usage_fixture())?
+        let ts = format_ns_rfc3339(std.time.wall_ns())
+        write_fixture("/a/chat.jsonl", usage_line_for_pool(ts))?
+        write_fixture("/b/chat.jsonl", usage_line_for_pool(ts))?
+        assert dispatch_cli(["status", "--instance", "a:claude:/a", "--instance", "b:claude:/b", "--json"]) == 0u8
+        let q = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert q.entries.len() == 2u64
+        for e in q.entries {
+            assert e.headroom_pct == 56.0 && e.account_tokens_5h == 200u64 && e.quota_source == "snapshot"
+        }
+        std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "/env.json")
+        for flag in [false, true] {
+            std.sys.Stdio.Capture.clear_stdout()
+            let args: Vec<str> = ["pick", "--role", "worker", "--lang", "blood", "--instance", "a:claude:/a", "--json"]
+            if flag { args.push("--usage-snapshot"); args.push("/flag.json") }
+            assert dispatch_cli(args) == 0u8
+            let raw = std.sys.Stdio.Capture.stdout_text()?
+            let pick = std.json.decode<PickResult>(raw)?
+            assert raw.len() <= 750u64 && pick.quota_source == "snapshot"
+            assert pick.quota_headroom_pct == (if flag { 41.0 } else { 76.0 })
+            assert pick.resets_in_min == .Some(61i64) && pick.resets_at == .Some("2023-11-14T23:13:51Z")
+        }
+    }
+}
+
+priv fn usage_line_for_pool(ts: str) -> str {
+    "{\"type\":\"assistant\",\"timestamp\":\"$ts\",\"message\":{\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":100}}}\n"
+}
+
+test "usage newest provider reading supersedes older exhaustion but a real 429 still blocks" {
+    let rows: Vec<QuotaEntry> = [
+        QuotaEntry { instance_id: "a", model: "old", quota_source: "provider", headroom_pct: 0.0, cooldown_active: true, reading_ns: 1i64 },
+        QuotaEntry { instance_id: "a", model: "new", quota_source: "provider", headroom_pct: 88.0, reading_ns: 2i64 },
+    ]
+    let healthy = Map.new<str, AccountPool>()
+    collect_account_usage(mut healthy, rows)
+    apply_account_usage(healthy, mut rows)
+    for e in rows { assert e.headroom_pct == 88.0 && !e.cooldown_active }
+    rows.push(QuotaEntry { instance_id: "a", model: "other", headroom_pct: 0.0, rate_limited: true, recent_429: 1u64 })
+    let blocked = Map.new<str, AccountPool>()
+    collect_account_usage(mut blocked, rows)
+    apply_account_usage(blocked, mut rows)
+    for e in rows { assert e.headroom_pct == 10.0 && e.cooldown_active && e.quota_source == "provider" }
+}

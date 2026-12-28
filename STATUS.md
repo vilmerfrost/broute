@@ -1,13 +1,16 @@
 # broute Status
 
 - **Toolchain:** Blood `0.0.25`
-- **Status:** **1.2.0** (`broute learn`, `broute spin-check`, `broute pick --live-quota`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, strict latest-model supersession, and Antigravity [P0] / Factory Droid / Muse support)
+- **Status:** **1.2.1** (`broute learn`, `broute spin-check`, `broute pick --live-quota`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, strict latest-model supersession, and Antigravity [P0] / Factory Droid / Muse support)
 
-## 1.2.0
+## 1.2.1
+
+- `usage.blood` reads local schema 1 snapshots for pick, quota and status. JSON reports the source and next reset. `usage_tests.blood` covers discovery, account matching, freshness and expiry.
+- Codex percentages override soft caps. Schema 3 caches both reset times. Claude estimates discount cached prompts while retaining raw totals. Policy can map launcher IDs to shared pools.
 
 - Pick emits a compact decision by default. Use `--verbose` or `--candidates` for the full fleet.
 - The catalog includes Sonnet 5.6 and Sol 6.2. The picker recognizes documentation aliases and applies role-specific priors and effort limits.
-- Workers prefer enabled fenced launchers. Root roles exclude them. Cached picks read both quota schemas and expose snapshot age. Use `--no-quota-cache` to bypass them.
+- Workers prefer enabled fenced launchers. Root roles exclude them. Cached picks read legacy and current quota schemas and expose snapshot age. Use `--no-quota-cache` to bypass them.
 - Pick and matrix refresh missing or stale T3 data after 30 minutes unless disabled with `--no-auto-learn`. Optional JSON outcomes merge in memory. Run counts and verified results retain distinct confidence labels.
 - `field_tests.blood` covers the CLI contract, account selection and cache lifecycle.
 
@@ -36,11 +39,11 @@
 - `learn.blood`: Read-only streaming multi-provider JSONL win-rate miner (`broute learn`) with 256 KB reusable buffer, zero-copy `std.json.Cursor`, Claude multi-block `message.id` usage deduplication, 6-bucket auto-classification, compaction/429/spin aggregation, `[SUPERSEDED]` historical visibility tagging, and atomic JSON stats export.
 - `spin.blood`: Real-time spin-loop detector (`broute spin-check`) catching `REPEATED_TOOL_ERROR`, `ZERO_EDIT_BURN`, and `TEST_THRASH` with anonymized session tags, `instance_id` attribution, and strictly non-superseded qualified fallback recommendations.
 - `pick.blood`: Quality-ranked fleet picker (`broute pick`) honoring `BROUTE_OFF=1`, strict latest-model supersession, Same-Flagship Account-Shift First, `--tag` routing, `--policy` (`policy.toml`/JSON), `--quota-json`, and `--live-quota`.
-- `main.blood`: Unified CLI dispatcher (`sync-telemetry`, `matrix`, `learn`, `spin-check`, `pick`, `quota`, `watch`, `mcp`, `--version`, `--help`) with repeatable `--instance`, `--instances`, `--policy`, and `--tag`.
+- `main.blood`: Unified CLI dispatcher (`sync-telemetry`, `matrix`, `learn`, `spin-check`, `pick`, `quota`, `status`, `watch`, `mcp`, `--version`, `--help`) with repeatable `--instance`, `--instances`, `--policy`, and `--tag`.
 - `route_tests.blood`: Hermetic Slice 0 unit test suite covering all 6 task buckets, compaction/429/unclean completion, all 3 spin signatures + coordinator/review/clean zero-false-alarm checks, qualification-before-quota at 0% quota, `BROUTE_OFF=1`, and CLI `--json` round-trips.
 
 ## Slice 1 Deliverables
-- `quota.blood`: Read-only streaming 5h/7d fleet quota headroom & 429 cooldown estimator (`broute quota`) pooled by `instance_id` across local Claude, Codex, Antigravity, Factory Droid, and Muse transcripts (zero network calls, zero secret reads), filtering 100% of superseded models from active entries.
+- `quota.blood`: Read-only streaming 5h/7d fleet quota headroom & 429 cooldown estimator (`broute quota`) pooled by logical account across local Claude, Codex, Antigravity, Factory Droid, and Muse transcripts (zero network calls, zero secret reads), filtering 100% of superseded models from active entries.
 - `watch.blood`: Real-time incremental spin watcher (`broute watch`) using `std.sys.Fs.read_at` (`pread`) byte-offset tracking across all configured instances so each polling cycle reads only newly appended bytes and atomically writes compact 1-line alert JSON + `events.jsonl` under `--alerts-dir` without leaking private prompts or secrets.
 - `mcp.blood`: Thin advisory MCP server (`broute mcp`) over stdio JSON-RPC 2.0 exposing `broute_pick` (returning `instance_id`, `provider`, `model`, `superseded_filtered`, and supporting `tag`, `explicit_model`, `live_quota`), `broute_spin_check`, and `broute_quota`, honoring `BROUTE_OFF=1`.
 - `watch_quota_tests.blood`: Hermetic Slice 1 test suite covering 5h/7d quota pressure + active 429 failover, qualification-before-quota under full 429 cooldown, incremental byte-offset `broute watch` (`<10 ms` delta detection without re-reading earlier bytes), clean active sessions (`0` false alerts), and end-to-end `broute mcp` JSON-RPC 2.0 + `BROUTE_OFF=1` round-trips.

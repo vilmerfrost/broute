@@ -1,6 +1,7 @@
 namespace broute
 
 pub struct RouteRequest {
+    pub usage: UsageSnapshot = UsageSnapshot {},
     pub role: str = "",
     pub language: str = "",
     pub effort: str = "",

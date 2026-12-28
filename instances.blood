@@ -558,7 +558,7 @@ priv fn read_t3_settings(settings_path: str, home: str, mut homes: Vec<InstanceC
                         // Keep this routing identity separate from physical scan roots.
                         if driver == "muse" || driver == "antigravity"
                             || driver == "droid" || driver == "factory-droid"
-                            || (driver == "acpRegistry" && inst_key.ends_with("droid-fenced")) {
+                            || (driver == "acpRegistry" && bytes_contains_ci(inst_key, "droid")) {
                             homes.push(InstanceConfig {
                                 id: inst_key.clone(), provider_instance_id: inst_key.clone(),
                                 provider: if driver == "muse" || driver == "antigravity" { driver.clone() } else { "factory-droid" },
@@ -699,30 +699,33 @@ pub fn annotate_instance_labels(
     out
 }
 
-// Muse and Droid can launch fenced workers against the same physical account.
-// Copy the already-pooled pressure for routing only. Never bill a file twice.
+// Mirror existing pressure for launchers without logs, only for routing.
 pub fn share_launcher_quota(mut quota: Option<QuotaSnapshot>, instances: Vec<InstanceConfig>) {
+    share_pool_quota(mut quota, instances, .None)
+}
+
+pub fn share_pool_quota(mut quota: Option<QuotaSnapshot>, instances: Vec<InstanceConfig>, policy: Option<PolicyConfig>) {
     let .Some(snapshot) = std.mem.replace(mut quota, .None) else { return }
     for inst in instances {
-        if inst.dir != "" || !inst.id.ends_with("-fenced") { continue }
-        if inst.provider != "muse" && inst.provider != "factory-droid" { continue }
+        if !inst.enabled { continue }
+        let mapped = pool_override(policy, inst.provider_instance_id, inst.id)
+        let id = if inst.provider_instance_id != "" { inst.provider_instance_id.clone() } else { inst.id.clone() }
+        let pool = if mapped != "" { mapped } else { default_pool(id, inst.provider) }
         let source = ""
-        for root in instances {
-            if root.provider == inst.provider && root.dir != "" && root.enabled && !root.id.ends_with("-fenced") {
-                if source != "" { source = ""; break }
-                source = root.id.clone()
-            }
+        for e in snapshot.entries {
+            if e.instance_id == inst.id { source = ""; break }
+            let other = if e.provider_instance_id != "" { e.provider_instance_id.clone() } else { e.instance_id.clone() }
+            let key = if e.account_pool != "" { e.account_pool.clone() } else { default_pool(other, e.provider) }
+            if source == "" && pool == key { source = e.instance_id.clone() }
         }
         if source == "" { continue }
         let rows = Vec.new<QuotaEntry>()
         for e in snapshot.entries {
-            if e.instance_id == inst.id { rows.clear(); break }
-            if e.instance_id == source {
-                let row = e.clone()
-                row.instance_id = inst.id.clone()
-                row.provider_instance_id = inst.provider_instance_id.clone()
-                rows.push(move row)
-            }
+            if e.instance_id != source { continue }
+            let row = e.clone()
+            row.instance_id = inst.id.clone()
+            row.provider_instance_id = inst.provider_instance_id.clone()
+            rows.push(move row)
         }
         for row in move rows { snapshot.entries.push(move row) }
     }

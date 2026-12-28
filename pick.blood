@@ -255,40 +255,30 @@ priv fn lookup_quota_for_instance(
     q: Option<QuotaSnapshot>,
     instance_id: str,
     model: str,
-    idle_default: f64,
-) -> (f64, u64, bool, bool) {
-    let target_base = base_model_name(model)
-    if q is .Some(snap) {
-        // All models on an account share quota and active blocks.
-        if instance_id.len() > 0u64 {
-            let matched: bool = false
-            let worst_pct: f64 = 100.0
-            let sum_429: u64 = 0u64
-            let any_cd: bool = false
-            for e in snap.entries {
-                if e.instance_id == instance_id {
-                    matched = true
-                    let pct = std.num.clamp(e.headroom_pct, 0.0, 100.0)
-                    if pct < worst_pct { worst_pct = pct }
-                    sum_429 = sum_429 + e.recent_429
-                    if e.cooldown_active || e.rate_limited { any_cd = true }
-                }
-            }
-            if matched {
-                return (worst_pct, sum_429, any_cd, true)
-            }
-            // Account exists in fleet but has zero recent burn in the 5h/7d snapshot -> fresh!
-            return (idle_default, 0u64, false, false)
+    now: i64,
+) -> QuotaReading {
+    let .Some(snap) = q else { return QuotaReading { pct: 80.0 } }
+    let r = QuotaReading { pct: if instance_id == "" { 80.0 } else { 100.0 } }
+    let target = base_model_name(model)
+    for e in snap.entries {
+        if instance_id != "" {
+            if e.instance_id != instance_id { continue }
+        } else if e.model != model && base_model_name(e.model) != target { continue }
+        if e.quota_source == "snapshot" && base_model_name(e.model) != target { continue }
+        let reset = usage_time(e.resets_at)
+        if reset > 0i64 && reset <= now && (e.quota_source == "snapshot" || e.quota_source == "provider") { continue }
+        r.hits = r.hits + e.recent_429
+        r.cooldown = r.cooldown || e.cooldown_active || e.rate_limited
+        r.limited = r.limited || e.rate_limited
+        if r.source == "default" || e.headroom_pct < r.pct {
+            r.pct = std.num.clamp(e.headroom_pct, 0.0, 100.0)
+            r.source = e.quota_source.clone()
+            r.at = e.reading_ns
+            r.reset = e.resets_at.clone()
         }
-        // Flat model lookup when no instance_id is in play.
-        for e in snap.entries {
-            if e.model == model || base_model_name(e.model) == target_base {
-                let pct: f64 = std.num.clamp(e.headroom_pct, 0.0, 100.0)
-                return (pct, e.recent_429, e.cooldown_active || e.rate_limited, true)
-            }
-        }
+        if instance_id == "" { break }
     }
-    (80.0, 0u64, false, false)
+    r
 }
 
 priv fn instance_has_quota_for_model(q: Option<QuotaSnapshot>, instance_id: str, model: str) -> bool {
@@ -338,6 +328,7 @@ priv fn build_effective_instances(
                 }
                 let synth = InstanceConfig {
                     id: e.instance_id.clone(),
+                    provider_instance_id: e.provider_instance_id.clone(),
                     provider: prov_str,
                     dir: "",
                     role_tags: e.role_tags.clone(),
@@ -464,6 +455,7 @@ pub fn route_fleet(
         }
     }
 
+    let now = std.time.wall_ns()
     let fleet = build_effective_instances(instances, quota, required_tag)
     let use_fleet: bool = instances.len() > 0u64 || fleet.len() > 0u64 || required_tag.len() > 0u64
     let eff_instances = role_instances(move fleet, role)
@@ -496,6 +488,7 @@ pub fn route_fleet(
         let j = 0u64
         while j < slots {
             let id = ""
+            let label = ""
             let provider = provider_name(m_prov)
             if use_fleet {
                 let inst = eff_instances[j]
@@ -503,13 +496,20 @@ pub fn route_fleet(
                 if (m_prov is Provider.Unknown || parse_provider(inst.provider) != m_prov)
                     && !instance_has_quota_for_model(quota, inst.id, model) { continue }
                 id = inst.id.clone()
+                label = inst.provider_instance_id.clone()
                 provider = inst.provider.clone()
             } else { j = j + 1u64 }
-            let (pct, hits, cooldown, _found) = lookup_quota_for_instance(quota, id, model, 100.0)
+            let reading = lookup_quota_for_instance(quota, id, model, now)
+            if request.usage.schema == 1u64 {
+                let key = if label != "" { label.clone() } else { id.clone() }
+                apply_usage(request.usage, key, provider, pool_override(policy, label, id), now, model, mut reading)
+            }
             candidates.push(PickCandidate {
                 instance_id: id, provider: provider, model: model.clone(), tier: tier_idx,
                 score: round3(est.score), win_rate: round3(est.done_rate), blocked: blocked,
-                quota_headroom_pct: round2(pct), recent_429: hits, cooldown_active: cooldown, sessions: est.n,
+                quota_headroom_pct: round2(reading.pct), recent_429: reading.hits, cooldown_active: reading.cooldown, sessions: est.n,
+                quota_source: reading.source, resets_in_min: reset_minutes(usage_time(reading.reset), now),
+                resets_at: reading.reset,
             })
         }
         tier_idx = tier_idx + 1u64
@@ -592,6 +592,9 @@ pub fn route_fleet(
         eta_to_5h_cap_min: eta,
         fallback_model: if fallbacks.len() > 0u64 { fallbacks[0u64].clone() } else { "" },
         win_rate: if available { candidates[0u64].win_rate } else { 0.0 },
+        quota_source: if available { candidates[0u64].quota_source.clone() } else { "default" },
+        resets_at: if available { candidates[0u64].resets_at.clone() } else { .None },
+        resets_in_min: if available { candidates[0u64].resets_in_min } else { .None },
         quota_headroom_pct: if available { candidates[0u64].quota_headroom_pct } else { 0.0 },
         recent_429: if available { candidates[0u64].recent_429 } else { 0u64 },
         cooldown_active: available && candidates[0u64].cooldown_active,
@@ -615,9 +618,20 @@ pub fn load_learn_report(path: str) -> LearnReport needs { std.sys.Fs } fails { 
 }
 
 pub fn load_quota_snapshot(path: str) -> QuotaSnapshot needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    load_mapped_quota(path, .None)?
+}
+
+pub fn load_mapped_quota(path: str, policy: Option<PolicyConfig>) -> QuotaSnapshot
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let text = std.sys.Fs.read_text(path)?
     // Reports and hand-authored snapshots share the entries envelope.
     let snap = std.json.decode<QuotaSnapshot>(text)?
+    let i = 0u64
+    while i < snap.entries.len() {
+        let mapped = pool_override(policy, snap.entries[i].provider_instance_id, snap.entries[i].instance_id)
+        if mapped != "" { snap.entries[i].account_pool = mapped }
+        i = i + 1u64
+    }
     let pools = Map.new<str, AccountPool>()
     collect_account_usage(mut pools, snap.entries)
     apply_account_usage(pools, mut snap.entries)

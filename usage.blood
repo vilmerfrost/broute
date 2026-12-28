@@ -1,0 +1,191 @@
+namespace broute
+
+// Read only the fields needed for routing. Labels, notes and pace forecasts
+// are collector metadata and never affect a model's quality score.
+@derive(std.Json)
+pub struct UsageWindow {
+    pub kind: str = "",
+    pub model: Option<str> = .None,
+    pub used_percent: Option<f64> = .None,
+    pub resets_at: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct UsageAccount {
+    pub id: str = "",
+    pub provider: str = "",
+    pub status: str = "",
+    pub reading_at: Option<str> = .None,
+    pub stale: bool = false,
+    pub windows: Vec<UsageWindow> = Vec.new<UsageWindow>(),
+}
+
+@derive(std.Json)
+pub struct UsageSnapshot {
+    pub schema: u64 = 0u64,
+    pub collected_at: Option<str> = .None,
+    pub accounts: Vec<UsageAccount> = Vec.new<UsageAccount>(),
+}
+
+pub fn load_usage_snapshot(flag: str, policy: Option<PolicyConfig>) -> UsageSnapshot
+    needs { std.sys.Env, std.sys.Fs } {
+    let path = flag.clone()
+    if path == "" { path = std.sys.Env.var("BROUTE_USAGE_SNAPSHOT") ?? "" }
+    if path == "" && policy is .Some(p) { path = p.usage_snapshot_path.clone() }
+    if path == "" { path = "~/.cache/broute/usage-snapshot.json" }
+    try {
+        let text = std.sys.Fs.read_text(expand_tilde(path))?
+        let root = std.json.Cursor.new(text)
+        if root.field("schema")?.as_u64()? != 1u64 { return UsageSnapshot {} }
+        let data = UsageSnapshot { schema: 1u64 }
+        if root.opt_field("collected_at")? is .Some(t) && t.kind()? is .Str {
+            data.collected_at = .Some(t.as_str()?)
+        }
+        let accounts = root.field("accounts")?
+        while accounts.next_elem()? is .Some(item) {
+            // A malformed account must not discard other providers' valid readings.
+            let a = try { item.decode<UsageAccount>()? } catch { std.json.Bad { .. } => continue }
+            data.accounts.push(move a)
+        }
+        data
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => UsageSnapshot {} }
+}
+
+pub fn default_pool(id: str, provider: str) -> str {
+    let kind = parse_provider(provider)
+    if kind is Provider.Unknown { kind = parse_provider(id) }
+    if kind is Provider.Antigravity { return "antigravity" }
+    if kind is Provider.Muse { return "muse" }
+    if kind is Provider.FactoryDroid { return "factory" }
+    if id.ends_with("-fenced") { return id[0u64..id.len() - 7u64].clone() }
+    id.clone()
+}
+
+pub fn pool_override(policy: Option<PolicyConfig>, label: str, id: str) -> str {
+    if policy is .Some(p) {
+        if label != "" && p.account_pools.lookup(label) is .Some(v) { return v }
+        if p.account_pools.lookup(id) is .Some(v) { return v }
+    }
+    ""
+}
+
+// Resolve identity before checking health. An errored exact match must not
+// silently borrow a different account's reading.
+priv fn usage_index(data: UsageSnapshot, id: str, provider: str, mapped: str) -> Option<u64> {
+    let kind = parse_provider(provider)
+    let pool = default_pool(id, provider)
+    let by_id: Option<u64> = .None
+    let by_pool: Option<u64> = .None
+    let plan: Option<u64> = .None
+    let only: Option<u64> = .None
+    let count = 0u64
+    let i = 0u64
+    for a in data.accounts {
+        let idx = i
+        i = i + 1u64
+        if a.id == "" { continue }
+        if mapped != "" && a.id == mapped { return .Some(idx) }
+        if a.id == id { by_id = .Some(idx) }
+        if a.id == pool { by_pool = .Some(idx) }
+        if kind != parse_provider(a.provider) || (kind is Provider.Unknown && provider != a.provider) { continue }
+        if a.status == "ok" {
+            count = count + 1u64
+            only = .Some(idx)
+        }
+        if kind is Provider.Codex {
+            if id.contains("100") && a.id.contains("100") { plan = .Some(idx) }
+            if id == "codex" && !a.id.contains("100") && (plan.is_none() || a.id == "codex-200") {
+                plan = .Some(idx)
+            }
+        }
+    }
+    if by_id.is_some() { return by_id }
+    if by_pool.is_some() { return by_pool }
+    if count == 1u64 { return only }
+    plan
+}
+
+pub fn usage_time(value: Option<str>) -> i64 {
+    if value is .Some(s) {
+        return try { std.time.parse_rfc3339(s)?.ns } catch { std.Malformed { .. } => 0i64 }
+    }
+    0i64
+}
+
+pub fn reset_minutes(reset: i64, now: i64) -> Option<i64> {
+    if reset <= now { return .None }
+    let delta = reset - now
+    let minutes = delta / 60000000000i64
+    .Some(if delta % 60000000000i64 >= 30000000000i64 { minutes + 1i64 } else { minutes })
+}
+
+pub struct QuotaReading {
+    pub pct: f64,
+    pub source: str = "default",
+    pub reset: Option<str> = .None,
+    pub at: i64 = 0i64,
+    pub hits: u64 = 0u64,
+    pub cooldown: bool = false,
+    pub limited: bool = false,
+}
+
+pub fn apply_usage(data: UsageSnapshot, id: str, provider: str, mapped: str,
+    now: i64, model: str, mut reading: QuotaReading) {
+    if data.schema != 1u64 { return }
+    let .Some(idx) = usage_index(data, id, provider, mapped) else { return }
+    let a = data.accounts[idx]
+    if a.status != "ok" || a.windows.is_empty() { return }
+    let collected = usage_time(data.collected_at)
+    let observed = usage_time(a.reading_at)
+    let at = if observed > 0i64 { observed } else { collected }
+    let cutoff = now - 1800000000000i64
+    let stale = a.stale || at < cutoff || (collected > 0i64 && collected < cutoff)
+    if stale && reading.source == "provider" && reading.at > at { return }
+
+    let max_used = -1.0
+    let reset: Option<str> = .None
+    for w in a.windows {
+        if w.kind == "model" {
+            let .Some(name) = w.model else { continue }
+            if name == "" || !bytes_contains_ci(model, ascii_lower_str(name)) { continue }
+        } else if w.kind != "session" && w.kind != "week" { continue }
+        let .Some(used) = w.used_percent else { continue }
+        let expires: Option<i64> = if w.resets_at is .Some(s) {
+            try { .Some(std.time.parse_rfc3339(s)?.ns) } catch { std.Malformed { .. } => .None }
+        } else { .None }
+        if expires is .Some(t) && t <= now { continue }
+        let pct = std.num.clamp(used, 0.0, 100.0)
+        if pct > max_used {
+            max_used = pct
+            reset = if expires.is_some() { w.resets_at.clone() } else { .None }
+        }
+    }
+    if max_used < 0.0 { return }
+    reading.pct = round2(100.0 - max_used)
+    reading.reset = reset
+    reading.source = "snapshot"
+    reading.at = at
+    reading.cooldown = reading.limited || max_used >= 100.0
+}
+
+pub fn overlay_usage(data: UsageSnapshot, policy: Option<PolicyConfig>, now: i64, mut rows: Vec<QuotaEntry>) {
+    if data.schema != 1u64 { return }
+    let i = 0u64
+    while i < rows.len() {
+        let e = rows[i]
+        let id = if e.provider_instance_id != "" { e.provider_instance_id.clone() } else { e.instance_id.clone() }
+        let r = QuotaReading { pct: e.headroom_pct, source: e.quota_source.clone(), reset: e.resets_at.clone(),
+            at: e.reading_ns, limited: e.rate_limited, cooldown: e.cooldown_active }
+        apply_usage(data, id, e.provider, pool_override(policy, id, e.instance_id), now, e.model, mut r)
+        if r.source == "snapshot" {
+            rows[i].headroom_pct = r.pct
+            rows[i].account_headroom_pct = r.pct
+            rows[i].quota_source = r.source
+            rows[i].reading_ns = r.at
+            rows[i].resets_in_min = reset_minutes(usage_time(r.reset), now)
+            rows[i].resets_at = r.reset
+            rows[i].cooldown_active = r.cooldown
+        }
+        i = i + 1u64
+    }
+}

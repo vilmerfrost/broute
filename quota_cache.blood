@@ -13,7 +13,7 @@ namespace broute
 // - Owner-only: the cache lists local transcript paths, so it and its staging file are mode `0600`.
 //   A looser cache from an older broute is rewritten as `0600` on the next run, even a warm one.
 
-pub const QUOTA_CACHE_SCHEMA_VERSION: u64 = 2u64
+pub const QUOTA_CACHE_SCHEMA_VERSION: u64 = 3u64
 pub const QUOTA_CACHE_RECENT_MSG_IDS_CAP: u64 = 4u64
 pub const QUOTA_CACHE_MODE: u32 = 0o600u32
 
@@ -42,6 +42,9 @@ pub struct CachedFileModelStat {
     pub has_provider_used_pct: bool = false,
     pub provider_used_pct: f64 = 0.0,
     pub provider_used_ts_ns: i64 = 0i64,
+    pub provider_reset_ns: i64 = 0i64,
+    pub other_used_pct: f64 = -1.0,
+    pub other_reset_ns: i64 = 0i64,
 }
 
 @derive(std.Eq, std.Json)
@@ -113,8 +116,8 @@ pub fn load_quota_cache(
     out
 }
 
-// Schema 1 lacks burn samples. Use its account totals for picks, but force
-// live scans to rebuild the missing samples instead of resuming old offsets.
+// Picks can use legacy totals. Scans rebuild schema 1 and 2 for weighted
+// Claude usage and independent expiry of the two provider windows.
 pub fn read_quota_files(cache_path: str, window_hours: u64, weekly_days: u64, legacy: bool)
     -> Vec<CachedQuotaFile> needs { std.sys.Fs } {
     let out = Vec.new<CachedQuotaFile>()
@@ -139,7 +142,7 @@ pub fn read_quota_files(cache_path: str, window_hours: u64, weekly_days: u64, le
         .Some(d) => d,
         .None => return out,
     }
-    if (disk.schema_version != QUOTA_CACHE_SCHEMA_VERSION && !(legacy && disk.schema_version == 1u64))
+    if (disk.schema_version != QUOTA_CACHE_SCHEMA_VERSION && !(legacy && (disk.schema_version == 1u64 || disk.schema_version == 2u64)))
         || disk.window_hours != window_hours
         || disk.weekly_days != weekly_days
     {
@@ -286,8 +289,17 @@ priv fn max_rfc3339_str(a: str, b: str) -> str {
 
 // The per-model rows remain additive. Account fields repeat on each sibling
 // row, so a report that already contains pools contributes each pool once.
-@derive(Copy)
+@derive(std.Eq)
 pub struct AccountPool {
+    pub billed5: u64 = 0u64,
+    pub billed7: u64 = 0u64,
+    pub weighted: bool = false,
+    pub had_429: bool = false,
+    pub provider: bool = false,
+    pub provider_pct: f64 = 100.0,
+    pub reading_ns: i64 = 0i64,
+    pub reset_ns: i64 = 0i64,
+    pub minutes: Option<i64> = .None,
     pub tokens5: u64 = 0u64,
     pub tokens7: u64 = 0u64,
     pub cap5: f64 = 0.0,
@@ -299,7 +311,9 @@ pub struct AccountPool {
 
 priv fn pool_key(e: QuotaEntry) -> str {
     if e.instance_id == "" { return "model:${quota_model(e.model)}" }
-    "account:${e.instance_id}"
+    let id = if e.provider_instance_id != "" { e.provider_instance_id.clone() } else { e.instance_id.clone() }
+    let pool = if e.account_pool != "" { e.account_pool.clone() } else { default_pool(id, e.provider) }
+    "account:$pool"
 }
 
 pub fn collect_account_usage(mut pools: Map<str, AccountPool>, rows: Vec<QuotaEntry>) {
@@ -313,13 +327,28 @@ pub fn collect_account_usage(mut pools: Map<str, AccountPool>, rows: Vec<QuotaEn
         if p.cap5 == 0.0 || c5 < p.cap5 { p.cap5 = c5 }
         if p.cap7 == 0.0 || c7 < p.cap7 { p.cap7 = c7 }
         if !pooled || accounted.insert(key.clone()) {
-            p.tokens5 = p.tokens5 + (if pooled { e.account_tokens_5h } else { e.tokens_5h })
-            p.tokens7 = p.tokens7 + (if pooled { e.account_tokens_7d } else { e.tokens_7d })
+            let raw5 = if pooled { e.account_tokens_5h } else { e.tokens_5h }
+            let raw7 = if pooled { e.account_tokens_7d } else { e.tokens_7d }
+            p.tokens5 = p.tokens5 + raw5
+            p.tokens7 = p.tokens7 + raw7
+            p.billed5 = p.billed5 + (e.billed_5h ?? raw5)
+            p.billed7 = p.billed7 + (e.billed_7d ?? raw7)
+            p.weighted = p.weighted || e.billed_5h.is_some()
             p.burn = p.burn + e.burn_tokens_per_min
         }
-        p.cooldown = p.cooldown || e.cooldown_active || e.rate_limited
+        // The latest account reading wins over any model's soft cap or older exhaustion.
+        if e.quota_source == "provider" && (!p.provider || e.reading_ns > p.reading_ns
+            || (e.reading_ns == p.reading_ns && e.headroom_pct < p.provider_pct)) {
+            p.provider = true
+            p.provider_pct = e.headroom_pct
+            p.reading_ns = e.reading_ns
+            p.reset_ns = usage_time(e.resets_at)
+            p.minutes = e.resets_in_min
+        }
+        p.had_429 = p.had_429 || e.recent_429 > 0u64
+        p.cooldown = p.cooldown || e.rate_limited || (e.cooldown_active && e.quota_source != "provider" && e.quota_source != "snapshot")
         p.headroom = std.num.min(p.headroom, e.headroom_pct)
-        pools.insert(move key, p)
+        pools.insert(move key, move p)
     }
 }
 
@@ -328,16 +357,34 @@ pub fn apply_account_usage(pools: Map<str, AccountPool>, mut rows: Vec<QuotaEntr
     while i < rows.len() {
         let key = pool_key(rows[i])
         if pools.lookup(key) is .Some(p) {
-            let used = std.num.max(p.tokens5.to_f64() / p.cap5, p.tokens7.to_f64() / p.cap7)
+            let used = std.num.max(p.billed5.to_f64() / p.cap5, p.billed7.to_f64() / p.cap7)
             let remaining = std.num.clamp(100.0 * (1.0 - used), 0.0, 100.0)
             let hr = round2(std.num.min(p.headroom, remaining))
+            if p.weighted {
+                rows[i].billed_5h = .Some(p.billed5)
+                rows[i].billed_7d = .Some(p.billed7)
+                // Token pressure alone cannot confirm Claude exhaustion.
+                if !p.had_429 && !p.cooldown && (p.billed5 < p.tokens5 || p.billed7 < p.tokens7) {
+                    hr = std.num.max(hr, 1.0)
+                }
+            }
+            if rows[i].quota_source == "snapshot" {
+                hr = rows[i].headroom_pct
+            } else if p.provider {
+                hr = if p.cooldown { std.num.min(10.0, p.provider_pct) } else { p.provider_pct }
+                rows[i].quota_source = "provider"
+                rows[i].reading_ns = p.reading_ns
+                rows[i].resets_at = if p.reset_ns > 0i64 { .Some(format_ns_rfc3339(p.reset_ns)) } else { .None }
+                rows[i].resets_in_min = p.minutes
+            }
             rows[i].headroom_pct = hr
             rows[i].account_headroom_pct = hr
             rows[i].account_tokens_5h = p.tokens5
             rows[i].account_tokens_7d = p.tokens7
             rows[i].cap_5h = p.cap5
             rows[i].cap_7d = p.cap7
-            rows[i].cooldown_active = p.cooldown
+            rows[i].rate_limited = p.cooldown
+            rows[i].cooldown_active = p.cooldown || (hr == 0.0 && (p.provider || rows[i].quota_source == "snapshot"))
             rows[i].burn_tokens_per_min = p.burn
             rows[i].eta_to_5h_cap_min = if p.tokens5.to_f64() >= p.cap5 {
                 .Some(0.0)
@@ -402,7 +449,7 @@ pub fn merge_quota_reports(
         collect_account_usage(mut pools, rep.entries)
         for e in rep.entries {
             let model = quota_model(e.model)
-            let key = "${pool_key(e)}\t${model}"
+            let key = "${e.instance_id}\t${model}"
             let row = match by_key.remove(key) {
                 .Some(prev) => {
                     let r = prev

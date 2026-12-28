@@ -64,7 +64,7 @@ test "field compact json with optional candidate details and quota cache bypass"
         write_fixture(default_quota_cache_path(), std.json.encode(disk))?
         assert dispatch_cli(["pick", "--role", "worker", "--lang", "py", "--instance", "a:codex:/logs", "--json"]) == 0u8
         let text = std.sys.Stdio.Capture.stdout_text()?
-        assert text.len() <= 650u64 && !text.contains("candidates")
+        assert text.len() <= 750u64 && !text.contains("candidates")
         let result = std.json.decode<PickResult>(text)?
         assert result.quota_cache_age_s.is_some()
         assert result.quota_headroom_pct == 42.0 && result.recent_429 == 1u64

@@ -17,8 +17,10 @@ priv fn usage_text() -> str {
     b.push_str("  broute matrix [--matrix PATH] [--no-auto-learn] [--outcomes PATH] [--policy PATH] [--json]\n")
     b.push_str("  broute learn [--t3-db PATH | --no-t3] [--outcomes-jsonl PATH|-] [--cache PATH] [--matrix PATH] [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--exclude-model PATTERN]... [--allow-model ID]... [--no-supersede] [--days N] [--limit N] [--out PATH] [--json]\n")
     b.push_str("  broute spin-check [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--allow-model ID]... [--no-supersede] [--hours N] [--session PATH] [--json]\n")
-    b.push_str("  broute pick [--role ROLE] [--lang LANG] [--effort LEVEL] [--session PATH] [--matrix PATH] [--stats PATH] [--task \"...\"] [--files f1,f2] [--tag TAG] [--quota-json PATH] [--live-quota] [--no-quota-cache] [--no-auto-learn] [--outcomes PATH] [--verbose | --candidates] [--instance ID:PROV:PATH]... [--instances PATH] [--instance-map PATH] [--policy PATH] [--pin-model ID]... [--exclude-model PATTERN]... [--allow-model ID]... [--no-supersede] [--json]\n")
-    b.push_str("  broute quota [--instance ID:PROV:PATH]... [--instances PATH] [--instance-map PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--exclude-model PATTERN]... [--allow-model ID]... [--no-supersede] [--window-hours 5] [--weekly-days 7] [--cache PATH] [--no-cache] [--merge-quota FILE1,FILE2...] [--remote HOST]... [--include-excluded] [--out PATH] [--json]\n")
+    b.push_str("  broute pick [--usage-snapshot PATH] [--role ROLE] [--lang LANG] [--effort LEVEL] [--session PATH] [--matrix PATH] [--stats PATH] [--task \"...\"] [--files f1,f2] [--tag TAG] [--quota-json PATH] [--live-quota] [--no-quota-cache] [--no-auto-learn] [--outcomes PATH] [--verbose | --candidates] [--instance ID:PROV:PATH]... [--instances PATH] [--instance-map PATH] [--policy PATH] [--pin-model ID]... [--exclude-model PATTERN]... [--allow-model ID]... [--no-supersede] [--json]\n")
+    b.push_str("  broute quota [--usage-snapshot PATH] [--instance ID:PROV:PATH]... [--instances PATH] [--instance-map PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--exclude-model PATTERN]... [--allow-model ID]... [--no-supersede] [--window-hours 5] [--weekly-days 7] [--cache PATH] [--no-cache] [--merge-quota FILE1,FILE2...] [--remote HOST]... [--include-excluded] [--out PATH] [--json]\n")
+    b.push_str("  broute status [--usage-snapshot PATH] [quota options]\n")
+    b.push_str("  Usage file precedence: --usage-snapshot, BROUTE_USAGE_SNAPSHOT, policy usage_snapshot_path, ~/.cache/broute/usage-snapshot.json\n")
     b.push_str("  broute watch [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--exclude-model PATTERN]... [--allow-model ID]... [--no-supersede] [--alerts-dir PATH] [--interval-ms 1000] [--once] [--max-cycles N] [--json]\n")
     b.push_str("  broute mcp [--matrix PATH] [--stats PATH] [--alerts-dir PATH] [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH]\n")
     b.push_str("  broute --version | --help\n")
@@ -128,8 +130,15 @@ priv fn resolve_cli_instances(
     .Some(out)
 }
 
-priv fn load_opt_policy(cmd_name: str, policy_path: str) -> Option<Option<PolicyConfig>> needs { std.sys.Fs, std.sys.Stdio } {
+priv fn load_opt_policy(cmd_name: str, policy_path: str) -> Option<Option<PolicyConfig>> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if policy_path.len() == 0u64 {
+        if cmd_name == "pick" || cmd_name == "quota" {
+            let path = expand_tilde("~/.config/broute/policy.json")
+            let policy: Option<PolicyConfig> = try { .Some(load_policy_config(path)?) } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None
+            }
+            return .Some(policy)
+        }
         return .Some(.None)
     }
     try {
@@ -408,6 +417,7 @@ priv fn cmd_spin_check(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
 }
 
 priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let usage_path = ""
     let timer = std.time.Timer.start()
     let req = RouteRequest {}
     let verbose = false
@@ -441,6 +451,8 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std
         let a = args[i]
         if a == "--help" || a == "-h" {
             return write_stdout(usage_text())
+        } else if take_opt_val(args, mut i, "--usage-snapshot") is .Some(v) {
+            usage_path = v
         } else if a == "--json" {
             as_json = true
         } else if take_opt_val(args, mut i, "--role") is .Some(v) {
@@ -573,7 +585,7 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std
     let cache = if use_cache && quota_path == "" { default_quota_cache_path() } else { "" }
     let quota_opt: Option<QuotaSnapshot> = if quota_path.len() > 0u64 {
         try {
-            .Some(load_quota_snapshot(quota_path)?)
+            .Some(load_mapped_quota(quota_path, policy_opt)?)
         } catch {
             std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
                 write_stderr("broute pick: failed to load --quota-json from ${quota_path}")
@@ -596,10 +608,13 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std
         )
         .Some(quota_snapshot_from_report(qrep))
     } else {
-        cached_pick_quota(insts, cache)
+        if policy_opt.is_none() { cached_pick_quota(insts, cache) }
+        else { cached_quota_for_policy(insts, cache, policy_opt) }
     }
 
-    share_launcher_quota(mut quota_opt, insts)
+    if policy_opt.is_none() { share_launcher_quota(mut quota_opt, insts) }
+    else { share_pool_quota(mut quota_opt, insts, policy_opt) }
+    req.usage = load_usage_snapshot(usage_path, policy_opt)
     let files: Vec<str> = if files_csv.len() > 0u64 {
         files_csv.split(",")
     } else {
@@ -628,6 +643,7 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std
 }
 
 priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let usage_path = ""
     let claude_dir: str = ""
     let codex_dir: str = ""
     let instances_file: str = ""
@@ -654,6 +670,8 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Process
         let a = args[i]
         if a == "--help" || a == "-h" {
             return write_stdout(usage_text())
+        } else if take_opt_val(args, mut i, "--usage-snapshot") is .Some(v) {
+            usage_path = v
         } else if a == "--json" {
             as_json = true
         } else if a == "--no-supersede" {
@@ -781,6 +799,7 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Process
             }
         }
     }
+    overlay_usage(load_usage_snapshot(usage_path, policy_opt), policy_opt, std.time.wall_ns(), mut rep.entries)
     if !include_excluded { filter_quota_models(mut rep, exclusion_patterns(policy_opt)) }
     rep.elapsed_ms = round2(timer.elapsed_ns().to_f64() / 1000000.0)
     if !as_json {
@@ -1024,7 +1043,7 @@ pub fn dispatch_cli(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Proce
     if cmd == "pick" {
         return cmd_pick(args)
     }
-    if cmd == "quota" {
+    if cmd == "quota" || cmd == "status" {
         return cmd_quota(args)
     }
     if cmd == "watch" {
@@ -1045,7 +1064,7 @@ pub fn main() -> u8 {
 }
 
 test "version_nonempty" {
-    assert(version() == "1.2.0")
+    assert(version() == "1.2.1")
 }
 
 @derive(std.Json)
@@ -1064,6 +1083,9 @@ priv struct PickSummary {
     sample_n: u64,
     confidence: str,
     quota_headroom_pct: f64,
+    quota_source: str,
+    resets_at: Option<str>,
+    resets_in_min: Option<i64>,
     quota_cache_age_s: Option<i64>,
     burn_tokens_per_min: f64,
     eta_to_5h_cap_min: Option<f64>,
@@ -1099,6 +1121,9 @@ priv fn pick_json(move result: PickResult, verbose: bool) -> str {
         sample_n: result.sample_n,
         confidence: result.confidence,
         quota_headroom_pct: result.quota_headroom_pct,
+        quota_source: result.quota_source,
+        resets_at: result.resets_at,
+        resets_in_min: result.resets_in_min,
         quota_cache_age_s: result.quota_cache_age_s,
         burn_tokens_per_min: result.burn_tokens_per_min,
         eta_to_5h_cap_min: result.eta_to_5h_cap_min,

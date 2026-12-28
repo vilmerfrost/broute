@@ -3,7 +3,7 @@
   <img src="logo/wordmark-light.svg" alt="broute" height="56">
 </picture>
 
-broute 1.2.0 recommends a model, account and effort for a task. It runs locally and only gives advice. Cost, subscription spend, estimated quota and historical rate limits have zero weight in the model score.
+broute 1.2.1 recommends a model, account and effort for a task. It runs locally and only gives advice. Cost, subscription spend, estimated quota and historical rate limits have zero weight in the model score.
 
 ## Pick a model
 
@@ -31,7 +31,7 @@ Supply a task, role or language. Without verified evidence, the following models
 
 Use `--role worker|subworker|reviewer|security_review|root|master|parent|audit|debug|docs`. Coding effort is capped at `high`, including explicit `--effort` requests. Read-only security, access-control and deep audits default to `xhigh`. The language aliases `markdown`, `md`, `mdx`, `docs`, `rst` and `txt` select `docs` without a task. A reviewer gets `review_audit`. The alias `py` selects `python`.
 
-Use `pick --json` for one compact decision. It includes the chosen `provider_instance_id` and `instance_id`, model, effort, fallback, quality, evidence, quota, guardrails and reason. The `latency_us` timer covers input loading and routing. It excludes process startup and JSON formatting. Add `--verbose` or `--candidates` to include `candidates`, `fallbacks`, `superseded_filtered`, `account_instance` and `elapsed_ms`. Only a live scan or explicit session opens transcripts.
+Use `pick --json` for one compact decision (up to 750 bytes on representative routes). It includes the chosen `provider_instance_id` and `instance_id`, model, effort, fallback, quality, evidence, quota, guardrails and reason. The `latency_us` timer covers input loading and routing. It excludes process startup and JSON formatting. Add `--verbose` or `--candidates` to include `candidates`, `fallbacks`, `superseded_filtered`, `account_instance` and `elapsed_ms`. Only a live scan or explicit session opens transcripts.
 
 The MCP tool `broute_pick` accepts `role`, `lang`, `effort` and `session` and preserves an explicit model choice. Start it with `broute mcp [--matrix PATH] [--policy PATH]`.
 
@@ -103,15 +103,53 @@ A model with a recorded review decline cannot be the sole reviewer for a protect
 ./broute quota --exclude-model 'example-*' --exclude-model other-model
 ```
 
+### Supply a local usage snapshot
+
+`pick`, `quota` and `status` (an alias for `quota`) read an optional JSON file without contacting a provider. Set `--usage-snapshot PATH`, `BROUTE_USAGE_SNAPSHOT`, or `usage_snapshot_path` in JSON policy, in that order. The last fallback is `~/.cache/broute/usage-snapshot.json`. These commands use `~/.config/broute/policy.json` unless you pass `--policy PATH`.
+
+```sh
+./broute pick --role worker --lang python --usage-snapshot ./usage.json --json
+./broute status --usage-snapshot ./usage.json --json
+```
+
+A schema 1 collector can include labels, notes, pace and run-out forecasts. The router only needs the account and window readings.
+
+```json
+{
+  "schema": 1,
+  "collected_at": "2027-01-01T10:00:00Z",
+  "accounts": [{
+    "id": "primary", "provider": "claude", "status": "ok",
+    "reading_at": "2027-01-01T10:00:00Z", "stale": false,
+    "windows": [
+      {"kind": "session", "used_percent": 12, "resets_at": "2027-01-01T14:00:00Z"},
+      {"kind": "week", "used_percent": 59, "resets_at": "2027-01-04T00:00:00Z"}
+    ]
+  }]
+}
+```
+
+The largest active `used_percent` wins. A `model` window applies only when its model name occurs in the candidate ID, ignoring case. Failed accounts, empty windows and expired readings fall back to local data. If the collector marks a reading stale or either timestamp is over 30 minutes old, a newer provider reading takes priority.
+
 ### Read the numbers
 
-Each row identifies a model and an account. `tokens_5h` and `tokens_7d` are the model's contribution. `account_tokens_5h`, `account_tokens_7d`, `account_headroom_pct` and `headroom_pct` describe the whole account. Read those fields once per `instance_id`. Every model on that account shares active cooldowns. Quota strips the effort suffixes `-minimal`, `-low`, `-medium`, `-high`, `-xhigh`, `-max` and `-ultra`. Skill scores keep exact model IDs.
+Compact picks, verbose candidates and quota rows include `quota_source` (`snapshot`, `provider`, `estimate` or `default`). The limiting window supplies `resets_at` and rounded `resets_in_min`. Both are null when unknown. Codex reports the active primary or secondary window with the highest usage. Its percentage overrides token estimates across the pool. A recent 429 can still block routing.
 
-The estimate uses the lowest observed soft caps on the account and respects tighter model or provider estimates. Both quota rows and the selected pick report `burn_tokens_per_min` from the last 30 minutes. `eta_to_5h_cap_min` divides remaining five-hour tokens by that rate. It is zero at the cap and JSON `null` when idle below the cap. The estimate assumes a constant rate and ignores future window resets.
+Each row identifies a model and an account. `tokens_5h` and `tokens_7d` are the model's contribution. `account_tokens_5h`, `account_tokens_7d`, `account_headroom_pct` and `headroom_pct` describe the whole account. Count account totals once per logical pool. A 429 blocks the entire pool. Model-specific snapshot limits can change headroom for individual candidates. Quota strips the effort suffixes `-minimal`, `-low`, `-medium`, `-high`, `-xhigh`, `-max` and `-ultra`. Skill scores keep exact model IDs.
+
+Local estimates use the lowest observed soft caps in the pool. Claude counts fresh input once, cached reads at 5%, cache creation at 25% and output at five times its token count. Raw totals stay intact. Discounted Claude estimates have a 1% floor without recent 429s. Both quota rows and the selected pick report `burn_tokens_per_min` from the last 30 minutes. `eta_to_5h_cap_min` divides remaining five-hour tokens by that rate. It is zero at the cap and JSON `null` when idle below the cap. The estimate assumes a constant rate and ignores future window resets.
 
 ### Resolve accounts
 
-Quota and pick read `providerInstances` in `~/.t3/userdata/settings.json` without changing it. A known directory uses its T3 ID for `instance_id`, `provider_instance_id` and the verbose `account_instance`. Unmapped directories keep synthetic IDs. Use `--instances` to supply explicit accounts or `--instance-map` to override labels by directory or synthetic ID. Both accept TOML and JSON. Explicit account IDs stay intact. Workers, subworkers and reviewers use enabled fenced launchers where available. Root, master and parent roles exclude them. A shared Muse or Droid launcher inherits the account pressure without scanning the same logs twice. Check IDs before sharing a report or combining machines.
+Quota and pick read `providerInstances` in `~/.t3/userdata/settings.json` without changing it. A known directory uses its T3 ID for `instance_id`, `provider_instance_id` and the verbose `account_instance`. Unmapped directories keep synthetic IDs. Use `--instances` to supply explicit accounts or `--instance-map` to override labels by directory or synthetic ID. Both accept TOML and JSON. Explicit account IDs stay intact. Workers, subworkers and reviewers use enabled fenced launchers where available. Root, master and parent roles exclude them. A launcher without logs inherits the pressure of its pool. Check IDs before sharing a report or combining machines.
+
+Antigravity and Muse each share one pool across all launchers. Factory, Droid and custom sub-droids share the `factory` pool. Other providers drop the `-fenced` suffix and keep distinct accounts separate. To override this, map provider instance IDs to logical pools or snapshot account IDs in your JSON policy.
+
+```json
+{"usage_snapshot_path": "~/usage.json", "account_pools": {"claudeAgent": "primary", "claudeAgent_2": "secondary"}}
+```
+
+Snapshot matching checks the explicit mapping, instance ID and default pool ID first. Next it tries the provider's only healthy account. With several Codex accounts, an instance ID containing `100` matches a plan with `100` in its ID. The primary `codex` instance prefers `codex-200`, then the first non-100 plan.
 
 ### Filter models
 
@@ -119,7 +157,7 @@ Quota and pick read `providerInstances` in `~/.t3/userdata/settings.json` withou
 
 ### Cache and remote reports
 
-The first scan builds a private cache in `$XDG_CACHE_HOME/broute/quota-cache.json` or `~/.cache/broute/quota-cache.json`. Its transcript paths and timestamped usage stay in a mode `0600` file. Picks can read schema 1 totals, which lack timed burn samples. A scan upgrades them to schema 2. A private `quota-cache.json.pick` projection lasts at most 60 seconds. Source changes, account remapping, burn expiry and cooldown expiry invalidate it sooner. Later scans read appended bytes and age recent usage even on cache hits. Use `quota --cache PATH` for another location or `--no-cache` to skip it.
+The first scan builds a private cache in `$XDG_CACHE_HOME/broute/quota-cache.json` or `~/.cache/broute/quota-cache.json`. Its transcript paths and timestamped usage stay in a mode `0600` file. Picks can read schema 1 and 2 totals. A scan rebuilds them as schema 3 with weighted Claude usage and both Codex reset times. A private `quota-cache.json.pick` projection lasts at most 60 seconds. Source changes, account remapping, provider resets, burn expiry and cooldown expiry invalidate it sooner. Later scans read appended bytes and age recent usage even on cache hits. Use `quota --cache PATH` for another location or `--no-cache` to skip it.
 
 `--merge-quota` alone reads files only. Each distinct `--remote HOST` adds a live source to the local scan and any supplied files. It runs `bssh exec --timeout 5s HOST -- broute quota --json`. Set `BROUTE_BSSH_BIN` to override the executable. Unavailable hosts and invalid responses appear in `remote_errors`. Other sources still contribute. Byte-identical snapshots count once. Use the same ID for the same account across hosts and distinct IDs for siblings.
 

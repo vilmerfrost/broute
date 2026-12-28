@@ -2,7 +2,7 @@ namespace broute
 
 // Live local multi-instance quota & 429 pressure estimator.
 // Streams recent local Claude, Codex, Antigravity, Factory Droid, and Muse JSONL transcripts
-// read-only. Keep model usage additive and pool billing and active cooldowns by instance_id
+// read-only. Keep model usage additive and pool billing and active cooldowns by logical account
 // to compute rolling 5h & 7d burn, active sessions, 429/overloaded/context-limit timestamps,
 // normalized headroom_pct, and cooldown_active — filtering 100% of superseded models from active results.
 
@@ -29,6 +29,9 @@ priv struct ModelQuotaAgg {
     pub has_provider_used_pct: bool,
     pub provider_used_pct: f64,
     pub provider_used_ts_ns: i64,
+    pub provider_reset_ns: i64 = 0i64,
+    pub other_used_pct: f64 = -1.0,
+    pub other_reset_ns: i64 = 0i64,
 }
 
 priv struct CodexDelta {
@@ -280,31 +283,41 @@ priv fn add_provider_used_pct(
     mut agg: Map<str, ModelQuotaAgg>,
     fs: FileQuotaState,
     model: str,
-    used_pct: f64,
+    limits: std.json.Cursor,
     ts_ns: i64,
     cutoff_5h_ns: i64,
-) {
+) fails { std.json.Bad } {
     if model.len() == 0u64 || model == "<synthetic>" { return }
     if cutoff_5h_ns > 0i64 && ts_ns < cutoff_5h_ns { return }
-    let clamped: f64 = std.num.clamp(used_pct, 0.0, 100.0)
+    // Preserve both windows. The tighter one can expire on a cache hit.
+    let (a, ar) = codex_window(limits, "primary")?
+    let (b, br) = codex_window(limits, "secondary")?
+    if a < 0.0 && b < 0.0 { return }
     let row = ensure_model_agg(mut agg, fs.instance_id, model, fs.provider, fs.role_tags)
     if !row.has_provider_used_pct || ts_ns >= row.provider_used_ts_ns {
         row.has_provider_used_pct = true
-        row.provider_used_pct = clamped
+        row.provider_used_pct = std.num.max(a, b)
+        row.provider_reset_ns = if a >= b { ar } else { br }
+        row.other_used_pct = std.num.min(a, b)
+        row.other_reset_ns = if a >= b { br } else { ar }
         row.provider_used_ts_ns = ts_ns
     }
     let k = quota_agg_key(fs.instance_id, model)
     agg.insert(move k, move row)
 }
 
-priv fn read_used_percent(obj: std.json.Cursor) -> Option<f64> fails { std.json.Bad } {
-    if !(obj.kind()? is .Object) { return .None }
-    if obj.opt_field("used_percent")? is .Some(v) {
-        if v.kind()? is .Number {
-            return .Some(v.as_f64()?)
-        }
+priv fn codex_window(limits: std.json.Cursor, key: str) -> (f64, i64) fails { std.json.Bad } {
+    let .Some(obj) = limits.opt_field(key)? else { return (-1.0, 0i64) }
+    if !(obj.kind()? is .Object) { return (-1.0, 0i64) }
+    let .Some(v) = obj.opt_field("used_percent")? else { return (-1.0, 0i64) }
+    if !(v.kind()? is .Number) { return (-1.0, 0i64) }
+    let reset = 0i64
+    if obj.opt_field("resets_at")? is .Some(t) && t.kind()? is .Number {
+        let sec = t.as_f64()?
+        if sec <= 0.0 { return (-1.0, 0i64) }
+        if sec < 9223372036.0 { reset = (sec * 1000000000.0).to_i64() }
     }
-    .None
+    (std.num.clamp(v.as_f64()?, 0.0, 100.0), reset)
 }
 
 priv fn is_rate_limit_text(raw: [u8]) -> bool {
@@ -338,6 +351,27 @@ priv fn extract_line_ts_ns(cur: std.json.Cursor, fallback: i64) -> i64 fails { s
         }
     }
     fallback
+}
+
+// Claude uses the same usage fields in assistant and generic message records.
+priv fn message_tokens(obj: std.json.Cursor, claude: bool) -> (u64, u64) fails { std.json.Bad } {
+    let uc = obj
+    let fresh = 0u64
+    let create = 0u64
+    let cached = 0u64
+    let output = 0u64
+    while uc.next_field()? is .Some(f) {
+        if !(f.value.kind()? is .Number) { continue }
+        if bytes_eq(f.key_raw, "input_tokens") { fresh = f.value.as_u64()? }
+        else if bytes_eq(f.key_raw, "cache_creation_input_tokens") { create = f.value.as_u64()? }
+        else if bytes_eq(f.key_raw, "cache_read_input_tokens") || bytes_eq(f.key_raw, "cache_read_tokens") || bytes_eq(f.key_raw, "cached_tokens") {
+            cached = f.value.as_u64()?
+        } else if bytes_eq(f.key_raw, "output_tokens") { output = f.value.as_u64()? }
+    }
+    let raw = fresh + create + cached + output
+    let weighted = if claude { fresh + create / 4u64 + cached / 20u64 + output * 5u64 }
+        else { fresh + create + cached / 25u64 + output * 5u64 }
+    (raw, weighted)
 }
 
 priv fn process_quota_line(
@@ -537,21 +571,7 @@ priv fn process_quota_line(
                     }
                     if msg.opt_field("usage")? is .Some(uc_raw) {
                         if uc_raw.kind()? is .Object {
-                            let uc = uc_raw
-                            let in_t: u64 = 0u64
-                            let cache_r: u64 = 0u64
-                            let out_t: u64 = 0u64
-                            while uc.next_field()? is .Some(uf) {
-                                if bytes_eq(uf.key_raw, "input_tokens") || bytes_eq(uf.key_raw, "cache_creation_input_tokens") {
-                                    if uf.value.kind()? is .Number { in_t = in_t + uf.value.as_u64()? }
-                                } else if bytes_eq(uf.key_raw, "cache_read_input_tokens") || bytes_eq(uf.key_raw, "cache_read_tokens") {
-                                    if uf.value.kind()? is .Number { cache_r = cache_r + uf.value.as_u64()? }
-                                } else if bytes_eq(uf.key_raw, "output_tokens") {
-                                    if uf.value.kind()? is .Number { out_t = out_t + uf.value.as_u64()? }
-                                }
-                            }
-                            let raw_total = in_t + cache_r + out_t
-                            let weighted = in_t + (cache_r / 25u64) + (out_t * 5u64)
+                            let (raw_total, weighted) = message_tokens(uc_raw, fs.provider is Provider.Claude)?
                             if raw_total > 0u64 && row_model.len() > 0u64 {
                                 add_usage_to_agg(mut agg, mut fs, row_model, raw_total, weighted, ts_ns, cutoff_5h_ns, cutoff_7d_ns)
                             }
@@ -561,21 +581,7 @@ priv fn process_quota_line(
             }
             if cur.opt_field("usage")? is .Some(uc_raw) {
                 if uc_raw.kind()? is .Object {
-                    let uc = uc_raw
-                    let in_t: u64 = 0u64
-                    let cache_r: u64 = 0u64
-                    let out_t: u64 = 0u64
-                    while uc.next_field()? is .Some(uf) {
-                        if bytes_eq(uf.key_raw, "input_tokens") {
-                            if uf.value.kind()? is .Number { in_t = in_t + uf.value.as_u64()? }
-                        } else if bytes_eq(uf.key_raw, "cache_read_tokens") || bytes_eq(uf.key_raw, "cached_tokens") {
-                            if uf.value.kind()? is .Number { cache_r = cache_r + uf.value.as_u64()? }
-                        } else if bytes_eq(uf.key_raw, "output_tokens") {
-                            if uf.value.kind()? is .Number { out_t = out_t + uf.value.as_u64()? }
-                        }
-                    }
-                    let raw_total = in_t + cache_r + out_t
-                    let weighted = in_t + (cache_r / 25u64) + (out_t * 5u64)
+                    let (raw_total, weighted) = message_tokens(uc_raw, fs.provider is Provider.Claude)?
                     if raw_total > 0u64 && row_model.len() > 0u64 {
                         add_usage_to_agg(mut agg, mut fs, row_model, raw_total, weighted, ts_ns, cutoff_5h_ns, cutoff_7d_ns)
                     }
@@ -624,24 +630,7 @@ priv fn process_quota_line(
                     if count_usage {
                         if msg.opt_field("usage")? is .Some(uc_raw) {
                             if uc_raw.kind()? is .Object {
-                                let uc = uc_raw
-                                let uncached_in: u64 = 0u64
-                                let cache_create: u64 = 0u64
-                                let cache_read: u64 = 0u64
-                                let out_tok: u64 = 0u64
-                                while uc.next_field()? is .Some(uf) {
-                                    if bytes_eq(uf.key_raw, "input_tokens") {
-                                        if uf.value.kind()? is .Number { uncached_in = uf.value.as_u64()? }
-                                    } else if bytes_eq(uf.key_raw, "cache_creation_input_tokens") {
-                                        if uf.value.kind()? is .Number { cache_create = uf.value.as_u64()? }
-                                    } else if bytes_eq(uf.key_raw, "cache_read_input_tokens") {
-                                        if uf.value.kind()? is .Number { cache_read = uf.value.as_u64()? }
-                                    } else if bytes_eq(uf.key_raw, "output_tokens") {
-                                        if uf.value.kind()? is .Number { out_tok = uf.value.as_u64()? }
-                                    }
-                                }
-                                let raw_total: u64 = uncached_in + cache_create + cache_read + out_tok
-                                let weighted: u64 = uncached_in + cache_create + (cache_read / 25u64) + (out_tok * 5u64)
+                                let (raw_total, weighted) = message_tokens(uc_raw, true)?
                                 if raw_total > 0u64 && row_model.len() > 0u64 {
                                     add_usage_to_agg(
                                         mut agg,
@@ -818,20 +807,7 @@ priv fn process_codex_quota(
 
                 if payload.opt_field("rate_limits")? is .Some(rl_cur) {
                     if rl_cur.kind()? is .Object {
-                        let max_used: f64 = -1.0
-                        if rl_cur.opt_field("primary")? is .Some(p_cur) {
-                            if read_used_percent(p_cur)? is .Some(up) {
-                                if up > max_used { max_used = up }
-                            }
-                        }
-                        if rl_cur.opt_field("secondary")? is .Some(s_cur) {
-                            if read_used_percent(s_cur)? is .Some(up2) {
-                                if up2 > max_used { max_used = up2 }
-                            }
-                        }
-                        if max_used >= 0.0 && target_model.len() > 0u64 {
-                            add_provider_used_pct(mut agg, fs, target_model, max_used, ts_ns, cutoff_5h_ns)
-                        }
+                        add_provider_used_pct(mut agg, fs, target_model, rl_cur, ts_ns, cutoff_5h_ns)?
 
                         let hit_rl: bool = false
                         if rl_cur.opt_field("rate_limit_reached_type")? is .Some(r_cur) {
@@ -984,6 +960,9 @@ priv fn restore_file_state_from_cache(
             has_provider_used_pct: cm.has_provider_used_pct,
             provider_used_pct: cm.provider_used_pct,
             provider_used_ts_ns: cm.provider_used_ts_ns,
+            provider_reset_ns: cm.provider_reset_ns,
+            other_used_pct: cm.other_used_pct,
+            other_reset_ns: cm.other_reset_ns,
         }
         let k = quota_agg_key(instance_id, cm.model)
         local_agg.insert(move k, move row)
@@ -1021,6 +1000,9 @@ priv fn build_cached_file_entry(
             has_provider_used_pct: r.has_provider_used_pct,
             provider_used_pct: r.provider_used_pct,
             provider_used_ts_ns: r.provider_used_ts_ns,
+            provider_reset_ns: r.provider_reset_ns,
+            other_used_pct: r.other_used_pct,
+            other_reset_ns: r.other_reset_ns,
         })
     })
     let keep_recent_ids: bool = cutoff_5h_ns <= 0i64 || fe.mtime_ns == 0i64 || fe.mtime_ns >= cutoff_5h_ns
@@ -1093,12 +1075,14 @@ priv fn merge_cached_file_into_agg(
         if cm.last_context_limit_ns > row.last_context_limit_ns {
             row.last_context_limit_ns = cm.last_context_limit_ns
         }
-        if cm.has_provider_used_pct {
-            if !row.has_provider_used_pct || cm.provider_used_ts_ns >= row.provider_used_ts_ns {
-                row.has_provider_used_pct = true
-                row.provider_used_pct = cm.provider_used_pct
-                row.provider_used_ts_ns = cm.provider_used_ts_ns
-            }
+        if cm.has_provider_used_pct && cm.provider_used_ts_ns >= row.provider_used_ts_ns {
+            let expired = cm.provider_reset_ns != 0i64 && cm.provider_reset_ns <= now_ns
+            let used = if expired { cm.other_used_pct } else { cm.provider_used_pct }
+            let reset = if expired { cm.other_reset_ns } else { cm.provider_reset_ns }
+            row.has_provider_used_pct = used >= 0.0 && (reset == 0i64 || reset > now_ns)
+            row.provider_used_pct = used
+            row.provider_reset_ns = reset
+            row.provider_used_ts_ns = cm.provider_used_ts_ns
         }
         let k = quota_agg_key(instance_id, model)
         agg.insert(move k, move row)
@@ -1253,7 +1237,7 @@ pub fn model_soft_caps(model: str) -> (f64, f64) {
     (30000000.0, 650000000.0)
 }
 
-priv fn compute_quota_entry(r: ModelQuotaAgg) -> QuotaEntry {
+priv fn compute_quota_entry(r: ModelQuotaAgg, now: i64) -> QuotaEntry {
     let (cap_5h, cap_7d) = model_soft_caps(r.model)
     let burn_5h_pct: f64 = std.num.clamp(r.weighted_5h.to_f64() * 100.0 / cap_5h, 0.0, 100.0)
     let burn_7d_pct: f64 = std.num.clamp(r.weighted_7d.to_f64() * 100.0 / cap_7d, 0.0, 100.0)
@@ -1268,18 +1252,10 @@ priv fn compute_quota_entry(r: ModelQuotaAgg) -> QuotaEntry {
     )
 
     let est: f64 = std.num.clamp(100.0 - dominant_burn - sess_pressure - ctx_pressure - rl_pressure, 0.0, 100.0)
-    let prov_exhausted: bool = false
     if r.has_provider_used_pct {
-        let prov_headroom: f64 = std.num.clamp(100.0 - r.provider_used_pct, 0.0, 100.0)
-        if prov_headroom < est {
-            est = prov_headroom
-        }
-        if r.provider_used_pct >= 100.0 {
-            prov_exhausted = true
-        }
+        est = std.num.clamp(100.0 - r.provider_used_pct, 0.0, 100.0)
     }
-
-    let cooldown: bool = r.recent_429_cooldown > 0u64 || prov_exhausted
+    let cooldown = r.recent_429_cooldown > 0u64 || (r.has_provider_used_pct && r.provider_used_pct >= 100.0)
     if cooldown && est > 10.0 {
         est = 10.0
     }
@@ -1290,6 +1266,15 @@ priv fn compute_quota_entry(r: ModelQuotaAgg) -> QuotaEntry {
         provider: provider_name(r.provider),
         role_tags: r.role_tags.clone(),
         headroom_pct: round2(est),
+        quota_source: if r.has_provider_used_pct { "provider" } else { "estimate" },
+        reading_ns: if r.has_provider_used_pct { r.provider_used_ts_ns } else { 0i64 },
+        resets_at: if r.has_provider_used_pct && r.provider_reset_ns > now {
+            .Some(format_ns_rfc3339(r.provider_reset_ns))
+        } else { .None },
+        resets_in_min: reset_minutes(r.provider_reset_ns, now),
+        rate_limited: r.recent_429_cooldown > 0u64,
+        billed_5h: if r.provider is Provider.Claude { .Some(r.weighted_5h) } else { .None },
+        billed_7d: if r.provider is Provider.Claude { .Some(r.weighted_7d) } else { .None },
         burn_tokens_per_min: r.recent_tokens.to_f64() / 30.0,
         recent_429: r.recent_429_5h,
         cooldown_active: cooldown,
@@ -1326,6 +1311,9 @@ priv fn quota_expiry(file: CachedQuotaFile, now: i64, deadline: i64) -> i64 {
         next = std.num.min(next, (file.mtime_sec + 604801i64) * 1000000000i64)
     }
     for m in file.models {
+        for reset in [m.provider_reset_ns, m.other_reset_ns] {
+            if reset > now { next = std.num.min(next, reset) }
+        }
         let span = COOLDOWN_WINDOW_SECS * 1000000000i64
         if m.recent_429_cooldown > 0u64 && m.last_429_ns >= now - span && m.last_429_ns <= now {
             next = std.num.min(next, m.last_429_ns + span)
@@ -1341,9 +1329,15 @@ priv fn quota_expiry(file: CachedQuotaFile, now: i64, deadline: i64) -> i64 {
 // Resolve by directory so a new mapping takes effect without a transcript scan.
 pub fn cached_pick_quota(instances: Vec<InstanceConfig>, cache_path: str) -> Option<QuotaSnapshot>
     needs { std.sys.Fs, std.sys.Clock } {
+    cached_quota_for_policy(instances, cache_path, .None)
+}
+
+pub fn cached_quota_for_policy(instances: Vec<InstanceConfig>, cache_path: str, policy: Option<PolicyConfig>)
+    -> Option<QuotaSnapshot> needs { std.sys.Fs, std.sys.Clock } {
     let now = std.time.wall_ns()
     if cache_path == "" { return .None }
     let key = quota_projection_key(cache_path, instances)
+    let mapping = if policy is .Some(p) { fnv1a_bytes(std.json.encode(p.account_pools)) } else { 0u64 }
     let projection = "$cache_path.pick"
     let expires = now + 60000000000i64
     if key != "" && !quota_cache_mode_is_loose(projection) {
@@ -1351,7 +1345,7 @@ pub fn cached_pick_quota(instances: Vec<InstanceConfig>, cache_path: str) -> Opt
             .Some(std.json.decode<PickQuotaCache>(std.sys.Fs.read_text(projection)?)?)
         } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None }
         if hit is .Some(c) {
-            if c.key == key && c.created_ns <= now && now < c.expires_ns { return .Some(c.snapshot) }
+            if c.key == "$key/$mapping" && c.created_ns <= now && now < c.expires_ns { return .Some(c.snapshot) }
         }
     }
     let files = read_quota_files(cache_path, 5u64, 7u64, true)
@@ -1368,9 +1362,9 @@ pub fn cached_pick_quota(instances: Vec<InstanceConfig>, cache_path: str) -> Opt
         }
     }
     if agg.len() == 0u64 { return .None }
-    let snapshot = QuotaSnapshot { entries: pooled_entries(agg) }
+    let snapshot = QuotaSnapshot { entries: pooled_entries(agg, instances, policy, now) }
     if key != "" && key == quota_projection_key(cache_path, instances) {
-        let data = PickQuotaCache { key: key, created_ns: now, expires_ns: expires, snapshot: snapshot.clone() }
+        let data = PickQuotaCache { key: "$key/$mapping", created_ns: now, expires_ns: expires, snapshot: snapshot.clone() }
         let _ = try {
             write_private_atomic(projection, std.json.encode(data))?
             true
@@ -1379,9 +1373,19 @@ pub fn cached_pick_quota(instances: Vec<InstanceConfig>, cache_path: str) -> Opt
     .Some(snapshot)
 }
 
-priv fn pooled_entries(agg: Map<str, ModelQuotaAgg>) -> Vec<QuotaEntry> {
+priv fn pooled_entries(agg: Map<str, ModelQuotaAgg>, instances: Vec<InstanceConfig>, policy: Option<PolicyConfig>, now: i64) -> Vec<QuotaEntry> {
     let rows = Vec.new<QuotaEntry>()
-    agg.for_each(|_k: str, r: ModelQuotaAgg| { rows.push(compute_quota_entry(r)) })
+    agg.for_each(|_k: str, r: ModelQuotaAgg| {
+        let e = compute_quota_entry(r, now)
+        for inst in instances {
+            if inst.id == r.instance_id {
+                e.provider_instance_id = inst.provider_instance_id.clone()
+                e.account_pool = pool_override(policy, inst.provider_instance_id, inst.id)
+                break
+            }
+        }
+        rows.push(move e)
+    })
     let pools = Map.new<str, AccountPool>()
     collect_account_usage(mut pools, rows)
     apply_account_usage(pools, mut rows)
@@ -1453,13 +1457,9 @@ pub fn scan_quota(
     let file_cutoff_ns = std.num.min(cutoff_5h_ns, cutoff_7d_ns)
 
     let tags_by_inst: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
-    let label_by_inst: Map<str, str> = Map.new<str, str>()
     for inst in instances {
         if !inst.enabled || inst.dir.len() == 0u64 { continue }
         tags_by_inst.insert(inst.id.clone(), inst.role_tags.clone())
-        if inst.provider_instance_id.len() > 0u64 {
-            label_by_inst.insert(inst.id.clone(), inst.provider_instance_id.clone())
-        }
     }
     let files = discovered ?? files_for_roots(instances, file_cutoff_ns)
 
@@ -1559,7 +1559,7 @@ pub fn scan_quota(
     let sup_seen: Set<str> = Set.new<str>()
     let superseded_filtered: Vec<str> = Vec.new<str>()
 
-    let all = pooled_entries(agg)
+    let all = pooled_entries(agg, instances, policy_opt, now_ns)
     for entry in move all {
         if model_excluded(sup_idx.excluded_models, entry.model) { continue }
         if is_model_superseded(sup_idx, entry.model) {
@@ -1569,9 +1569,6 @@ pub fn scan_quota(
             continue
         }
         let row = entry
-        if label_by_inst.lookup(row.instance_id) is .Some(lbl) {
-            row.provider_instance_id = lbl
-        }
         if host_label != "" {
             row.host = host_label.clone()
             row.hosts.push(host_label.clone())

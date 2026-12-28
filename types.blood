@@ -2,7 +2,7 @@ namespace broute
 
 // Shared types, constants, formatting helpers, and zero-copy byte utilities for broute.
 
-pub const VERSION: str = "1.2.0"
+pub const VERSION: str = "1.2.1"
 pub const STREAM_BUF_CAP: u64 = 262144u64
 pub const MAX_LINE_BYTES: u64 = 4194304u64
 pub const ZERO_EDIT_BURN_THRESHOLD: u64 = 40000u64
@@ -165,6 +165,15 @@ pub struct SpinReport {
 
 @derive(std.Eq, std.Json)
 pub struct QuotaEntry {
+    pub quota_source: str = "estimate",
+    pub resets_at: Option<str> = .None,
+    pub resets_in_min: Option<i64> = .None,
+    pub reading_ns: i64 = 0i64,
+    @std.Json(omit_empty)
+    pub account_pool: str = "",
+    // Keep billed units separate from raw token counts when pooling and merging.
+    pub billed_5h: Option<u64> = .None,
+    pub billed_7d: Option<u64> = .None,
     pub instance_id: str = "",
     pub provider_instance_id: str = "",
     pub host: str = "",
@@ -274,6 +283,8 @@ pub struct PolicyRule {
 
 @derive(std.Eq, std.Json)
 pub struct PolicyConfig {
+    pub usage_snapshot_path: str = "",
+    pub account_pools: Map<str, str> = Map.new<str, str>(),
     pub quality: QualityPolicy = QualityPolicy {},
     pub rules: Vec<PolicyRule> = Vec.new<PolicyRule>(),
     pub deprecated: Vec<DeprecatedRule> = Vec.new<DeprecatedRule>(),
@@ -286,6 +297,9 @@ pub struct PolicyConfig {
 
 @derive(std.Eq, std.Json)
 pub struct PickCandidate {
+    pub quota_source: str = "default",
+    pub resets_at: Option<str> = .None,
+    pub resets_in_min: Option<i64> = .None,
     pub tier: u64 = 0u64,
     pub blocked: bool = false,
     pub instance_id: str = "",
@@ -301,6 +315,9 @@ pub struct PickCandidate {
 
 @derive(std.Eq, std.Json)
 pub struct PickResult {
+    pub quota_source: str = "default",
+    pub resets_at: Option<str> = .None,
+    pub resets_in_min: Option<i64> = .None,
     pub win_rate: f64 = 0.0,
     pub quota_headroom_pct: f64 = 0.0,
     pub quota_cache_age_s: Option<i64> = .None,
