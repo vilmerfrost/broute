@@ -2,7 +2,7 @@ namespace broute
 
 // Shared types, constants, formatting helpers, and zero-copy byte utilities for broute.
 
-pub const VERSION: str = "1.1.0"
+pub const VERSION: str = "1.2.0"
 pub const STREAM_BUF_CAP: u64 = 262144u64
 pub const MAX_LINE_BYTES: u64 = 4194304u64
 pub const ZERO_EDIT_BURN_THRESHOLD: u64 = 40000u64
@@ -71,7 +71,7 @@ pub fn parse_bucket(name: str) -> Option<TaskBucket> {
     if name == "tight_fix" { return .Some(TaskBucket.TightFix) }
     if name == "review_audit" { return .Some(TaskBucket.ReviewAudit) }
     if name == "blood_pkg" { return .Some(TaskBucket.BloodPkg) }
-    if name == "docs_lint" { return .Some(TaskBucket.DocsLint) }
+    if name == "docs_lint" || name == "docs" { return .Some(TaskBucket.DocsLint) }
     if name == "ops_debug" { return .Some(TaskBucket.OpsDebug) }
     .None
 }
@@ -301,6 +301,11 @@ pub struct PickCandidate {
 
 @derive(std.Eq, std.Json)
 pub struct PickResult {
+    pub win_rate: f64 = 0.0,
+    pub quota_headroom_pct: f64 = 0.0,
+    pub quota_cache_age_s: Option<i64> = .None,
+    pub recent_429: u64 = 0u64,
+    pub cooldown_active: bool = false,
     pub role: str = "",
     pub language: str = "",
     pub recommended_effort: str = "",
@@ -319,11 +324,11 @@ pub struct PickResult {
     pub instance_id: str = "",
     pub provider: str = "",
     pub model: str,
-    pub fallbacks: Vec<str>,
+    pub fallbacks: Vec<str> = Vec.new<str>(),
     pub reason: str,
     pub latency_us: u64,
     pub superseded_filtered: Vec<str> = Vec.new<str>(),
-    pub candidates: Vec<PickCandidate>,
+    pub candidates: Vec<PickCandidate> = Vec.new<PickCandidate>(),
 }
 
 pub struct SpinHit {

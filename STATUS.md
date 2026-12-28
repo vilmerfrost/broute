@@ -1,7 +1,15 @@
 # broute Status
 
 - **Toolchain:** Blood `0.0.25`
-- **Status:** **1.1.0** (`broute learn`, `broute spin-check`, `broute pick --live-quota`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, strict latest-model supersession, and Antigravity [P0] / Factory Droid / Muse support)
+- **Status:** **1.2.0** (`broute learn`, `broute spin-check`, `broute pick --live-quota`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, strict latest-model supersession, and Antigravity [P0] / Factory Droid / Muse support)
+
+## 1.2.0
+
+- Pick emits a compact decision by default. Use `--verbose` or `--candidates` for the full fleet.
+- The catalog includes Sonnet 5.6 and Sol 6.2. The picker recognizes documentation aliases and applies role-specific priors and effort limits.
+- Workers prefer enabled fenced launchers. Root roles exclude them. Cached picks read both quota schemas and expose snapshot age. Use `--no-quota-cache` to bypass them.
+- Pick and matrix refresh missing or stale T3 data after 30 minutes unless disabled with `--no-auto-learn`. Optional JSON outcomes merge in memory. Run counts and verified results retain distinct confidence labels.
+- `field_tests.blood` covers the CLI contract, account selection and cache lifecycle.
 
 ## Account quota updates
 
@@ -38,7 +46,7 @@
 - `watch_quota_tests.blood`: Hermetic Slice 1 test suite covering 5h/7d quota pressure + active 429 failover, qualification-before-quota under full 429 cooldown, incremental byte-offset `broute watch` (`<10 ms` delta detection without re-reading earlier bytes), clean active sessions (`0` false alerts), and end-to-end `broute mcp` JSON-RPC 2.0 + `BROUTE_OFF=1` round-trips.
 
 ## Slice 2 Deliverables
-- `policy.blood`: Strict latest-model supersession engine (`SupersessionIndex`, automatic same-family semver supersession preserving distinct tiers like `gpt-6.3-astra` vs `gpt-6.1-sol`) plus native `policy.toml` / JSON parser supporting `[[deprecated]]`, `[[allowed_models]]`, and `[[rules]]`.
+- `policy.blood`: Strict latest-model supersession engine (`SupersessionIndex`, automatic same-family semver supersession preserving distinct tiers like `gpt-6.3-astra` vs `gpt-6.2-sol`) plus native `policy.toml` / JSON parser supporting `[[deprecated]]`, `[[allowed_models]]`, and `[[rules]]`.
 - `instances.blood`: Multi-account and custom provider instance loader supporting repeatable `--instance <id>:<provider>:<path>[:tags]`, `--instances instances.toml`, and T3 discovery with synthetic fallback IDs (`claude-1`, `claude-2`, `codex-1`, `antigravity-1`, `factory-droid-1`, `muse-1`).
 - Multi-provider transcript streaming (`learn.blood`, `quota.blood`, `watch.blood`): Added read-only streaming parsers for Antigravity (`PLANNER_RESPONSE`, `USER_INPUT`, `GENERIC`, `CHECKPOINT`, `ERROR_MESSAGE`, skipping `transcript_full.jsonl`), Factory Droid (`session_start`, `message`, sibling `.settings.json` hydration), and Muse (`payload_type` envelope + generic JSONL).
 - `slice2_tests.blood`: Hermetic unit & adversarial test suite proving strict supersession (older versions NEVER picked or suggested even at 100% vs 1% headroom), Same-Flagship Account-Shift First (`claude-1` -> `claude-2`), custom instances (`antigravity-fenced`, `factory-droid-1`, `muse-1`) + `--tag fenced` routing + incremental `pread` watch, synthetic fallback when T3 settings are absent, and Slice 2 `broute mcp` contract.
@@ -46,4 +54,4 @@
 ## Historical Multi-Instance Read-Only Benchmark (Anonymized)
 - **Fleet scanned:** 5,932 files (`5,611.2 MB`) across anonymized multi-account local instances (`claude-1`, `claude-2`, `claude-3`, `codex-1`, `codex-2`, `codex-3`, `antigravity-1`, `antigravity-2`, `muse-1`).
 - **Latency & memory:** `15.4 s` cold / `8.7 s` warm (`~644 MB/s` warm), `11.4–11.8 MB` peak memory footprint (`13.1–13.6 MB` max RSS — `<15 MB` budget).
-- **Routing decision (`broute pick --live-quota`):** `56 µs` decision latency; shifted from pressured `claude-1` (`claude-opus-5-6`, `1.0%` headroom) -> `claude-2` (`claude-opus-5-6`, `65.9%` headroom) before switching providers; `2` superseded models (`claude-opus-5-5`, `gpt-6.1-sol`) automatically filtered (`0` superseded models recommended).
+- **Routing decision (`broute pick --live-quota`):** `56 µs` decision latency; shifted from pressured `claude-1` (`claude-opus-5-6`, `1.0%` headroom) -> `claude-2` (`claude-opus-5-6`, `65.9%` headroom) before switching providers; `2` superseded models automatically filtered (`0` superseded models recommended).

@@ -32,6 +32,7 @@ pub fn infer_role(task: str, bucket: TaskBucket) -> str {
 }
 
 pub fn restricted_review(role: str, task: str, lang: str, q: QualityPolicy) -> bool {
+    if role == "security_review" { return true }
     if !review_role(role) { return false }
     for domain in q.avoid_sole_reviewer {
         if domain != "" && (bytes_contains_ci(task, domain) || lang == domain) { return true }
@@ -40,7 +41,13 @@ pub fn restricted_review(role: str, task: str, lang: str, q: QualityPolicy) -> b
 }
 
 pub fn choose_effort(role: str, task: str, override_effort: str, q: QualityPolicy) -> str {
-    if override_effort != "" { return override_effort.clone() }
+    let requested = if override_effort != "" { override_effort.clone() } else { q.worker_effort.clone() }
+    if !review_role(role) {
+        let level = ascii_lower_str(requested.trim())
+        if level == "xhigh" || level == "max" || level == "ultra" { return "high" }
+    }
+    if override_effort != "" { return requested }
+    if role == "security_review" { return q.audit_effort.clone() }
     if review_role(role) && (bytes_contains_ci(task, "security") || bytes_contains_ci(task, "access control")
         || bytes_contains_ci(task, "access-control") || bytes_contains_ci(task, "deep audit")
         || bytes_contains_ci(task, "deep-audit")) { return q.audit_effort.clone() }
@@ -72,4 +79,52 @@ pub fn compare_routes(a: PickCandidate, b: PickCandidate) -> std.Ordering {
     if a.recent_429 < b.recent_429 { return .Less }
     if a.recent_429 > b.recent_429 { return .Greater }
     std.bytes.cmp(a.instance_id, b.instance_id)
+}
+
+pub fn skill_language(lang: str) -> str {
+    let key = ascii_lower_str(lang)
+    if key == "py" { return "python" }
+    for alias in ["md", "mdx", "markdown", "rst", "txt"] {
+        if key == alias { return "docs" }
+    }
+    key
+}
+
+// An explicit qualification list owns its order. Reorder only built-in tiers.
+pub fn route_models(bucket: TaskBucket, role: str, security: bool, policy: Option<PolicyConfig>) -> Vec<str> {
+    let models = raw_qualified_for_bucket(bucket, policy)
+    if policy is .Some(p) {
+        for rule in p.rules {
+            if rule.bucket == bucket_name(bucket) || (bucket is TaskBucket.DocsLint && rule.bucket == "docs") {
+                return models
+            }
+        }
+    }
+    let preferred = if security { "claude-opus-5-6" }
+        else if role == "root" || role == "master" { "gemini-4-neon" }
+        else { return models }
+    let ordered = [preferred.clone()]
+    for m in models { if m != preferred { ordered.push(m.clone()) } }
+    ordered
+}
+
+priv fn fenced_instance(inst: InstanceConfig) -> bool {
+    inst.id.ends_with("-fenced") || inst.provider_instance_id.ends_with("-fenced") || instance_has_tag(inst, "fenced")
+}
+
+pub fn role_instances(move fleet: Vec<InstanceConfig>, role: str) -> Vec<InstanceConfig> {
+    let root = role == "root" || role == "master" || role == "parent"
+    let worker = role == "worker" || role == "subworker" || review_role(role) || role == "docs" || role == "debug"
+    let fenced = Set.new<str>()
+    for inst in fleet {
+        if fenced_instance(inst) { fenced.insert(inst.provider.clone()) }
+    }
+    let out = Vec.new<InstanceConfig>()
+    for inst in move fleet {
+        if fenced_instance(inst) {
+            if root { continue }
+        } else if worker && fenced.contains(inst.provider) { continue }
+        out.push(move inst)
+    }
+    out
 }

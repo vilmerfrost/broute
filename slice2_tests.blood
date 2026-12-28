@@ -2,7 +2,7 @@ namespace broute
 
 // Comprehensive unit & adversarial tests for Slice 2:
 // 1. Strict Latest-Model Supersession (claude-opus-5-5, gpt-6.2-astra, older sonnets NEVER picked or suggested)
-//    plus policy.toml [[deprecated]] / [[allowed_models]] and distinct-family separation (gpt-6.3-astra vs gpt-6.1-sol)
+//    plus policy.toml [[deprecated]] / [[allowed_models]] and distinct-family separation (gpt-6.3-astra vs gpt-6.2-sol)
 // 2. Multi-Account Same-Flagship Account-Shift First (claude-1 pressured/429 -> claude-2 same claude-opus-5-6 before switching providers)
 // 3. Antigravity [P0], Factory Droid, and Muse transcript parsing + custom instances (antigravity-fenced) + --tag routing + incremental pread watch
 // 4. Zero-config anonymized auto-discovery (zero private account names leaked)
@@ -79,10 +79,10 @@ test "supersession_never_picks_or_suggests_older_versions_even_at_100pct_vs_1pct
         assert res.superseded_filtered.contains("claude-sonnet-4-6")
         assert res.superseded_filtered.contains("gemini-3-neon")
 
-        // Verify distinct families stay separate: gpt-6.3-astra MUST NOT supersede gpt-6.1-sol!
-        let sup_idx = build_supersession_index(.Some(pol.clone()), ["gpt-6.3-astra", "gpt-6.1-sol", "gpt-6.2-astra", "claude-opus-5-5"])
+        // Verify distinct families stay separate: gpt-6.3-astra MUST NOT supersede gpt-6.2-sol!
+        let sup_idx = build_supersession_index(.Some(pol.clone()), ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "claude-opus-5-5"])
         assert !is_model_superseded(sup_idx, "gpt-6.3-astra")
-        assert !is_model_superseded(sup_idx, "gpt-6.1-sol")
+        assert !is_model_superseded(sup_idx, "gpt-6.2-sol")
         assert superseded_by_of(sup_idx, "claude-opus-5-5") == .Some("claude-opus-5-6")
         assert superseded_by_of(sup_idx, "gpt-6.2-astra") == .Some("gpt-6.3-astra")
         assert superseded_by_of(sup_idx, "legacy-custom-1") == .Some("claude-opus-5-6")
@@ -151,7 +151,7 @@ test "multi_account_same_flagship_account_shift_first" {
         // 1. Run `broute pick --live-quota` with repeatable --instance flags:
         //    MUST shift from pressured claude-1 -> claude-2 (exact same claude-opus-5-6) BEFORE codex-1!
         let rc1 = dispatch_cli([
-            "pick",
+            "pick", "--verbose",
             "--task", "Build streaming multi-account router in pick.blood",
             "--files", "pick.blood",
             "--live-quota",
@@ -184,7 +184,7 @@ test "multi_account_same_flagship_account_shift_first" {
 
         std.sys.Stdio.Capture.clear_stdout()
         let rc2 = dispatch_cli([
-            "pick",
+            "pick", "--verbose",
             "--task", "Build streaming multi-account router in pick.blood",
             "--files", "pick.blood",
             "--live-quota",
@@ -270,7 +270,7 @@ test "custom_instances_antigravity_fenced_factory_droid_muse_and_incremental_wat
         // C. Verify `--tag fenced` routes strictly to `antigravity-fenced` (gemini-4-neon)!
         std.sys.Stdio.Capture.clear_stdout()
         let rc_p = dispatch_cli([
-            "pick",
+            "pick", "--verbose",
             "--task", "Implement multi-file blood parser",
             "--files", "learn.blood",
             "--instances", "/custom/instances.toml",

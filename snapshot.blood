@@ -120,10 +120,11 @@ pub fn scoreboard(matrix: SkillMatrix, policy: Option<PolicyConfig>, json: bool)
     for r in matrix.rows {
         let bucket = if review_role(r.role) { TaskBucket.ReviewAudit }
             else if r.role == "debug" { TaskBucket.OpsDebug }
-            else if r.role == "docs" { TaskBucket.DocsLint }
+            else if r.role == "docs" || r.language == "docs" { TaskBucket.DocsLint }
             else if r.language == "blood" { TaskBucket.BloodPkg }
+            else if r.language == "ui" || r.language == "vue" || r.language == "tsx" { TaskBucket.MultiFileImpl }
             else { TaskBucket.TightFix }
-        let models = raw_qualified_for_bucket(bucket, policy)
+        let models = route_models(bucket, r.role, r.role == "security_review", policy)
         let tier = 0u64
         while tier < models.len() && models[tier] != r.model { tier = tier + 1u64 }
         let est = estimate_skill(matrix, r.role, r.language, r.model, tier, q)
@@ -134,7 +135,7 @@ pub fn scoreboard(matrix: SkillMatrix, policy: Option<PolicyConfig>, json: bool)
             failure_rate: round3(r.failed.to_f64() / runs),
             cancellation_rate: round3(r.cancelled.to_f64() / runs),
             role: r.role.clone(), language: r.language.clone(), model: r.model.clone(),
-            sample_n: est.n, quality_score: round3(est.score), confidence: confidence_name(est.n, q.min_samples),
+            sample_n: est.n, quality_score: round3(est.score), confidence: skill_confidence(est, q.min_samples),
             declines: r.declines, efforts: r.efforts.clone(), runs: r.runs, completed: r.completed,
             failed: r.failed, cancelled: r.cancelled, duration_s: round2(r.duration_s),
         })
@@ -152,4 +153,55 @@ pub fn scoreboard(matrix: SkillMatrix, policy: Option<PolicyConfig>, json: bool)
         result.push("${r.role}\t${r.language}\t${r.model}\t${r.quality_score}\t${r.sample_n}\t${r.confidence}\t${r.runs}\n")
     }
     result
+}
+
+pub fn cache_age_seconds(path: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } {
+    if path == "" { return .None }
+    let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return .None }
+    .Some(std.num.max(0i64, std.time.wall_ns() - stat.modified.ns) / 1000000000i64)
+}
+
+@derive(std.Json)
+priv struct OutcomeExport {
+    outcomes: Vec<Outcome>,
+}
+
+// This optional export is an overlay. Never publish it in the local matrix:
+// switching exports or running a second pick must not count a run twice.
+priv fn merge_export(mut m: SkillMatrix, path: str, q: QualityPolicy)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if path == "" || !std.sys.Fs.exists(path)? { return }
+    let data = std.sys.Fs.read_text(path)?.trim()
+    let now = std.time.wall_ns()
+    if data == "" { return }
+    let rows = if data.starts_with("[") { std.json.decode<Vec<Outcome>>(data)? }
+        else { std.json.decode<OutcomeExport>(data)?.outcomes }
+    for o in rows {
+        if o.model.trim() == "" || o.role.trim() == "" || o.language.trim() == "" || o.duration_s < 0.0 {
+            fail std.Malformed { at: 0u64 }
+        }
+        let .Some(at) = parse_rfc3339_ns_bytes(o.recorded_at) else { fail std.Malformed { at: 0u64 } }
+        add_outcome(mut m, o, evidence_weight(now, at, q.half_life_days))
+    }
+}
+
+pub fn routing_matrix(path: str, auto_learn: bool, outcomes: str, policy: Option<PolicyConfig>) -> SkillMatrix
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Env }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let q = quality_policy(policy)
+    let fresh: Option<SkillMatrix> = .None
+    // An explicit matrix is caller-owned input. Never overwrite it.
+    if auto_learn && path == "" && (cache_age_seconds(matrix_file("")) ?? 1801i64) > 1800i64 {
+        let db = default_t3_path()
+        fresh = try {
+            if db != "" && std.sys.Fs.exists(db)? { .Some(sync_skills(SyncOptions { database: db }, q)?) }
+            else { .None }
+        } catch {
+            std.sys.Nonzero { .. } | std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None
+        }
+    }
+    let m = fresh ?? read_matrix(path)?
+    let export_path = if outcomes != "" { outcomes.clone() } else { cache_file("outcomes-snapshot.json") }
+    merge_export(mut m, export_path, q)?
+    m
 }

@@ -23,33 +23,33 @@ pub fn default_qualified_models(bucket: TaskBucket) -> Vec<str> {
         TaskBucket.ReviewAudit => [
             "gpt-6.3-astra",
             "claude-opus-5-6",
-            "claude-sonnet-5-5",
-            "gpt-6.1-sol",
+            "claude-sonnet-5-6",
+            "gpt-6.2-sol",
             "gemini-4-neon",
         ],
         TaskBucket.OpsDebug => [
             "gpt-6.3-astra",
             "claude-opus-5-6",
-            "claude-sonnet-5-5",
-            "gpt-6.1-sol",
+            "claude-sonnet-5-6",
+            "gpt-6.2-sol",
             "gemini-4-neon",
             "muse-ember-1.1",
         ],
         TaskBucket.TightFix => [
             "gpt-6.3-astra",
             "claude-opus-5-6",
-            "claude-sonnet-5-5",
-            "gpt-6.1-sol",
+            "claude-sonnet-5-6",
+            "gpt-6.2-sol",
             "gemini-4-neon",
             "muse-ember-1.1",
         ],
         TaskBucket.DocsLint => [
+            "gemini-4-neon",
             "gpt-6.3-astra",
-            "gpt-6.1-sol",
-            "claude-sonnet-5-5",
+            "gpt-6.2-sol",
+            "claude-sonnet-5-6",
             "claude-haiku-5-5",
             "claude-opus-5-6",
-            "gemini-4-neon",
             "muse-ember-1.1",
         ],
     }
@@ -169,7 +169,7 @@ pub fn classify_task(task: str, files: Vec<str>) -> TaskBucket {
         || bytes_contains_ci(tb, "debug service")
         || bytes_contains_ci(tb, "ci pipeline")
         || bytes_contains_ci(tb, "daemon")
-    let wants_multi: bool = bytes_contains_ci(tb, "multi-file")
+    let wants_multi: bool = bytes_contains_ci(tb, "greenfield") || bytes_contains_ci(tb, "multi-file")
         || bytes_contains_ci(tb, "end-to-end")
         || bytes_contains_ci(tb, "e2e")
         || bytes_contains_ci(tb, "architecture")
@@ -214,7 +214,7 @@ pub fn raw_qualified_for_bucket(bucket: TaskBucket, policy: Option<PolicyConfig>
     let used_rule: bool = false
     if policy is .Some(p) {
         for r in p.rules {
-            if r.bucket == bname && r.qualified_models.len() > 0u64 {
+            if (r.bucket == bname || (r.bucket == "docs" && bname == "docs_lint")) && r.qualified_models.len() > 0u64 {
                 used_rule = true
                 for m in r.qualified_models {
                     if seen.insert(m.clone()) { out.push(m.clone()) }
@@ -317,6 +317,7 @@ priv fn build_effective_instances(
         if seen_ids.insert(inst.id.clone()) {
             out.push(InstanceConfig {
                 id: inst.id.clone(),
+                provider_instance_id: inst.provider_instance_id.clone(),
                 provider: provider_name(parse_provider(inst.provider)),
                 dir: inst.dir.clone(),
                 role_tags: inst.role_tags.clone(),
@@ -400,17 +401,23 @@ pub fn route_fleet(
 
     let q = quality_policy(policy)
     let bucket = classify_task(task, files)
+    let lang = skill_language(if request.language == "" { infer_language(task, files) } else { request.language.clone() })
+    if bucket is TaskBucket.TightFix {
+        if lang == "docs" || request.role == "docs" { bucket = TaskBucket.DocsLint }
+        else if lang == "blood" { bucket = TaskBucket.BloodPkg }
+        else if lang == "ui" || lang == "vue" || lang == "tsx" || lang == "greenfield"
+            || bytes_contains_ci(" $task ", " ui ") { bucket = TaskBucket.MultiFileImpl }
+    }
     let role = if request.role == "" { infer_role(task, bucket) } else { canonical_role(request.role) }
     if review_role(role) { bucket = TaskBucket.ReviewAudit }
-    let lang = if request.language == "" { infer_language(task, files) } else { ascii_lower_str(request.language) }
     let protected_review = restricted_review(role, task, lang, q)
     let effort = choose_effort(role, task, request.effort, q)
     let guards = Vec.new<str>()
-    if role == "worker" && effort == "high" && request.effort == "" { guards.push("effort_capped_high") }
+    if (role == "worker" || role == "subworker") && effort == "high" { guards.push("effort_capped_high") }
     if request.failures >= 5u64 { guards.push("reroute") }
     else if request.failures >= 3u64 { guards.push("pivot_diagnostic") }
     let bname = bucket_name(bucket)
-    let raw_qualified = raw_qualified_for_bucket(bucket, policy)
+    let raw_qualified = route_models(bucket, role, protected_review, policy)
 
     // Collect every known model across catalog, policy, history, and quota to compute strict supersession.
     let all_known: Vec<str> = Vec.new<str>()
@@ -457,8 +464,9 @@ pub fn route_fleet(
         }
     }
 
-    let eff_instances = build_effective_instances(instances, quota, required_tag)
-    let use_fleet: bool = instances.len() > 0u64 || eff_instances.len() > 0u64 || required_tag.len() > 0u64
+    let fleet = build_effective_instances(instances, quota, required_tag)
+    let use_fleet: bool = instances.len() > 0u64 || fleet.len() > 0u64 || required_tag.len() > 0u64
+    let eff_instances = role_instances(move fleet, role)
 
     let candidates: Vec<PickCandidate> = Vec.new<PickCandidate>()
     let tier_idx: u64 = 0u64
@@ -472,7 +480,7 @@ pub fn route_fleet(
         let blocked = declined || (request.failures >= 5u64 && request.active_model == model)
         // Older transcript reports lack verified gates. Use clean completion
         // only as a smoothed fallback when the outcome bucket is empty.
-        if est.n == 0u64 {
+        if est.n == 0u64 || est.proxy {
             if report is .Some(rep) {
                 if find_bucket_stat(rep, bname, model) is .Some(st) {
                     let prior = std.num.max(1u64, q.min_samples).to_f64()
@@ -514,13 +522,14 @@ pub fn route_fleet(
     let provider_id = ""
     let burn = 0.0
     let eta: Option<f64> = .None
-    if top_instance != "" {
+    if available {
         for inst in instances {
             if inst.id == top_instance { provider_id = inst.provider_instance_id.clone() }
         }
         if quota is .Some(snap) {
             for e in snap.entries {
                 if e.instance_id != top_instance { continue }
+                if top_instance == "" && base_model_name(e.model) != base_model_name(candidates[0u64].model) { continue }
                 if provider_id == "" { provider_id = e.provider_instance_id.clone() }
                 burn = e.burn_tokens_per_min
                 eta = e.eta_to_5h_cap_min
@@ -531,7 +540,16 @@ pub fn route_fleet(
     let top_model = if available { candidates[0u64].model.clone() } else { "" }
     let n = if available { candidates[0u64].sessions } else { 0u64 }
     let score = if available { candidates[0u64].score } else { 0.0 }
-    if available && estimate_skill(matrix, role, lang, top_model, candidates[0u64].tier, q).verify {
+    let confidence = confidence_name(n, q.min_samples)
+    let selected = if available { estimate_skill(matrix, role, lang, top_model, candidates[0u64].tier, q) }
+        else { SkillEstimate { score: 0.0 } }
+    if selected.proxy { confidence = skill_confidence(selected, q.min_samples) }
+    if report is .Some(rep) {
+        if (selected.proxy || selected.n == 0u64) && find_bucket_stat(rep, bname, top_model).is_some() {
+            confidence = "transcript"
+        }
+    }
+    if selected.verify {
         guards.push("require_final_verification")
     }
     if !available && guards.contains("no_sole_security_review") { guards.push("require_dual_review") }
@@ -573,9 +591,13 @@ pub fn route_fleet(
         burn_tokens_per_min: burn,
         eta_to_5h_cap_min: eta,
         fallback_model: if fallbacks.len() > 0u64 { fallbacks[0u64].clone() } else { "" },
-        confidence: confidence_name(n, q.min_samples), sample_n: n, quality_score: score,
+        win_rate: if available { candidates[0u64].win_rate } else { 0.0 },
+        quota_headroom_pct: if available { candidates[0u64].quota_headroom_pct } else { 0.0 },
+        recent_429: if available { candidates[0u64].recent_429 } else { 0u64 },
+        cooldown_active: available && candidates[0u64].cooldown_active,
+        confidence: confidence, sample_n: n, quality_score: score,
         guardrails: guards, elapsed_ms: latency_us.to_f64() / 1000.0,
-        bucket: bname,
+        bucket: if bucket is TaskBucket.DocsLint { "docs" } else { bname },
         instance_id: top_instance,
         provider: top_provider,
         model: top_model,

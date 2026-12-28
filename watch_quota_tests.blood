@@ -111,7 +111,7 @@ test "quota_5h_7d_pressure_and_429_cooldown_shift_to_qualified_fallback" {
         // 2. Run `broute pick --live-quota` -> MUST shift from claude-opus-5-6 (cooldown) to gpt-6.3-astra!
         std.sys.Stdio.Capture.clear_stdout()
         let rc_p = dispatch_cli([
-            "pick",
+            "pick", "--verbose",
             "--task", "Build streaming parser in quota.blood",
             "--files", "quota.blood",
             "--live-quota",
@@ -152,7 +152,7 @@ test "quota_qualification_before_quota_even_when_primary_in_429_cooldown" {
         write_fixture("/cd_codex/2026/12/astra_cd.jsonl", bytes_to_str(x_log))?
 
         let rc = dispatch_cli([
-            "pick",
+            "pick", "--verbose",
             "--task", "Implement multi-file authentication architecture migration",
             "--files", "auth.ts,session.ts,middleware.ts,routes.ts",
             "--live-quota",

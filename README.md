@@ -3,7 +3,7 @@
   <img src="logo/wordmark-light.svg" alt="broute" height="56">
 </picture>
 
-broute 1.1 recommends a model, account and effort for a task. It runs locally and only gives advice. Cost, subscription spend, estimated quota and historical rate limits have zero weight in the model score.
+broute 1.2.0 recommends a model, account and effort for a task. It runs locally and only gives advice. Cost, subscription spend, estimated quota and historical rate limits have zero weight in the model score.
 
 ## Pick a model
 
@@ -17,14 +17,27 @@ broute ranks qualified models by quality. It chooses the healthiest available ac
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/pick-dark.svg">
-  <img src="docs/pick-light.svg" alt="Example with no learned outcomes. The auth refactor goes to Opus at 40% headroom. The README typo goes to Astra at 25%. Haiku has 100% headroom and wins neither task." width="760">
+  <img src="docs/pick-light.svg" alt="Example with no learned outcomes. The auth refactor goes to Opus at 40% headroom. The README typo goes to Neon at 15%. Haiku has 100% headroom and wins neither task." width="760">
 </picture>
 
-Supply a task, role or language. Use `--role worker|reviewer|parent|audit|debug|docs` and `--lang python|blood|ts|vue|sql|shell|docs|c|bicep` to override inference from the task and files. Other domain labels also work. Coding defaults to `high`. Security, access-control and deep audits by reviewers or auditors default to `xhigh`. Use `--effort` to override the recommendation.
+Supply a task, role or language. Without verified evidence, the following models lead their qualified lists.
 
-JSON includes `model`, `recommended_effort`, `account_instance`, `fallback_model`, `confidence`, `sample_n`, `quality_score`, `guardrails`, `reason` and `elapsed_ms`. The timer includes input loading and routing. Process startup and output formatting are separate. Ordinary picks read local files. Only an explicit live or session scan opens transcripts. The MCP tool `broute_pick` accepts `role`, `lang`, `effort` and `session` and preserves an explicit model choice. Start it with `broute mcp [--matrix PATH] [--policy PATH]`.
+| Task or role | First choice | Effort |
+| --- | --- | --- |
+| Security review or access-control audit | Opus 5.6 | xhigh |
+| Other review, Python, SQL or tight fix | Astra 6.3 | high |
+| Blood, UI or greenfield multi-file work | Opus 5.6 | high |
+| Documentation, root or master | Neon 4, then Astra 6.3 | high |
+
+Use `--role worker|subworker|reviewer|security_review|root|master|parent|audit|debug|docs`. Coding effort is capped at `high`, including explicit `--effort` requests. Read-only security, access-control and deep audits default to `xhigh`. The language aliases `markdown`, `md`, `mdx`, `docs`, `rst` and `txt` select `docs` without a task. A reviewer gets `review_audit`. The alias `py` selects `python`.
+
+Use `pick --json` for one compact decision. It includes the chosen `provider_instance_id` and `instance_id`, model, effort, fallback, quality, evidence, quota, guardrails and reason. The `latency_us` timer covers input loading and routing. It excludes process startup and JSON formatting. Add `--verbose` or `--candidates` to include `candidates`, `fallbacks`, `superseded_filtered`, `account_instance` and `elapsed_ms`. Only a live scan or explicit session opens transcripts.
+
+The MCP tool `broute_pick` accepts `role`, `lang`, `effort` and `session` and preserves an explicit model choice. Start it with `broute mcp [--matrix PATH] [--policy PATH]`.
 
 ## Refresh the skill matrix
+
+`pick` and `matrix` automatically build the default private matrix when T3 exists and the matrix is missing or over 30 minutes old. With no T3 database they use the existing matrix or the built-in order. Use `--no-auto-learn` to skip refreshing. An explicit `--matrix PATH` stays read-only. You only need the manual commands below to import local outcomes, select another database, rescore immediately or scan transcripts.
 
 ```sh
 ./broute sync-telemetry --outcomes-jsonl outcomes.jsonl
@@ -35,7 +48,7 @@ JSON includes `model`, `recommended_effort`, `account_instance`, `fallback_model
 
 Both sync and learn rebuild the matrix. Learn also scans provider transcripts and exports the legacy clean-session report. Use `--stats` to supply that proxy for buckets without verified outcomes. A clean transcript ends without an unresolved tool error, compaction or spin.
 
-When present, `~/.t3/userdata/statev2.sqlite` is read by the local `sqlite3` CLI with `-readonly`, `mode=ro` and `immutable=1`. This reads checkpointed data and can lag a live WAL. Set `--t3-db PATH` or skip this step with `--no-t3`. Missing databases are skipped. The projection query separates delegated child threads from parents and excludes native helper threads. It keeps exact model IDs, observed efforts, durations and terminal status counts. Use `matrix --json` for terminal rates and the `by_effort` breakdown. Completions and speed inform the prior. Only exported outcomes count as verified samples.
+When present, `~/.t3/userdata/statev2.sqlite` is read by the local `sqlite3` CLI with `-readonly`, `mode=ro` and `immutable=1`. This reads checkpointed data and can lag a live WAL. On sync or learn, set `--t3-db PATH` or skip this step with `--no-t3`. Missing databases are skipped. The projection query separates delegated child threads from parents and excludes native helper threads. It keeps exact model IDs, observed efforts, durations and terminal status counts. Use `matrix --json` for terminal rates and the `by_effort` breakdown. Completions and speed inform the prior. Only exported outcomes count as verified samples.
 
 Supply one JSON object per line, or use `-` for standard input.
 
@@ -43,7 +56,9 @@ Supply one JSON object per line, or use `-` for standard input.
 {"model":"gpt-6.3-astra","effort":"high","role":"worker","language":"python","host":"linux","true_done":true,"stop_reason":"done","times_compacted":0,"handoffs":0,"rework":false,"gate_passed":true,"p0_p1_findings":0,"retry_loops":0,"declines":0,"duration_s":900,"recorded_at":"2026-12-28T10:00:00Z"}
 ```
 
-Each export replaces the cached snapshot. Subsequent syncs reuse it without duplicating samples. Optional `review_text` is checked for declines and stripped before caching. The snapshot and matrix are atomically staged and saved with mode `0600` under `$XDG_CACHE_HOME/broute` (default `~/.cache/broute`). On sync or learn, `--cache PATH` moves `outcomes-snapshot.jsonl`. Use `--matrix PATH` on writers and readers to move `skill-matrix.json`.
+For optional remote evidence, place a JSON array of those records or an object with an `outcomes` array in `$XDG_CACHE_HOME/broute/outcomes-snapshot.json` (default `~/.cache/broute/outcomes-snapshot.json`). Use `pick --outcomes PATH` or `matrix --outcomes PATH` to override it. Missing files are ignored. This overlay is added in memory and never saved into the matrix. Supply distinct outcomes from the local JSONL export.
+
+Each local JSONL export replaces the cached snapshot. Subsequent syncs reuse it without duplicating samples. Optional `review_text` is checked for declines and stripped before caching. The snapshot and matrix are atomically staged and saved with mode `0600` under `$XDG_CACHE_HOME/broute` (default `~/.cache/broute`). On sync or learn, `--cache PATH` moves `outcomes-snapshot.jsonl`. Use `--matrix PATH` on writers and readers to move `skill-matrix.json`.
 
 ## Quality policy
 
@@ -70,13 +85,13 @@ speed_efficiency = 0.10
 
 Each outcome loses half its influence per half-life. The score combines completion, first gate pass, freedom from rework or P0/P1 findings, remaining context health after compactions, limits and handoffs, freedom from retries or spins, and speed. Speed is `900 / (900 + duration_s)` with a neutral 0.5 for missing durations.
 
-The prior combines the policy order and the exact model's other buckets. The default order starts at 0.78 and steps down by 0.06. Sparse estimates stay within 0.025 of their policy prior so a few runs cannot reverse two sparse choices. Confidence is `prior` at zero verified samples, `low` below the minimum, `medium` from the minimum and `high` at twice the minimum. The scoreboard uses the default task category for each role and language. Specific tasks can have a different qualification order.
+The prior combines the policy order and the exact model's other buckets. The default order starts at 0.78 and steps down by 0.06. Sparse estimates stay within 0.025 of their policy prior so a few runs cannot reverse two sparse choices. With verified outcomes, `sample_n` counts them and `win_rate` is the weighted true-done rate. Otherwise, `t3` means same-role and same-language terminal runs and `t3_general` means same-role general runs. For both, `win_rate` reports completions divided by terminal runs. These runs cannot unlock verified confidence. Explicit `--stats` clean sessions take precedence over T3 when verified evidence is absent. Confidence is `prior` without evidence, `low` below the minimum, `medium` from the minimum and `high` at twice the minimum. The scoreboard uses the default task category for each role and language. Specific tasks can have a different qualification order.
 
 A model with a recorded review decline cannot be the sole reviewer for a protected domain. The `no_sole_security_review` guard identifies this filter. If no eligible reviewer remains, arrange dual review. A weighted `CODE_DONE` share of at least 20% adds `require_final_verification`.
 
 ## Account quota and burn rate
 
-`broute quota` reads local transcripts. It contacts another machine only when you pass `--remote`. A regular `pick` discovers accounts and reads the default quota cache if present. Use `--live-quota` to refresh it or `--quota-json` to route from a saved report.
+`broute quota` reads local transcripts. It contacts another machine only when you pass `--remote`. A regular `pick` reads the default quota cache. The `quota_cache_age_s` field reports seconds since its modification or `null` without a cache. Use `--no-quota-cache` to bypass cache reads and writes. Use `--live-quota` for a fresh transcript scan or `--quota-json` to route from a saved report.
 
 ```sh
 ./broute quota --json
@@ -96,7 +111,7 @@ The estimate uses the lowest observed soft caps on the account and respects tigh
 
 ### Resolve accounts
 
-Quota and pick read `providerInstances` in `~/.t3/userdata/settings.json` without changing it. A known directory uses its T3 ID for `instance_id`, `provider_instance_id` and the selected `account_instance`. Unmapped directories keep synthetic IDs. Use `--instances` to supply explicit accounts or `--instance-map` to override labels by directory or synthetic ID. Both accept TOML and JSON. Explicit account IDs stay intact. Check IDs before sharing a report or combining machines.
+Quota and pick read `providerInstances` in `~/.t3/userdata/settings.json` without changing it. A known directory uses its T3 ID for `instance_id`, `provider_instance_id` and the verbose `account_instance`. Unmapped directories keep synthetic IDs. Use `--instances` to supply explicit accounts or `--instance-map` to override labels by directory or synthetic ID. Both accept TOML and JSON. Explicit account IDs stay intact. Workers, subworkers and reviewers use enabled fenced launchers where available. Root, master and parent roles exclude them. A shared Muse or Droid launcher inherits the account pressure without scanning the same logs twice. Check IDs before sharing a report or combining machines.
 
 ### Filter models
 
@@ -104,7 +119,7 @@ Quota and pick read `providerInstances` in `~/.t3/userdata/settings.json` withou
 
 ### Cache and remote reports
 
-The first scan builds a private cache in `$XDG_CACHE_HOME/broute/quota-cache.json` or `~/.cache/broute/quota-cache.json`. Its transcript paths and timestamped usage stay in a mode `0600` file. Schema 2 rebuilds older caches once. Later scans read appended bytes and age recent usage even on cache hits. Use `quota --cache PATH` for another location or `--no-cache` to skip it.
+The first scan builds a private cache in `$XDG_CACHE_HOME/broute/quota-cache.json` or `~/.cache/broute/quota-cache.json`. Its transcript paths and timestamped usage stay in a mode `0600` file. Picks can read schema 1 totals, which lack timed burn samples. A scan upgrades them to schema 2. A private `quota-cache.json.pick` projection lasts at most 60 seconds. Source changes, account remapping, burn expiry and cooldown expiry invalidate it sooner. Later scans read appended bytes and age recent usage even on cache hits. Use `quota --cache PATH` for another location or `--no-cache` to skip it.
 
 `--merge-quota` alone reads files only. Each distinct `--remote HOST` adds a live source to the local scan and any supplied files. It runs `bssh exec --timeout 5s HOST -- broute quota --json`. Set `BROUTE_BSSH_BIN` to override the executable. Unavailable hosts and invalid responses appear in `remote_errors`. Other sources still contribute. Byte-identical snapshots count once. Use the same ID for the same account across hosts and distinct IDs for siblings.
 
@@ -114,7 +129,7 @@ The first scan builds a private cache in `$XDG_CACHE_HOME/broute/quota-cache.jso
 
 ```console
 $ broute spin-check --session stuck.jsonl
-s-f43291c3 [TEST_THRASH] pytest failed 5x consecutively with unchanged error signature (model=claude-sonnet-5-5, bucket=tight_fix) -> reroute to gpt-6.3-astra
+s-f43291c3 [TEST_THRASH] pytest failed 5x consecutively with unchanged error signature (model=claude-sonnet-5-6, bucket=tight_fix) -> reroute to gpt-6.3-astra
 ```
 
 | Alert | What the agent did |
@@ -149,10 +164,10 @@ Accounts without cached, live or supplied quota data are assumed available. Set 
 {"entries": [{"model": "claude-opus-5-6", "headroom_pct": 40, "recent_429": 0}]}
 
 # --policy: your own list for a kind of job, in order of preference
-{"rules": [{"bucket": "docs_lint", "qualified_models": ["claude-haiku-5-5", "gpt-6.1-sol"]}]}
+{"rules": [{"bucket": "docs_lint", "qualified_models": ["claude-haiku-5-5", "gpt-6.2-sol"]}]}
 ```
 
-The kinds of job are `multi_file_impl`, `tight_fix`, `review_audit`, `blood_pkg`, `docs_lint` and `ops_debug`. The built-in lists are in [pick.blood](pick.blood).
+The picker reports `docs` for the legacy `docs_lint` policy and transcript bucket. Both spellings work in policy rules. The kinds of job are `multi_file_impl`, `tight_fix`, `review_audit`, `blood_pkg`, `docs_lint` and `ops_debug`. The built-in lists are in [pick.blood](pick.blood).
 
 [Design](DESIGN.md) · [Plan](PLAN.md) · [Status](STATUS.md)
 

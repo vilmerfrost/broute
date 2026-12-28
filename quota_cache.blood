@@ -105,7 +105,19 @@ pub fn load_quota_cache(
     window_hours: u64,
     weekly_days: u64,
 ) -> Map<str, CachedQuotaFile> needs { std.sys.Fs } {
-    let out: Map<str, CachedQuotaFile> = Map.new<str, CachedQuotaFile>()
+    let out = Map.new<str, CachedQuotaFile>()
+    for entry in move read_quota_files(cache_path, window_hours, weekly_days, false) {
+        let key = entry.path.clone()
+        out.insert(move key, move entry)
+    }
+    out
+}
+
+// Schema 1 lacks burn samples. Use its account totals for picks, but force
+// live scans to rebuild the missing samples instead of resuming old offsets.
+pub fn read_quota_files(cache_path: str, window_hours: u64, weekly_days: u64, legacy: bool)
+    -> Vec<CachedQuotaFile> needs { std.sys.Fs } {
+    let out = Vec.new<CachedQuotaFile>()
     if cache_path.len() == 0u64 {
         return out
     }
@@ -127,17 +139,13 @@ pub fn load_quota_cache(
         .Some(d) => d,
         .None => return out,
     }
-    if disk.schema_version != QUOTA_CACHE_SCHEMA_VERSION
+    if (disk.schema_version != QUOTA_CACHE_SCHEMA_VERSION && !(legacy && disk.schema_version == 1u64))
         || disk.window_hours != window_hours
         || disk.weekly_days != weekly_days
     {
         return out
     }
-    for entry in move disk.files {
-        let key = entry.path.clone()
-        out.insert(move key, move entry)
-    }
-    out
+    disk.files
 }
 
 /// True when an existing cache grants any group or other access and so must be rewritten.

@@ -13,10 +13,10 @@
   <text x="0" y="100.5" font-size="13" fill="#a3a3a3">muse-ember-1.1</text>
   <rect x="130.5" y="89.5" width="161.0" height="13" rx="3" fill="none" stroke="#8c8c8c" stroke-dasharray="3 3"/>
   <text x="300.0" y="100.5" font-size="13" fill="#a3a3a3">90%</text>
-  <text x="0" y="123.5" font-size="13" fill="#a3a3a3">claude-sonnet-5-5</text>
+  <text x="0" y="123.5" font-size="13" fill="#a3a3a3">claude-sonnet-5-6</text>
   <rect x="130.5" y="112.5" width="125.0" height="13" rx="3" fill="none" stroke="#8c8c8c" stroke-dasharray="3 3"/>
   <text x="264.0" y="123.5" font-size="13" fill="#a3a3a3">70%</text>
-  <text x="0" y="146.5" font-size="13" fill="#a3a3a3">gpt-6.1-sol</text>
+  <text x="0" y="146.5" font-size="13" fill="#a3a3a3">gpt-6.2-sol</text>
   <rect x="130.5" y="135.5" width="107.0" height="13" rx="3" fill="none" stroke="#8c8c8c" stroke-dasharray="3 3"/>
   <text x="246.0" y="146.5" font-size="13" fill="#a3a3a3">60%</text>
   <text x="0" y="169.5" font-size="13" font-weight="600" fill="#f2f2f2">claude-opus-5-6</text>
@@ -38,21 +38,21 @@
   <text x="396" y="100.5" font-size="13" fill="#f2f2f2">muse-ember-1.1</text>
   <rect x="526" y="89" width="162.0" height="14" rx="3" fill="#8c8c8c"/>
   <text x="696.0" y="100.5" font-size="13" fill="#a3a3a3">90%</text>
-  <text x="396" y="123.5" font-size="13" fill="#f2f2f2">claude-sonnet-5-5</text>
+  <text x="396" y="123.5" font-size="13" fill="#f2f2f2">claude-sonnet-5-6</text>
   <rect x="526" y="112" width="126.0" height="14" rx="3" fill="#8c8c8c"/>
   <text x="660.0" y="123.5" font-size="13" fill="#a3a3a3">70%</text>
-  <text x="396" y="146.5" font-size="13" fill="#f2f2f2">gpt-6.1-sol</text>
+  <text x="396" y="146.5" font-size="13" fill="#f2f2f2">gpt-6.2-sol</text>
   <rect x="526" y="135" width="108.0" height="14" rx="3" fill="#8c8c8c"/>
   <text x="642.0" y="146.5" font-size="13" fill="#a3a3a3">60%</text>
   <text x="396" y="169.5" font-size="13" fill="#f2f2f2">claude-opus-5-6</text>
   <rect x="526" y="158" width="72.0" height="14" rx="3" fill="#8c8c8c"/>
   <text x="606.0" y="169.5" font-size="13" fill="#a3a3a3">40%</text>
-  <text x="396" y="192.5" font-size="13" font-weight="600" fill="#f2f2f2">gpt-6.3-astra</text>
-  <rect x="526" y="181" width="45.0" height="14" rx="3" fill="#E51732"/>
-  <text x="579.0" y="192.5" font-size="13" font-weight="600" fill="#f2f2f2">25%</text>
-  <text x="396" y="215.5" font-size="13" fill="#f2f2f2">gemini-4-neon</text>
-  <rect x="526" y="204" width="27.0" height="14" rx="3" fill="#8c8c8c"/>
-  <text x="561.0" y="215.5" font-size="13" fill="#a3a3a3">15%</text>
+  <text x="396" y="192.5" font-size="13" fill="#f2f2f2">gpt-6.3-astra</text>
+  <rect x="526" y="181" width="45.0" height="14" rx="3" fill="#8c8c8c"/>
+  <text x="579.0" y="192.5" font-size="13" fill="#a3a3a3">25%</text>
+  <text x="396" y="215.5" font-size="13" font-weight="600" fill="#f2f2f2">gemini-4-neon</text>
+  <rect x="526" y="204" width="27.0" height="14" rx="3" fill="#E51732"/>
+  <text x="561.0" y="215.5" font-size="13" font-weight="600" fill="#f2f2f2">15%</text>
   <text x="396" y="238.5" font-size="13" fill="#a3a3a3">claude-opus-4-6</text>
   <rect x="526.5" y="227.5" width="17.0" height="13" rx="3" fill="none" stroke="#8c8c8c" stroke-dasharray="3 3"/>
   <text x="552.0" y="238.5" font-size="13" fill="#a3a3a3">10%</text>

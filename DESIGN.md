@@ -1,15 +1,15 @@
 # broute Architecture & Design
 
-## Routing in 1.1.0
+## Routing in 1.2.0
 
-1. `learn` and `sync-telemetry` read terminal T3 runs and external outcomes. The SQLite subprocess extracts exact model and effort, classifies child threads and discards workspace paths. The snapshot stores normalized outcomes without review text. Both files use atomic private writes.
+1. `learn` and `sync-telemetry` read terminal T3 runs and external outcomes. The SQLite subprocess extracts exact model and effort, classifies child threads and discards workspace paths. The snapshot stores normalized outcomes without review text. Both files use atomic private writes. CLI pick and matrix reuse this sync path on a missing or stale default matrix. They apply optional JSON exports in memory. T3 proxy counts stay separate from verified observations.
 2. `skills_score.blood` accumulates exponentially decayed component sums for each role, language and model. The prior uses other buckets for that model and the policy order. A successful turn can inform reliability without supplying a gate result.
 3. `pick` and `broute_pick` share the offline picker. Qualification, supersession, decline history and active session failures constrain eligibility. Each model gets one quality score. Availability determines whether it can run, then headroom orders sibling accounts. No cost or quota enters quality.
 4. `spin-check` reports peak failure streaks. `watch` follows appends and emits threshold crossings. `pick --session` uses the current streak to avoid penalizing a recovered session.
 
 ## Quota data flow
 
-Directory discovery resolves T3 instance IDs before scanning. The CLI lists independent roots in parallel and keeps a single cache writer. Each file retains recent usage timestamps and parser offsets. Local scans, cached picks and host merges apply one account pool to each visible model row. The router uses this pool for account health. Exclusions constrain the eligible model list. Only an explicit `quota --remote` starts bssh.
+Directory discovery resolves T3 instance IDs before scanning. The CLI lists independent roots in parallel and keeps a single cache writer. Each file retains recent usage timestamps and parser offsets. Local scans, cached picks and host merges apply one account pool to each visible model row. The router uses this pool for account health. Exclusions constrain the eligible model list. A private short-lived projection caches pooled rows by file identity, timestamps and fleet. It expires at the next burn or cooldown boundary. Role filtering runs before ranking and preserves physical scan roots. Only an explicit `quota --remote` starts bssh.
 
 ## Core Safety & Quality Invariants
 

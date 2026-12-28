@@ -116,7 +116,7 @@ pub struct SkillMatrix {
 }
 
 pub fn review_role(role: str) -> bool {
-    role == "reviewer" || role == "review" || role == "review_audit" || role == "audit"
+    role == "security_review" || role == "reviewer" || role == "review" || role == "review_audit" || role == "audit"
 }
 
 pub fn canonical_role(role: str) -> str {
@@ -158,7 +158,7 @@ pub fn speed_value(seconds: f64) -> f64 {
 }
 
 pub fn add_outcome(mut m: SkillMatrix, o: Outcome, weight: f64) {
-    let i = row_index(mut m, canonical_role(o.role), ascii_lower_str(o.language), (o.model.clone(), o.effort.clone()))
+    let i = row_index(mut m, canonical_role(o.role), skill_language(o.language), (o.model.clone(), o.effort.clone()))
     let stop = ascii_lower_str(o.stop_reason)
     let row = m.rows[i].clone()
     let e = effort_index(mut row, o.effort)
@@ -192,6 +192,8 @@ pub struct SkillEstimate {
     pub score: f64,
     pub done_rate: f64 = 0.0,
     pub n: u64 = 0u64,
+    pub proxy: bool = false,
+    pub general: bool = false,
     pub verify: bool = false,
     pub declined: bool = false,
 }
@@ -206,6 +208,11 @@ pub fn estimate_skill(m: SkillMatrix, role: str, lang: str, model: str, tier: u6
     let local = 0.0
     let mass = 0.0
     let est = SkillEstimate { score: base }
+    let runs = 0u64
+    let completed = 0u64
+    let general = true
+    let run_role = if role == "subworker" { "worker" }
+        else if role == "root" || role == "master" { "parent" } else { role.clone() }
     for r in m.rows {
         if r.model != model { continue }
         if review_role(r.role) && r.declines > 0u64 { est.declined = true }
@@ -220,7 +227,12 @@ pub fn estimate_skill(m: SkillMatrix, role: str, lang: str, model: str, tier: u6
             global = global + composite(r, q) * r.mass
             total = total + r.mass
         }
-        if r.run_mass > 0.0 && (same || (r.role == role && r.language == "general")) {
+        if r.run_mass > 0.0 && r.role == run_role && (r.language == lang || r.language == "general") {
+            if r.runs > 0u64 && (general || r.language == lang) {
+                runs = r.runs
+                completed = r.completed
+                general = r.language != lang
+            }
             let proxy = (0.75 * r.run_success + 0.25 * r.run_speed) / r.run_mass
             let strength = std.num.min(prior_n, r.run_mass * 0.1)
             global = global + proxy * strength
@@ -231,7 +243,19 @@ pub fn estimate_skill(m: SkillMatrix, role: str, lang: str, model: str, tier: u6
     est.score = (local * mass + prior * prior_n) / (mass + prior_n)
     // Keep sparse buckets inside disjoint policy bands until they have support.
     if est.n < q.min_samples { est.score = std.num.clamp(est.score, base - 0.025, base + 0.025) }
+    // Never let run counts unlock verified-outcome confidence or policy bands.
+    if est.n == 0u64 && runs > 0u64 {
+        est.proxy = true
+        est.general = general
+        est.n = runs
+        est.done_rate = completed.to_f64() / runs.to_f64()
+    }
     est
+}
+
+pub fn skill_confidence(est: SkillEstimate, minimum: u64) -> str {
+    if est.proxy { return if est.general { "t3_general" } else { "t3" } }
+    confidence_name(est.n, minimum)
 }
 
 pub fn confidence_name(n: u64, minimum: u64) -> str {

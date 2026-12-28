@@ -1,0 +1,201 @@
+namespace broute
+
+test "field catalog supersedes old tiers unless explicitly pinned" {
+    let old: Vec<str> = ["claude-sonnet-5-5", "claude-opus-5-5", "gpt-6.1-sol", "gpt-6.2-astra"]
+    let index = build_supersession_index(.None, [])
+    for model in old { assert !is_model_eligible(index, model) }
+    assert is_model_eligible(index, "claude-sonnet-5-6")
+    assert is_model_eligible(index, "gpt-6.2-sol")
+    let pinned = apply_cli_policy_overrides(.None, old, [], false)
+    let keep = build_supersession_index(pinned, [])
+    for model in old { assert is_model_eligible(keep, model) }
+    let next = build_supersession_index(.None, ["gpt-6.4-sol"])
+    assert !is_model_eligible(next, "gpt-6.2-sol")
+    assert !is_model_eligible(next, "gpt-6.3-sol")
+}
+
+priv fn cold_pick(role: str, language: str, task: str) -> PickResult needs { std.sys.Clock, std.sys.Env } {
+    route_fleet(.None, task, [], .None, .None, [], "", SkillMatrix {},
+        RouteRequest { role: role.clone(), language: language.clone() })
+}
+
+test "field calibrated priors and effort limits" {
+    provide { std.sys.Env.Test, std.sys.Clock.Live } {
+        for lang in ["py", "python", "sql", "general"] {
+            assert cold_pick("worker", lang, "").model == "gpt-6.3-astra"
+        }
+        for lang in ["blood", "ui", "greenfield"] {
+            assert cold_pick("worker", lang, "").model == "claude-opus-5-6"
+        }
+        assert cold_pick("worker", "", "greenfield application").model == "claude-opus-5-6"
+        assert cold_pick("review_audit", "py", "").model == "gpt-6.3-astra"
+        let audit = cold_pick("security_review", "", "")
+        assert audit.model == "claude-opus-5-6" && audit.recommended_effort == "xhigh"
+        assert cold_pick("reviewer", "", "security audit").model == audit.model
+        for role in ["worker", "subworker"] {
+            assert choose_effort(role, "implement", "xhigh", QualityPolicy {}) == "high"
+        }
+        for role in ["root", "master"] {
+            let p = cold_pick(role, "", "")
+            assert p.model == "gemini-4-neon" && p.fallback_model == "gpt-6.3-astra"
+        }
+    }
+}
+
+test "field docs aliases without task and read only review precedence" {
+    provide { std.sys.Env.Test, std.sys.Clock.Live } {
+        for lang in ["markdown", "md", "MDX", "docs", "rst", "txt"] {
+            let p = cold_pick("worker", lang, "")
+            assert p.bucket == "docs" && p.language == "docs"
+            assert p.model == "gemini-4-neon" && p.fallback_model == "gpt-6.3-astra"
+            assert cold_pick("reviewer", lang, "").bucket == "review_audit"
+        }
+    }
+}
+
+test "field compact json with optional candidate details and quota cache bypass" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/cache")
+        let stat = CachedFileModelStat { model: "gpt-6.3-astra", seen_5h: true,
+            has_provider_used_pct: true, provider_used_pct: 58.0, recent_429_5h: 1u64 }
+        let disk = QuotaCacheDisk { schema_version: 1u64, files: [
+            CachedQuotaFile { path: "/logs/no-transcript", models: [stat] },
+        ] }
+        write_fixture(default_quota_cache_path(), std.json.encode(disk))?
+        assert dispatch_cli(["pick", "--role", "worker", "--lang", "py", "--instance", "a:codex:/logs", "--json"]) == 0u8
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.len() <= 650u64 && !text.contains("candidates")
+        let result = std.json.decode<PickResult>(text)?
+        assert result.quota_cache_age_s.is_some()
+        assert result.quota_headroom_pct == 42.0 && result.recent_429 == 1u64
+        for flag in ["--verbose", "--candidates"] {
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["pick", "--role", "worker", "--instance", "a:codex:/logs", "--no-quota-cache", flag.clone(), "--json"]) == 0u8
+            let detail = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert detail.quota_cache_age_s.is_none() && detail.candidates.len() == 2u64
+            assert detail.recent_429 == 0u64 && detail.quota_headroom_pct == 80.0
+        }
+    }
+}
+
+test "field enabled fenced launchers without logs and root separation" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Env.Test.set("HOME", "/fixture")
+        write_fixture("/fixture/.t3/userdata/settings.json", r#"{"providerInstances":{
+            "muse":{"driver":"muse"},"muse-fenced":{"driver":"muse"},
+            "antigravity":{"driver":"antigravity"},"antigravity-fenced":{"driver":"antigravity"},
+            "droid-fenced":{"driver":"acpRegistry"},"other-fenced":{"driver":"antigravity","enabled":false}
+        }}"#)?
+        std.sys.Fs.make_dir_all("/fixture/.muse/sessions")?
+        std.sys.Fs.make_dir_all("/fixture/.t3/userdata/providers/antigravity/antigravity/antigravity-acp/brain")?
+        std.sys.Fs.make_dir_all("/fixture/.t3/userdata/providers/antigravity/other-fenced/antigravity-acp/brain")?
+        let fleet = annotate_instance_labels(discover_local_instances(), .None, true)
+        for role in ["worker", "subworker", "reviewer", "root", "master"] {
+            let filtered = role_instances(clone_instances(fleet), role)
+            let ids = Set.new<str>()
+            for i in filtered { ids.insert(i.id.clone()) }
+            assert !ids.contains("other-fenced")
+            if role == "root" || role == "master" {
+                assert ids.len() == 2u64 && ids.contains("muse") && ids.contains("antigravity")
+            } else {
+                assert ids.len() == 3u64 && ids.contains("muse-fenced") && ids.contains("antigravity-fenced") && ids.contains("droid-fenced")
+            }
+        }
+        let only: Vec<InstanceConfig> = [InstanceConfig { id: "muse-fenced", provider: "muse", dir: "" }]
+        let p = route_fleet(.None, "", [], .None, .None, only, "", SkillMatrix {}, RouteRequest { role: "root" })
+        assert p.model == "" && p.candidates.is_empty()
+    }
+}
+
+test "field verified outcome overlay default override and no double count" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/cache")
+        let o = Outcome { model: "gpt-6.3-astra", role: "worker", language: "py",
+            recorded_at: format_ns_rfc3339(std.time.wall_ns()), true_done: true }
+        write_fixture(cache_file("outcomes-snapshot.json"), std.json.encode<Vec<Outcome>>([o.clone()]))?
+        for _i in 0u64..2u64 {
+            let m = routing_matrix("", true, "", .None)?
+            let p = route_fleet(.None, "", [], .None, .None, [], "", m, RouteRequest { role: "worker", language: "python" })
+            assert p.sample_n == 1u64 && p.win_rate == 1.0 && p.confidence == "low"
+        }
+        assert !std.sys.Fs.exists(matrix_file(""))?
+        write_fixture("/override", std.json.encode<Vec<Outcome>>([o.clone(), o.clone()]))?
+        assert routing_matrix("", false, "/override", .None)?.outcomes == 2u64
+        assert routing_matrix("", true, "/missing", .None)?.outcomes == 0u64
+    }
+}
+
+priv layer FixtureSqlite: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program != "sqlite3" || !cmd.args.contains("-readonly")
+            || !cmd.args.contains("file:/fixture/.t3/userdata/statev2.sqlite?mode=ro&immutable=1") {
+            fail std.sys.io(std.sys.IoKind.Invalid, "")
+        }
+        let line = r#"{"model":"gpt-6.3-astra","effort":"high","role":"worker","language":"general","status":"completed","recorded_at":"2026-12-28T10:00:00Z","duration_s":10.0}"#
+        std.sys.Output { status: .Code { code: 0u8 }, stdout: "0\n$line\n", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1u32 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { () }
+}
+
+test "field lazy T3 refresh honors opt out and separates completion from verified outcomes" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, FixtureSqlite } {
+        std.sys.Env.Test.set("HOME", "/fixture")
+        write_fixture(default_t3_path(), "fixture")?
+        assert dispatch_cli(["matrix", "--no-auto-learn", "--json"]) == 0u8
+        assert !std.sys.Fs.exists(matrix_file(""))?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--role", "worker", "--lang", "py", "--json"]) == 0u8
+        let p = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert p.sample_n == 1u64 && p.win_rate == 1.0 && p.confidence == "t3_general"
+        assert read_matrix("")?.outcomes == 0u64
+        write_private_atomic(matrix_file(""), std.json.encode(SkillMatrix {}))?
+        assert routing_matrix("", true, "", .None)?.t3_runs == 0u64
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: 1801000000000i64 })
+        assert routing_matrix("", false, "", .None)?.t3_runs == 0u64
+        assert dispatch_cli(["matrix", "--json"]) == 0u8
+        assert read_matrix("")?.t3_runs == 1u64
+    }
+}
+
+test "field private quota projection invalidates on remap and replacement" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("quota-cache.json")?
+        let now = std.time.wall_ns()
+        let files: Vec<CachedQuotaFile> = [CachedQuotaFile { path: "/logs/a", models: [
+            CachedFileModelStat { model: "gpt-6.3-astra", recent_429_cooldown: 1u64, last_429_ns: now,
+                recent: [BurnSample { at_ns: now, tokens: 300u64 }] },
+        ] }]
+        save_quota_cache_quiet(path, 5u64, 7u64, now, move files)
+        let fleet: Vec<InstanceConfig> = [InstanceConfig { id: "first", provider: "codex", dir: "/logs" }]
+        let .Some(a) = cached_pick_quota(fleet, path) else { assert false; return }
+        assert a.entries[0u64].cooldown_active && a.entries[0u64].burn_tokens_per_min == 10.0
+        assert std.sys.Fs.stat("$path.pick")?.mode & 511u16 == 384u16
+        assert cached_pick_quota(fleet, path) == .Some(a.clone())
+        fleet[0u64].id = "second"
+        let .Some(b) = cached_pick_quota(fleet, path) else { assert false; return }
+        assert b.entries[0u64].instance_id == "second"
+        save_quota_cache_quiet(path, 5u64, 7u64, now, [])
+        assert cached_pick_quota(fleet, path).is_none()
+    }
+}
+
+test "field shared fenced launchers inherit pressure without duplicating scans" {
+    let fleet: Vec<InstanceConfig> = [
+        InstanceConfig { id: "muse", provider: "muse", dir: "/logs" },
+        InstanceConfig { id: "muse-fenced", provider: "muse", dir: "" },
+    ]
+    let quota: Option<QuotaSnapshot> = .Some(QuotaSnapshot { entries: [
+        QuotaEntry { instance_id: "muse", model: "muse-ember-1.1", headroom_pct: 3.0, cooldown_active: true },
+    ] })
+    share_launcher_quota(mut quota, fleet)
+    share_launcher_quota(mut quota, fleet)
+    let .Some(snapshot) = quota else { assert false; return }
+    assert snapshot.entries.len() == 2u64
+    assert snapshot.entries[1u64].instance_id == "muse-fenced" && snapshot.entries[1u64].cooldown_active
+}

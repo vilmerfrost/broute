@@ -14,10 +14,10 @@ priv fn usage_text() -> str {
     b.push_str("broute ${ver} — Blood multi-account fleet router, quota estimator & spin watcher\n\n")
     b.push_str("Usage:\n")
     b.push_str("  broute sync-telemetry [--t3-db PATH | --no-t3] [--outcomes-jsonl PATH|-] [--cache PATH] [--matrix PATH] [--policy PATH] [--json]\n")
-    b.push_str("  broute matrix [--matrix PATH] [--policy PATH] [--json]\n")
+    b.push_str("  broute matrix [--matrix PATH] [--no-auto-learn] [--outcomes PATH] [--policy PATH] [--json]\n")
     b.push_str("  broute learn [--t3-db PATH | --no-t3] [--outcomes-jsonl PATH|-] [--cache PATH] [--matrix PATH] [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--exclude-model PATTERN]... [--allow-model ID]... [--no-supersede] [--days N] [--limit N] [--out PATH] [--json]\n")
     b.push_str("  broute spin-check [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--allow-model ID]... [--no-supersede] [--hours N] [--session PATH] [--json]\n")
-    b.push_str("  broute pick [--role ROLE] [--lang LANG] [--effort LEVEL] [--session PATH] [--matrix PATH] [--stats PATH] [--task \"...\"] [--files f1,f2] [--tag TAG] [--quota-json PATH] [--live-quota] [--instance ID:PROV:PATH]... [--instances PATH] [--instance-map PATH] [--policy PATH] [--pin-model ID]... [--exclude-model PATTERN]... [--allow-model ID]... [--no-supersede] [--json]\n")
+    b.push_str("  broute pick [--role ROLE] [--lang LANG] [--effort LEVEL] [--session PATH] [--matrix PATH] [--stats PATH] [--task \"...\"] [--files f1,f2] [--tag TAG] [--quota-json PATH] [--live-quota] [--no-quota-cache] [--no-auto-learn] [--outcomes PATH] [--verbose | --candidates] [--instance ID:PROV:PATH]... [--instances PATH] [--instance-map PATH] [--policy PATH] [--pin-model ID]... [--exclude-model PATTERN]... [--allow-model ID]... [--no-supersede] [--json]\n")
     b.push_str("  broute quota [--instance ID:PROV:PATH]... [--instances PATH] [--instance-map PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--exclude-model PATTERN]... [--allow-model ID]... [--no-supersede] [--window-hours 5] [--weekly-days 7] [--cache PATH] [--no-cache] [--merge-quota FILE1,FILE2...] [--remote HOST]... [--include-excluded] [--out PATH] [--json]\n")
     b.push_str("  broute watch [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--exclude-model PATTERN]... [--allow-model ID]... [--no-supersede] [--alerts-dir PATH] [--interval-ms 1000] [--once] [--max-cycles N] [--json]\n")
     b.push_str("  broute mcp [--matrix PATH] [--stats PATH] [--alerts-dir PATH] [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH]\n")
@@ -407,9 +407,13 @@ priv fn cmd_spin_check(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
     write_stdout(format_spin_report(rep))
 }
 
-priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let timer = std.time.Timer.start()
     let req = RouteRequest {}
+    let verbose = false
+    let auto_learn = true
+    let outcomes = ""
+    let use_cache = true
     let matrix_path = ""
     let stats_path: str = ""
     let task: str = ""
@@ -449,6 +453,14 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             req.session = v
         } else if take_opt_val(args, mut i, "--matrix") is .Some(v) {
             matrix_path = v
+        } else if a == "--verbose" || a == "--candidates" {
+            verbose = true
+        } else if a == "--no-auto-learn" {
+            auto_learn = false
+        } else if take_opt_val(args, mut i, "--outcomes") is .Some(v) {
+            outcomes = v
+        } else if a == "--no-quota-cache" {
+            use_cache = false
         } else if a == "--live-quota" {
             live_quota = true
         } else if a == "--no-supersede" {
@@ -509,8 +521,8 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     if is_broute_off() {
         let res = pick_model(.None, task, Vec.new<str>(), .None, .None)
         if as_json {
-            let pretty = pretty_json(std.json.encode(res))
-            return write_stdout("${pretty}\n")
+            let json = pick_json(move res, verbose)
+            return write_stdout("$json\n")
         }
         return write_stdout(format_pick_result(res))
     }
@@ -558,6 +570,7 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         Vec.new<InstanceConfig>()
     }
 
+    let cache = if use_cache && quota_path == "" { default_quota_cache_path() } else { "" }
     let quota_opt: Option<QuotaSnapshot> = if quota_path.len() > 0u64 {
         try {
             .Some(load_quota_snapshot(quota_path)?)
@@ -572,28 +585,30 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         // route_fleet still applies the full policy to candidates and fallbacks.
         let scan_policy = policy_opt.clone() ?? PolicyConfig {}
         scan_policy.excluded_models.clear()
-        let qrep = run_quota_instances_cached(
-            clone_instances(insts),
+        let qrep = scan_quota(
+            insts,
             window_hours,
             weekly_days,
             .Some(scan_policy),
-            default_quota_cache_path(),
+            cache,
             local_hostname_label(),
+            .None, true,
         )
         .Some(quota_snapshot_from_report(qrep))
     } else {
-        cached_pick_quota(insts, default_quota_cache_path())
+        cached_pick_quota(insts, cache)
     }
 
+    share_launcher_quota(mut quota_opt, insts)
     let files: Vec<str> = if files_csv.len() > 0u64 {
         files_csv.split(",")
     } else {
         Vec.new<str>()
     }
 
-    let matrix = try { read_matrix(matrix_path)? } catch {
+    let matrix = try { routing_matrix(matrix_path, auto_learn, outcomes, policy_opt)? } catch {
         std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
-            write_stderr("broute pick: cannot load skill matrix")
+            write_stderr("broute pick: cannot load skill matrix or outcomes")
             return 1u8
         }
     }
@@ -602,10 +617,12 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         return 1u8
     }
     let res = route_fleet(report_opt, task, files, quota_opt, policy_opt, insts, tag, matrix, req)
-    res.elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
+    res.quota_cache_age_s = cache_age_seconds(cache)
+    res.latency_us = timer.elapsed_ns() / 1000u64
+    res.elapsed_ms = res.latency_us.to_f64() / 1000.0
     if as_json {
-        let pretty: str = pretty_json(std.json.encode(res))
-        return write_stdout("${pretty}\n")
+        let json = pick_json(move res, verbose)
+        return write_stdout("$json\n")
     }
     write_stdout(format_pick_result(res))
 }
@@ -751,7 +768,7 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Process
             .Some(scan_policy),
             eff_cache,
             local_hostname_label(),
-            .Some(parallel_quota_files(insts, window_hours, weekly_days)),
+            .Some(parallel_quota_files(insts, window_hours, weekly_days)), false,
         )
         if remotes.len() == 0u64 { local } else {
             try {
@@ -959,7 +976,9 @@ priv fn cmd_mcp(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.C
     run_mcp_server(cfg)
 }
 
-priv fn cmd_matrix(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_matrix(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let auto_learn = true
+    let outcomes = ""
     let path = ""
     let policy = ""
     let json = false
@@ -967,15 +986,17 @@ priv fn cmd_matrix(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
     while i < args.len() {
         if args[i] == "--json" { json = true }
         else if args[i] == "--help" { return write_stdout(usage_text()) }
+        else if args[i] == "--no-auto-learn" { auto_learn = false }
+        else if take_opt_val(args, mut i, "--outcomes") is .Some(v) { outcomes = v }
         else if take_opt_val(args, mut i, "--matrix") is .Some(v) { path = v }
         else if take_opt_val(args, mut i, "--policy") is .Some(v) { policy = v }
         else { return 2u8 }
         i = i + 1u64
     }
     let .Some(cfg) = load_opt_policy("matrix", policy) else { return 1u8 }
-    try { write_stdout(scoreboard(read_matrix(path)?, cfg, json)) } catch {
+    try { write_stdout(scoreboard(routing_matrix(path, auto_learn, outcomes, cfg)?, cfg, json)) } catch {
         std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
-            write_stderr("broute matrix: cannot load skill matrix")
+            write_stderr("broute matrix: cannot load skill matrix or outcomes")
             1u8
         }
     }
@@ -1024,5 +1045,68 @@ pub fn main() -> u8 {
 }
 
 test "version_nonempty" {
-    assert(version() == "1.1.0")
+    assert(version() == "1.2.0")
+}
+
+@derive(std.Json)
+priv struct PickSummary {
+    provider_instance_id: str,
+    instance_id: str,
+    provider: str,
+    model: str,
+    recommended_effort: str,
+    fallback_model: str,
+    bucket: str,
+    role: str,
+    language: str,
+    quality_score: f64,
+    win_rate: f64,
+    sample_n: u64,
+    confidence: str,
+    quota_headroom_pct: f64,
+    quota_cache_age_s: Option<i64>,
+    burn_tokens_per_min: f64,
+    eta_to_5h_cap_min: Option<f64>,
+    recent_429: u64,
+    cooldown_active: bool,
+    guardrails: Vec<str>,
+    reason: str,
+    latency_us: u64,
+    disabled: bool,
+}
+
+priv fn pick_json(move result: PickResult, verbose: bool) -> str {
+    if verbose { return std.json.encode(result) }
+    if result.model != "" {
+        result.reason = if result.confidence == "t3_general" { "T3 role completion rate" }
+            else if result.confidence == "t3" { "T3 completion rate" }
+            else if result.confidence == "transcript" { "clean session rate" }
+            else if result.sample_n == 0u64 { "qualified prior" }
+            else { "learned quality" }
+    }
+    std.json.encode(PickSummary {
+        provider_instance_id: result.provider_instance_id,
+        instance_id: result.instance_id,
+        provider: result.provider,
+        model: result.model,
+        recommended_effort: result.recommended_effort,
+        fallback_model: result.fallback_model,
+        bucket: result.bucket,
+        role: result.role,
+        language: result.language,
+        quality_score: result.quality_score,
+        win_rate: result.win_rate,
+        sample_n: result.sample_n,
+        confidence: result.confidence,
+        quota_headroom_pct: result.quota_headroom_pct,
+        quota_cache_age_s: result.quota_cache_age_s,
+        burn_tokens_per_min: result.burn_tokens_per_min,
+        eta_to_5h_cap_min: result.eta_to_5h_cap_min,
+        recent_429: result.recent_429,
+        cooldown_active: result.cooldown_active,
+        guardrails: result.guardrails,
+        reason: result.reason,
+        latency_us: result.latency_us,
+        disabled: result.disabled,
+    })
 }

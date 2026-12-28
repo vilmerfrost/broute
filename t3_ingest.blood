@@ -81,7 +81,7 @@ pub fn ingest_t3(mut m: SkillMatrix, path: str, now: i64, q: QualityPolicy)
         if r.model == "" { continue }
         let .Some(at) = parse_rfc3339_ns_bytes(r.recorded_at) else { continue }
         let w = evidence_weight(now, at, q.half_life_days)
-        let i = row_index(mut m, r.role, ascii_lower_str(r.language), (r.model, r.effort.clone()))
+        let i = row_index(mut m, r.role, skill_language(r.language), (r.model, r.effort.clone()))
         let e = effort_index(mut m.rows[i], r.effort)
         let split = m.rows[i].by_effort[e].clone()
         split.duration_s = split.duration_s + r.duration_s

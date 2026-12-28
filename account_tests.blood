@@ -78,7 +78,7 @@ test "account quota exclusions apply to picks learning and watch fallbacks" {
         assert dispatch_cli(["quota", "--claude-dir", "/logs", "--include-excluded", "--json"]) == 0u8
         assert std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?.entries.len() == 3u64
         std.sys.Stdio.Capture.clear_stdout()
-        assert dispatch_cli(["pick", "--task", "Build parser in Blood", "--instance", "a:claude:/logs",
+        assert dispatch_cli(["pick", "--verbose", "--task", "Build parser in Blood", "--instance", "a:claude:/logs",
             "--pin-model", "claude-fable-demo", "--exclude-model", "claude-opus-*", "--json"]) == 0u8
         let result = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
         for c in result.candidates {
@@ -103,13 +103,13 @@ test "account quota native T3 custom root cached pick and explicit precedence" {
         let q = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
         assert q.entries.len() == 1u64 && q.entries[0u64].instance_id == "claudeAgent"
         std.sys.Stdio.Capture.clear_stdout()
-        assert dispatch_cli(["pick", "--role", "worker", "--lang", "python", "--json"]) == 0u8
+        assert dispatch_cli(["pick", "--verbose", "--role", "worker", "--lang", "python", "--json"]) == 0u8
         let p = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
         assert p.account_instance == "claudeAgent" && p.provider_instance_id == p.account_instance
         assert p.burn_tokens_per_min == 10.0 && p.eta_to_5h_cap_min == .Some(2499970.0)
         write_fixture("/manual.toml", "[[instance]]\nid = \"chosen\"\nprovider = \"claude\"\ndir = \"/profiles/writer/projects\"\nprovider_instance_id = \"override\"\n")?
         std.sys.Stdio.Capture.clear_stdout()
-        assert dispatch_cli(["pick", "--role", "worker", "--instances", "/manual.toml", "--json"]) == 0u8
+        assert dispatch_cli(["pick", "--verbose", "--role", "worker", "--instances", "/manual.toml", "--json"]) == 0u8
         let manual = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
         assert manual.account_instance == "chosen" && manual.provider_instance_id == "override"
     }
@@ -141,7 +141,7 @@ test "account quota remote joins local once and tolerates timeout and invalid JS
         std.sys.Env.Test.set("BROUTE_BSSH_BIN", "/mock/bssh")
         let ts = ts_ago(std.time.wall_ns(), 60i64)
         let log = usage_line("claude-opus-5-6", 300u64, ts)
-        log.push(usage_line("claude-sonnet-5-5", 300u64, ts))
+        log.push(usage_line("claude-sonnet-5-6", 300u64, ts))
         write_fixture("/local/chat.jsonl", log)?
         assert dispatch_cli(["quota", "--instance", "a:claude:/local", "--no-cache",
             "--remote", "ok", "--remote", "offline", "--remote", "duplicate", "--remote", "bad", "--json"]) == 0u8

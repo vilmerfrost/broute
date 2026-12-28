@@ -514,10 +514,11 @@ pub fn load_instance_label_map(path: str) -> Map<str, str> needs { std.sys.Env, 
 // if present; never fails if missing, never reads secrets/tokens, never hardcodes any user path).
 pub fn load_t3_instance_map_from_file(settings_path: str, home: str) -> Map<str, str> needs { std.sys.Env, std.sys.Fs } {
     let homes = Vec.new<InstanceConfig>()
-    read_t3_settings(settings_path, home, mut homes)
+    let disabled = Set.new<str>()
+    read_t3_settings(settings_path, home, mut homes, mut disabled)
 }
 
-priv fn read_t3_settings(settings_path: str, home: str, mut homes: Vec<InstanceConfig>) -> Map<str, str>
+priv fn read_t3_settings(settings_path: str, home: str, mut homes: Vec<InstanceConfig>, mut disabled: Set<str>) -> Map<str, str>
     needs { std.sys.Env, std.sys.Fs } {
     let out: Map<str, str> = Map.new<str, str>()
     if settings_path.len() == 0u64 || !path_exists_quiet(settings_path) {
@@ -539,10 +540,30 @@ priv fn read_t3_settings(settings_path: str, home: str, mut homes: Vec<InstanceC
                         if inst_key.len() == 0u64 { continue }
                         let entry = fld.value
                         if !(entry.kind()? is .Object) { continue }
-                        if !entry.bool_or("enabled", true)? { continue }
                         let driver: str = match entry.opt_str_raw("driver")? {
                             .Some(d) => std.text.from_utf8_lossy(d).trim(),
                             .None => "",
+                        }
+                        if !entry.bool_or("enabled", true)? {
+                            // Old transcript directories can outlive a disabled launcher.
+                            if driver == "antigravity" && home != "" {
+                                let root = std.path.join(home, ".t3/userdata/providers/antigravity")
+                                for key in [inst_key.clone(), sha256_hex_str(inst_key)] {
+                                    disabled.insert(std.path.join(std.path.join(root, key), "antigravity-acp/brain"))
+                                }
+                            }
+                            continue
+                        }
+                        // A launcher can share a transcript root or have no sessions yet.
+                        // Keep this routing identity separate from physical scan roots.
+                        if driver == "muse" || driver == "antigravity"
+                            || driver == "droid" || driver == "factory-droid"
+                            || (driver == "acpRegistry" && inst_key.ends_with("droid-fenced")) {
+                            homes.push(InstanceConfig {
+                                id: inst_key.clone(), provider_instance_id: inst_key.clone(),
+                                provider: if driver == "muse" || driver == "antigravity" { driver.clone() } else { "factory-droid" },
+                                dir: "", role_tags: if inst_key.ends_with("-fenced") { ["worker", "fenced"] } else { ["root"] },
+                            })
                         }
                         let home_path: str = ""
                         if entry.opt_field("config")? is .Some(cfg) {
@@ -618,8 +639,9 @@ pub fn annotate_instance_labels(
 ) -> Vec<InstanceConfig> needs { std.sys.Env, std.sys.Fs } {
     let homes = Vec.new<InstanceConfig>()
     let home = std.sys.Env.var("HOME") ?? ""
+    let disabled = Set.new<str>()
     let t3_map: Map<str, str> = if auto_t3 && home != "" {
-        read_t3_settings(std.path.join(home, ".t3/userdata/settings.json"), home, mut homes)
+        read_t3_settings(std.path.join(home, ".t3/userdata/settings.json"), home, mut homes, mut disabled)
     } else {
         Map.new<str, str>()
     }
@@ -629,8 +651,9 @@ pub fn annotate_instance_labels(
     let known_dirs = Set.new<str>()
     for inst in instances { known_dirs.insert(norm_dir_key(inst.dir)) }
     for extra in move homes {
-        if known_dirs.insert(extra.dir.clone()) { discovered.push(move extra) }
+        if extra.dir == "" || known_dirs.insert(extra.dir.clone()) { discovered.push(move extra) }
     }
+    let labels = Set.new<str>()
     for inst in discovered {
         let label: str = inst.provider_instance_id.clone()
         let dir_norm = if inst.dir.len() > 0u64 { norm_dir_key(inst.dir) } else { "" }
@@ -657,8 +680,11 @@ pub fn annotate_instance_labels(
             }
         }
 
+        if label == "" && disabled.contains(dir_norm) { continue }
+        if inst.dir == "" && labels.contains(label) { continue }
+        if label != "" { labels.insert(label.clone()) }
         let tags = inst.role_tags.clone()
-        if inst.provider == "antigravity" && label.ends_with("-fenced") && !tags.contains("fenced") {
+        if label.ends_with("-fenced") && !tags.contains("fenced") {
             tags.push("fenced")
         }
         out.push(InstanceConfig {
@@ -671,4 +697,34 @@ pub fn annotate_instance_labels(
         })
     }
     out
+}
+
+// Muse and Droid can launch fenced workers against the same physical account.
+// Copy the already-pooled pressure for routing only. Never bill a file twice.
+pub fn share_launcher_quota(mut quota: Option<QuotaSnapshot>, instances: Vec<InstanceConfig>) {
+    let .Some(snapshot) = std.mem.replace(mut quota, .None) else { return }
+    for inst in instances {
+        if inst.dir != "" || !inst.id.ends_with("-fenced") { continue }
+        if inst.provider != "muse" && inst.provider != "factory-droid" { continue }
+        let source = ""
+        for root in instances {
+            if root.provider == inst.provider && root.dir != "" && root.enabled && !root.id.ends_with("-fenced") {
+                if source != "" { source = ""; break }
+                source = root.id.clone()
+            }
+        }
+        if source == "" { continue }
+        let rows = Vec.new<QuotaEntry>()
+        for e in snapshot.entries {
+            if e.instance_id == inst.id { rows.clear(); break }
+            if e.instance_id == source {
+                let row = e.clone()
+                row.instance_id = inst.id.clone()
+                row.provider_instance_id = inst.provider_instance_id.clone()
+                rows.push(move row)
+            }
+        }
+        for row in move rows { snapshot.entries.push(move row) }
+    }
+    quota = .Some(snapshot)
 }

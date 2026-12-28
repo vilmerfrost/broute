@@ -1303,25 +1303,80 @@ priv fn compute_quota_entry(r: ModelQuotaAgg) -> QuotaEntry {
     }
 }
 
-// A normal pick reads the last private snapshot without opening transcripts
-// or writing the cache. Resolve by directory so a new mapping takes effect now.
+@derive(std.Json)
+priv struct PickQuotaCache {
+    key: str,
+    created_ns: i64,
+    expires_ns: i64,
+    snapshot: QuotaSnapshot,
+}
+
+// A short-lived projection avoids decoding thousands of file records per pick.
+// Invalidate on replacement, remapping or the next rolling-window boundary.
+priv fn quota_projection_key(path: str, instances: Vec<InstanceConfig>) -> str needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return "" }
+    if st.inode == 0u64 || !(st.kind is std.sys.FileKind.File) { return "" }
+    let fleet = fnv1a_bytes(std.json.encode(instances))
+    "$VERSION/${st.dev}/${st.inode}/${st.len}/${st.modified.ns}/${st.changed.ns}/$fleet"
+}
+
+priv fn quota_expiry(file: CachedQuotaFile, now: i64, deadline: i64) -> i64 {
+    let next = deadline
+    if file.mtime_sec > 0i64 && file.mtime_sec <= now / 1000000000i64 {
+        next = std.num.min(next, (file.mtime_sec + 604801i64) * 1000000000i64)
+    }
+    for m in file.models {
+        let span = COOLDOWN_WINDOW_SECS * 1000000000i64
+        if m.recent_429_cooldown > 0u64 && m.last_429_ns >= now - span && m.last_429_ns <= now {
+            next = std.num.min(next, m.last_429_ns + span)
+        }
+        for b in m.recent {
+            if b.at_ns > now { next = std.num.min(next, b.at_ns) }
+            else if b.at_ns >= now - BURN_WINDOW_NS { next = std.num.min(next, b.at_ns + BURN_WINDOW_NS) }
+        }
+    }
+    next
+}
+
+// Resolve by directory so a new mapping takes effect without a transcript scan.
 pub fn cached_pick_quota(instances: Vec<InstanceConfig>, cache_path: str) -> Option<QuotaSnapshot>
     needs { std.sys.Fs, std.sys.Clock } {
     let now = std.time.wall_ns()
-    let files = load_quota_cache(cache_path, 5u64, 7u64)
+    if cache_path == "" { return .None }
+    let key = quota_projection_key(cache_path, instances)
+    let projection = "$cache_path.pick"
+    let expires = now + 60000000000i64
+    if key != "" && !quota_cache_mode_is_loose(projection) {
+        let hit: Option<PickQuotaCache> = try {
+            .Some(std.json.decode<PickQuotaCache>(std.sys.Fs.read_text(projection)?)?)
+        } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None }
+        if hit is .Some(c) {
+            if c.key == key && c.created_ns <= now && now < c.expires_ns { return .Some(c.snapshot) }
+        }
+    }
+    let files = read_quota_files(cache_path, 5u64, 7u64, true)
     let agg = Map.new<str, ModelQuotaAgg>()
     for inst in instances {
         if !inst.enabled || inst.dir == "" { continue }
         let prefix = if inst.dir.ends_with("/") { inst.dir.clone() } else { "${inst.dir}/" }
-        files.for_each(|path: str, f: CachedQuotaFile| {
-            if path.starts_with(prefix) && (f.mtime_sec == 0i64 || f.mtime_sec >= now / 1000000000i64 - 604800i64) {
+        for f in files {
+            if f.path.starts_with(prefix) && (f.mtime_sec == 0i64 || f.mtime_sec >= now / 1000000000i64 - 604800i64) {
+                expires = quota_expiry(f, now, expires)
                 merge_cached_file_into_agg(f, inst.id, parse_provider(inst.provider), inst.role_tags,
                     now - COOLDOWN_WINDOW_SECS * 1000000000i64, now, mut agg)
             }
-        })
+        }
     }
     if agg.len() == 0u64 { return .None }
-    .Some(QuotaSnapshot { entries: pooled_entries(agg) })
+    let snapshot = QuotaSnapshot { entries: pooled_entries(agg) }
+    if key != "" && key == quota_projection_key(cache_path, instances) {
+        let data = PickQuotaCache { key: key, created_ns: now, expires_ns: expires, snapshot: snapshot.clone() }
+        let _ = try {
+            write_private_atomic(projection, std.json.encode(data))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+    .Some(snapshot)
 }
 
 priv fn pooled_entries(agg: Map<str, ModelQuotaAgg>) -> Vec<QuotaEntry> {
@@ -1352,7 +1407,7 @@ pub fn run_quota_instances_cached(
     instances: Vec<InstanceConfig>, window_hours: u64, weekly_days: u64,
     policy_opt: Option<PolicyConfig>, cache_path: str, host_label: str,
 ) -> QuotaReport needs { std.sys.Fs, std.sys.Clock } {
-    scan_quota(instances, window_hours, weekly_days, policy_opt, cache_path, host_label, .None)
+    scan_quota(instances, window_hours, weekly_days, policy_opt, cache_path, host_label, .None, false)
 }
 
 // The CLI overlaps directory reads across roots. Join in input order before
@@ -1385,6 +1440,7 @@ pub fn scan_quota(
     cache_path: str,
     host_label: str,
     move discovered: Option<Vec<FileEntry>>,
+    fresh: bool,
 ) -> QuotaReport needs { std.sys.Fs, std.sys.Clock } {
     let timer = std.time.Timer.start()
     let now_ns: i64 = std.time.wall_ns()
@@ -1408,14 +1464,14 @@ pub fn scan_quota(
     let files = discovered ?? files_for_roots(instances, file_cutoff_ns)
 
     let cache_enabled: bool = cache_path.len() > 0u64
-    let cached_map: Map<str, CachedQuotaFile> = if cache_enabled {
+    let cached_map: Map<str, CachedQuotaFile> = if cache_enabled && !fresh {
         load_quota_cache(cache_path, window_hours, weekly_days)
     } else {
         Map.new<str, CachedQuotaFile>()
     }
     let initial_cache_count: u64 = cached_map.len()
     let next_cache_entries: Vec<CachedQuotaFile> = Vec.new<CachedQuotaFile>()
-    let cache_dirty: bool = false
+    let cache_dirty: bool = fresh
 
     let buf = std.bytes.Bytes.with_capacity(STREAM_BUF_CAP)
     let agg: Map<str, ModelQuotaAgg> = Map.new<str, ModelQuotaAgg>()

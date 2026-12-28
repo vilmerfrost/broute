@@ -27,13 +27,15 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 
 - Run `blood show broute.route_fleet` and `blood map --hotspots` before editing the picker. Use Blood 0.0.25 and SQLite with JSON functions for tests.
 - Rank exact models by role and language. Never use cost, token spend, remaining quota or historical 429 counts in quality scores. Prefer healthy sibling accounts and change models only after active blocks exhaust the qualified model's fleet.
-- Keep T3 projection reads in `t3_ingest.blood` read-only and immutable. Exclude native helper threads. Keep verified outcomes separate from run status. Only sync and learn may update the private outcome snapshot and matrix. Use temporary paths for live verification.
+- Keep T3 projection reads in `t3_ingest.blood` read-only and immutable. Exclude native helper threads. Keep verified outcomes separate from run status. Only sync and learn may replace the local JSONL outcome snapshot. CLI pick and matrix may refresh the default private matrix after 30 minutes or on first use. Never persist the optional JSON outcomes overlay. Keep explicit matrices read-only and test both opt-outs.
 - Test pivots at three and reroutes at five identical failures. Include a reset case and an incremental watch escalation. Measure the 2 ms offline routing target separately from process startup. Timing assertions must allow at least 5000 ms.
 - Preserve multi-provider account-shift-first routing (`--live-quota`), zero superseded-model selection, incremental `pread` spin detection, and `BROUTE_OFF=1` scoping (`pick` and MCP only; does NOT stop `spin-check`/`quota`).
 - The quota cache lists local transcript paths: keep it and its staging file at mode `0600` (`write_private_atomic`), never `std.sys.Fs.write_atomic` (always `0644`). `--merge-quota` counts byte-identical snapshots once.
 - Pool 5h and 7d usage, cooldowns and 30-minute burn by `instance_id` before filtering. Keep model tokens additive. Count repeated account totals once per source. Strip effort only for billing and preserve exact skill IDs.
-- Resolve real T3 IDs from read-only settings for quota and pick. Honor explicit overrides. Keep synthetic fallback IDs free of directory names. A cached pick must never scan transcripts.
+- Resolve real T3 IDs from read-only settings for quota and pick. Honor explicit overrides. Keep synthetic fallback IDs free of directory names. A cached pick must never scan transcripts. Stage the quota projection at mode `0600` and expire it on cache, fleet or rolling-window changes. Check fenced launchers separately from physical account roots.
 - Exercise `--exclude-model` on quota, pick, learn and watch fallbacks. Default to `claude-fable-*`. Test `--remote` with a mock `BROUTE_BSSH_BIN` and cover unreachable hosts. Supply `std.tasks.PoolTasks` to CLI tests for parallel directory discovery.
 - Keep `package.blood` `version` equal to `VERSION` in `types.blood`.
-- Keep unit tests in `route_tests.blood`, `slice2_tests.blood`, `watch_quota_tests.blood`, `skill_routing_tests.blood` and `account_tests.blood` passing with `0` lint findings.
+- Keep unit tests in `route_tests.blood`, `slice2_tests.blood`, `watch_quota_tests.blood`, `skill_routing_tests.blood` `account_tests.blood` and `field_tests.blood` passing with `0` lint findings.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, account IDs, client names, or secrets.
+
+For 1.2.0, verify compact `pick --json` stays within 650 bytes on representative routes. Request `--verbose` or `--candidates` for full lists. Keep coding at or below high effort. Test documentation aliases, the security review prior, Sonnet 5.6 and Sol 6.2.

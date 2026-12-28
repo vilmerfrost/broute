@@ -14,6 +14,7 @@ pub struct ModelFamilyVer {
 }
 
 pub struct SupersessionIndex {
+    pub latest: Map<str, str> = Map.new<str, str>(),
     pub superseded_by: Map<str, str>,
     pub excluded_models: Vec<str> = ["claude-fable-*"],
     pub allowed_models: Set<str>,
@@ -35,10 +36,10 @@ pub fn empty_supersession_index() -> SupersessionIndex {
 pub fn default_latest_catalog() -> Vec<str> {
     [
         "claude-opus-5-6",
-        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         "claude-haiku-5-5",
         "gpt-6.3-astra",
-        "gpt-6.1-sol",
+        "gpt-6.2-sol",
         "gemini-4-neon",
         "muse-ember-1.1",
     ]
@@ -143,9 +144,9 @@ pub fn base_model_name(model: str) -> str {
 // Distinct tiers stay separate:
 //   "claude-opus-5-6"   -> family="claude-opus",   ver=(5, 6, 0)
 //   "claude-opus-5-5"   -> family="claude-opus",   ver=(5, 5, 0)
-//   "claude-sonnet-5-5" -> family="claude-sonnet", ver=(5, 5, 0)
+//   "claude-sonnet-5-6" -> family="claude-sonnet", ver=(5, 6, 0)
 //   "gpt-6.3-astra"     -> family="gpt-astra",     ver=(6, 3, 0)
-//   "gpt-6.1-sol"       -> family="gpt-sol",       ver=(6, 1, 0)
+//   "gpt-6.2-sol"       -> family="gpt-sol",       ver=(6, 2, 0)
 //   "gemini-4-neon"     -> family="gemini-neon",   ver=(4, 0, 0)
 //   "muse-ember-1.1"    -> family="muse-ember",    ver=(1, 1, 0)
 pub fn parse_model_family_version(model: str) -> ModelFamilyVer {
@@ -343,6 +344,7 @@ pub fn build_supersession_index(
         }
     })
 
+    let latest = Map.new<str, str>()
     if !no_supersede {
         // Track highest semver per family among non-explicitly-deprecated models.
         let best_by_family: Map<str, FamilyBest> = Map.new<str, FamilyBest>()
@@ -373,6 +375,9 @@ pub fn build_supersession_index(
             }
         }
 
+        best_by_family.for_each(|family: str, best: FamilyBest| {
+            latest.insert(family.clone(), best.model.clone())
+        })
         for m in all_models {
             if superseded_map.contains(m) { continue }
             let base = base_model_name(m)
@@ -396,6 +401,7 @@ pub fn build_supersession_index(
     }
 
     SupersessionIndex {
+        latest: latest,
         superseded_by: superseded_map,
         excluded_models: exclusion_patterns(policy),
         allowed_models: allowed,
@@ -422,9 +428,13 @@ pub fn superseded_by_of(idx: SupersessionIndex, model: str) -> Option<str> {
     if idx.no_supersede {
         return .None
     }
-    // Dynamic check against built-in latest catalog in case model wasn't in extra_models!
+    // A later lookup may name a model absent from the initial inputs.
     let fv = parse_model_family_version(model)
     if fv.valid {
+        if idx.latest.lookup(fv.family) is .Some(best) {
+            if ver_gt(parse_model_family_version(best), fv) { return .Some(best) }
+            return .None
+        }
         for cm in default_latest_catalog() {
             let cfv = parse_model_family_version(cm)
             if cfv.valid && cfv.family == fv.family && ver_gt(cfv, fv) {
