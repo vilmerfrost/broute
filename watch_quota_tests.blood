@@ -427,3 +427,292 @@ test "mcp_jsonrpc_round_trip_explicit_choice_and_broute_off" {
         assert off_quota.reason.contains("BROUTE_OFF")
     }
 }
+
+test "quota_incremental_cache_cold_warm_append_rotate_and_prune" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let now_ns: i64 = std.time.wall_ns()
+        let t_10m = ts_ago(now_ns, 600i64)
+        let t_2m = ts_ago(now_ns, 120i64)
+
+        let p1 = "/qc_claude/p1/s1.jsonl"
+        let p2 = "/qc_codex/2026/12/s2.jsonl"
+        let cache_file = "/qc_cache/quota-cache.json"
+
+        let init_c = "{\"type\":\"assistant\",\"timestamp\":\"${t_10m}\",\"message\":{\"id\":\"c1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":100000,\"output_tokens\":20000},\"content\":[]}}\n"
+        let init_x = "{\"timestamp\":\"${t_10m}\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.3-astra\"}}\n{\"timestamp\":\"${t_10m}\",\"type\":\"token_usage_record\",\"payload\":{\"model\":\"gpt-6.3-astra\",\"usage\":{\"input_tokens\":50000,\"output_tokens\":10000}}}\n"
+        write_fixture(p1, init_c)?
+        write_fixture(p2, init_x)?
+
+        // 1. Cold scan -> parses both files and writes cache
+        let rc1 = dispatch_cli([
+            "quota",
+            "--claude-dir", "/qc_claude",
+            "--codex-dir", "/qc_codex",
+            "--cache", cache_file.clone(),
+            "--json",
+        ])
+        assert rc1 == 0u8
+        let r1 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert r1.files_scanned == 2u64
+        assert r1.bytes_scanned == init_c.len() + init_x.len()
+        assert r1.cache_hits == 0u64
+        assert r1.cache_misses == 2u64
+        assert r1.total_tokens_5h == 180000u64
+        assert std.sys.Fs.exists(cache_file)?
+
+        // 2. Warm scan -> 100% cache hit, ZERO file bytes read, IDENTICAL totals!
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc2 = dispatch_cli([
+            "quota",
+            "--claude-dir", "/qc_claude",
+            "--codex-dir", "/qc_codex",
+            "--cache", cache_file.clone(),
+            "--json",
+        ])
+        assert rc2 == 0u8
+        let r2 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert r2.files_scanned == 2u64
+        assert r2.bytes_scanned == 0u64
+        assert r2.cache_hits == 2u64
+        assert r2.cache_misses == 0u64
+        assert r2.total_tokens_5h == r1.total_tokens_5h
+        assert r2.total_tokens_7d == r1.total_tokens_7d
+        assert r2.entries.len() == r1.entries.len()
+        for idx in 0u64..r1.entries.len() {
+            assert r2.entries[idx].model == r1.entries[idx].model
+            assert r2.entries[idx].tokens_5h == r1.entries[idx].tokens_5h
+            assert r2.entries[idx].tokens_7d == r1.entries[idx].tokens_7d
+            assert r2.entries[idx].headroom_pct == r1.entries[idx].headroom_pct
+        }
+
+        // 3. Append new turn to p1 -> MUST read ONLY the appended delta bytes!
+        let delta_c = "{\"type\":\"assistant\",\"timestamp\":\"${t_2m}\",\"message\":{\"id\":\"c2\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":40000,\"output_tokens\":10000},\"content\":[]}}\n"
+        append_fixture(p1, delta_c)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc3 = dispatch_cli([
+            "quota",
+            "--claude-dir", "/qc_claude",
+            "--codex-dir", "/qc_codex",
+            "--cache", cache_file.clone(),
+            "--json",
+        ])
+        assert rc3 == 0u8
+        let r3 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert r3.files_scanned == 2u64
+        assert r3.bytes_scanned == delta_c.len()
+        assert r3.cache_hits == 1u64
+        assert r3.cache_incremental == 1u64
+        assert r3.cache_misses == 0u64
+        assert r3.total_tokens_5h == 230000u64
+
+        // 4. Truncate/rotate p1 to a smaller file -> MUST re-parse from byte 0 cleanly!
+        let rotated_c = "{\"type\":\"assistant\",\"timestamp\":\"${t_2m}\",\"message\":{\"id\":\"r1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":5000,\"output_tokens\":1000},\"content\":[]}}\n"
+        assert rotated_c.len() < init_c.len() + delta_c.len()
+        write_fixture(p1, rotated_c)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc4 = dispatch_cli([
+            "quota",
+            "--claude-dir", "/qc_claude",
+            "--codex-dir", "/qc_codex",
+            "--cache", cache_file.clone(),
+            "--json",
+        ])
+        assert rc4 == 0u8
+        let r4 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert r4.files_scanned == 2u64
+        assert r4.bytes_scanned == rotated_c.len()
+        assert r4.cache_hits == 1u64
+        assert r4.cache_misses == 1u64
+        // 6000 (rotated p1) + 60000 (cached p2) = 66000
+        assert r4.total_tokens_5h == 66000u64
+
+        // 5. Delete p2 -> cache prunes deleted file cleanly!
+        std.sys.Fs.remove(p2)?
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc5 = dispatch_cli([
+            "quota",
+            "--claude-dir", "/qc_claude",
+            "--codex-dir", "/qc_codex",
+            "--cache", cache_file.clone(),
+            "--json",
+        ])
+        assert rc5 == 0u8
+        let r5 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert r5.files_scanned == 1u64
+        assert r5.total_tokens_5h == 6000u64
+        let disk = std.json.decode<QuotaCacheDisk>(std.sys.Fs.read_text(cache_file)?)?
+        assert disk.files.len() == 1u64
+    }
+}
+
+test "quota_cache_degrades_silently_on_readonly_dir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("broute_ro_cache_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let log_dir = std.path.join(tmp.path(), "claude")
+        let ro_dir = std.path.join(tmp.path(), "ro_cache")
+        std.sys.Fs.make_dir_all(log_dir)?
+        std.sys.Fs.make_dir_all(ro_dir)?
+
+        let now_ns = std.time.wall_ns()
+        let t_5m = ts_ago(now_ns, 300i64)
+        let log_file = std.path.join(log_dir, "s1.jsonl")
+        std.sys.write_text(
+            log_file,
+            "{\"type\":\"assistant\",\"timestamp\":\"${t_5m}\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":10000,\"output_tokens\":2000},\"content\":[]}}\n",
+        )?
+
+        let chmod_ro = std.sys.command("/bin/chmod")
+        std.sys.arg(mut chmod_ro, "0555")
+        std.sys.arg(mut chmod_ro, ro_dir)
+        let _ = std.sys.Process.run_status(chmod_ro)?
+
+        let ro_cache_path = std.path.join(std.path.join(ro_dir, "sub"), "quota-cache.json")
+        let insts = instances_from_legacy_dirs(log_dir, "")
+        let rep = run_quota_instances_cached(insts, 5u64, 7u64, .None, ro_cache_path, "test-host")
+
+        // Restore permissions before TempDir cleanup
+        let chmod_rw = std.sys.command("/bin/chmod")
+        std.sys.arg(mut chmod_rw, "0755")
+        std.sys.arg(mut chmod_rw, ro_dir)
+        let _ = std.sys.Process.run_status(chmod_rw)?
+
+        assert rep.files_scanned == 1u64
+        assert rep.total_tokens_5h == 12000u64
+        assert rep.entries.len() == 1u64
+        assert rep.entries[0u64].model == "claude-opus-5-6"
+    }
+}
+
+test "quota_merge_multi_host_snapshots_json_and_table" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let mac_rep = QuotaReport {
+            version: VERSION,
+            host: "workstation-mac",
+            window_hours: 5u64,
+            weekly_days: 7u64,
+            generated_at: "2026-12-28T10:00:00Z",
+            files_scanned: 10u64,
+            bytes_scanned: 50000u64,
+            elapsed_ms: 12.0,
+            entries: [
+                QuotaEntry {
+                    instance_id: "claude-default",
+                    model: "claude-opus-5-6",
+                    provider: "claude",
+                    role_tags: ["primary"],
+                    headroom_pct: 85.0,
+                    recent_429: 0u64,
+                    cooldown_active: false,
+                    tokens_5h: 1000000u64,
+                    tokens_7d: 5000000u64,
+                    active_sessions_5h: 2u64,
+                    sessions_7d: 8u64,
+                    context_limit_hits: 1u64,
+                },
+                QuotaEntry {
+                    instance_id: "mac-codex",
+                    model: "gpt-6.3-astra",
+                    provider: "codex",
+                    headroom_pct: 92.0,
+                    tokens_5h: 200000u64,
+                    tokens_7d: 900000u64,
+                    active_sessions_5h: 1u64,
+                    sessions_7d: 3u64,
+                },
+            ],
+            superseded_filtered: ["claude-opus-4-5"],
+        }
+
+        let vps_rep = QuotaReport {
+            version: VERSION,
+            host: "worker-vps",
+            window_hours: 5u64,
+            weekly_days: 7u64,
+            generated_at: "2026-12-28T10:01:00Z",
+            files_scanned: 6u64,
+            bytes_scanned: 30000u64,
+            elapsed_ms: 8.5,
+            entries: [
+                QuotaEntry {
+                    instance_id: "claude-default",
+                    model: "claude-opus-5-6",
+                    provider: "claude",
+                    role_tags: ["remote"],
+                    headroom_pct: 10.0,
+                    recent_429: 2u64,
+                    cooldown_active: true,
+                    tokens_5h: 1500000u64,
+                    tokens_7d: 3000000u64,
+                    active_sessions_5h: 3u64,
+                    sessions_7d: 5u64,
+                    context_limit_hits: 2u64,
+                    last_429_at: "2026-12-28T09:59:00Z",
+                },
+                QuotaEntry {
+                    instance_id: "vps-gemini",
+                    model: "gemini-4-neon",
+                    provider: "antigravity",
+                    headroom_pct: 96.0,
+                    tokens_5h: 50000u64,
+                    tokens_7d: 100000u64,
+                    active_sessions_5h: 1u64,
+                    sessions_7d: 2u64,
+                },
+            ],
+            superseded_filtered: ["gpt-5.4"],
+        }
+
+        write_fixture("/merge/mac.json", std.json.encode(mac_rep))?
+        write_fixture("/merge/vps.json", std.json.encode(vps_rep))?
+
+        // 1. Comma-separated `--merge-quota /merge/mac.json,/merge/vps.json --json`
+        let rc = dispatch_cli([
+            "quota",
+            "--merge-quota", "/merge/mac.json,/merge/vps.json",
+            "--json",
+        ])
+        assert rc == 0u8
+        let merged = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert merged.files_scanned == 16u64
+        assert merged.bytes_scanned == 80000u64
+        assert merged.sources.len() == 2u64
+        assert merged.entries.len() == 3u64
+        assert merged.superseded_filtered.len() == 2u64
+        assert merged.total_tokens_5h == 2750000u64
+        assert merged.total_tokens_7d == 9000000u64
+        assert merged.total_active_sessions_5h == 7u64
+        assert merged.total_recent_429 == 2u64
+        assert merged.total_context_limit_hits == 3u64
+
+        // First entry must be claude-default (cooldown active, merged from both hosts!)
+        let e0 = merged.entries[0u64]
+        assert e0.instance_id == "claude-default"
+        assert e0.cooldown_active
+        assert e0.headroom_pct <= 10.0
+        assert e0.tokens_5h == 2500000u64
+        assert e0.tokens_7d == 8000000u64
+        assert e0.active_sessions_5h == 5u64
+        assert e0.recent_429 == 2u64
+        assert e0.hosts.len() == 2u64
+        assert e0.host.contains("workstation-mac")
+        assert e0.host.contains("worker-vps")
+
+        // 2. Repeatable `--merge-quota` with table rendering
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_tbl = dispatch_cli([
+            "quota",
+            "--merge-quota", "/merge/mac.json",
+            "--merge-quota", "/merge/vps.json",
+        ])
+        assert rc_tbl == 0u8
+        let tbl = std.sys.Stdio.Capture.stdout_text()?
+        assert tbl.contains("HOST")
+        assert tbl.contains("workstation-mac")
+        assert tbl.contains("worker-vps")
+        assert tbl.contains("totals:")
+    }
+}

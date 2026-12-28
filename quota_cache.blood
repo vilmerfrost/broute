@@ -1,0 +1,500 @@
+namespace broute
+
+// Incremental per-file quota cache + multi-host `--merge-quota` fleet aggregator.
+//
+// Cache contract:
+// - Stores per-file `(path, mtime_sec, size_bytes, byte_offset, parser resume state, per-model stats)`
+//   in `$XDG_CACHE_HOME/broute/quota-cache.json` (fallback `$HOME/.cache/broute/quota-cache.json`).
+// - Exact `(mtime_sec, size_bytes)` match -> reuse cached stats with ZERO file read.
+// - File grew (`size_bytes > byte_offset` and `byte_offset == cached.size_bytes`) -> seek to
+//   `byte_offset` via `read_at` and parse ONLY newly appended tail bytes.
+// - File shrank/rotated (`size_bytes < byte_offset`) -> re-parse from byte 0 cleanly.
+// - Prunes entries for deleted files; saves atomically; degrades silently on read-only cache dir.
+
+pub const QUOTA_CACHE_SCHEMA_VERSION: u64 = 1u64
+pub const QUOTA_CACHE_RECENT_MSG_IDS_CAP: u64 = 4u64
+
+@derive(std.Eq, std.Json)
+pub struct CachedFileModelStat {
+    pub model: str,
+    pub tokens_5h: u64 = 0u64,
+    pub tokens_7d: u64 = 0u64,
+    pub weighted_5h: u64 = 0u64,
+    pub weighted_7d: u64 = 0u64,
+    pub seen_5h: bool = false,
+    pub seen_7d: bool = false,
+    pub recent_429_5h: u64 = 0u64,
+    pub recent_429_cooldown: u64 = 0u64,
+    pub last_429_ns: i64 = 0i64,
+    pub context_limit_hits: u64 = 0u64,
+    pub last_context_limit_ns: i64 = 0i64,
+    pub has_provider_used_pct: bool = false,
+    pub provider_used_pct: f64 = 0.0,
+    pub provider_used_ts_ns: i64 = 0i64,
+}
+
+@derive(std.Eq, std.Json)
+pub struct CachedQuotaFile {
+    pub path: str,
+    @std.Json(omit_empty)
+    pub instance_id: str = "",
+    @std.Json(omit_empty)
+    pub provider: str = "",
+    pub mtime_sec: i64 = 0i64,
+    pub size_bytes: u64 = 0u64,
+    pub byte_offset: u64 = 0u64,
+    @std.Json(omit_empty)
+    pub primary_model: str = "",
+    pub last_ts_ns: i64 = 0i64,
+    @std.Json(omit_empty)
+    pub recent_msg_ids: Vec<u64> = Vec.new<u64>(),
+    pub codex_has_turn_records: bool = false,
+    pub codex_cum_in: u64 = 0u64,
+    pub codex_cum_out: u64 = 0u64,
+    pub codex_cum_ts_ns: i64 = 0i64,
+    pub saw_any_usage: bool = false,
+    @std.Json(omit_empty)
+    pub models: Vec<CachedFileModelStat> = Vec.new<CachedFileModelStat>(),
+}
+
+@derive(std.Eq, std.Json)
+pub struct QuotaCacheDisk {
+    pub schema_version: u64 = QUOTA_CACHE_SCHEMA_VERSION,
+    pub window_hours: u64 = 5u64,
+    pub weekly_days: u64 = 7u64,
+    pub saved_at_ns: i64 = 0i64,
+    pub files: Vec<CachedQuotaFile> = Vec.new<CachedQuotaFile>(),
+}
+
+pub fn default_quota_cache_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        let t = xdg.trim()
+        if t.len() > 0u64 {
+            return std.path.join(std.path.join(t, "broute"), "quota-cache.json")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let t = home.trim()
+        if t.len() > 0u64 {
+            return std.path.join(std.path.join(std.path.join(t, ".cache"), "broute"), "quota-cache.json")
+        }
+    }
+    ""
+}
+
+pub fn local_hostname_label() -> str needs { std.sys.Env } {
+    try {
+        std.sys.Env.hostname()?
+    } catch {
+        std.sys.IoError { .. } => "local"
+    }
+}
+
+pub fn load_quota_cache(
+    cache_path: str,
+    window_hours: u64,
+    weekly_days: u64,
+) -> Map<str, CachedQuotaFile> needs { std.sys.Fs } {
+    let out: Map<str, CachedQuotaFile> = Map.new<str, CachedQuotaFile>()
+    if cache_path.len() == 0u64 {
+        return out
+    }
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(cache_path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+    let text = match raw_opt {
+        .Some(s) => s,
+        .None => return out,
+    }
+    let disk_opt: Option<QuotaCacheDisk> = try {
+        .Some(std.json.decode<QuotaCacheDisk>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let disk = match disk_opt {
+        .Some(d) => d,
+        .None => return out,
+    }
+    if disk.schema_version != QUOTA_CACHE_SCHEMA_VERSION
+        || disk.window_hours != window_hours
+        || disk.weekly_days != weekly_days
+    {
+        return out
+    }
+    for entry in move disk.files {
+        let key = entry.path.clone()
+        out.insert(move key, move entry)
+    }
+    out
+}
+
+pub fn save_quota_cache_quiet(
+    cache_path: str,
+    window_hours: u64,
+    weekly_days: u64,
+    now_ns: i64,
+    move entries: Vec<CachedQuotaFile>,
+) needs { std.sys.Fs } {
+    if cache_path.len() == 0u64 {
+        return
+    }
+    let disk = QuotaCacheDisk {
+        schema_version: QUOTA_CACHE_SCHEMA_VERSION,
+        window_hours: window_hours,
+        weekly_days: weekly_days,
+        saved_at_ns: now_ns,
+        files: entries,
+    }
+    let payload = std.json.encode(disk)
+    let _ = try {
+        let parent_opt: Option<str> = try {
+            .Some(std.path.parent(cache_path)?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        if parent_opt is .Some(dir) {
+            if dir.len() > 0u64 {
+                std.sys.Fs.make_dir_all(dir)?
+            }
+        }
+        std.sys.Fs.write_atomic(cache_path, payload)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn cached_file_has_5h_activity(entry: CachedQuotaFile) -> bool {
+    for m in entry.models {
+        if m.seen_5h || m.tokens_5h > 0u64 || m.recent_429_5h > 0u64 || m.has_provider_used_pct {
+            return true
+        }
+    }
+    false
+}
+
+pub fn compute_report_totals(entries: Vec<QuotaEntry>) -> (u64, u64, u64, u64, u64, u64) {
+    let t5: u64 = 0u64
+    let t7: u64 = 0u64
+    let s5: u64 = 0u64
+    let s7: u64 = 0u64
+    let r429: u64 = 0u64
+    let ctx: u64 = 0u64
+    for e in entries {
+        t5 = t5 + e.tokens_5h
+        t7 = t7 + e.tokens_7d
+        s5 = s5 + e.active_sessions_5h
+        s7 = s7 + e.sessions_7d
+        r429 = r429 + e.recent_429
+        ctx = ctx + e.context_limit_hits
+    }
+    (t5, t7, s5, s7, r429, ctx)
+}
+
+// ============================================================================
+// Multi-host `--merge-quota` fleet aggregator
+// ============================================================================
+
+priv fn path_stem_label(path: str) -> str {
+    let raw: [u8] = path
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 47u8 || raw[i] == 92u8 {
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    let end: u64 = raw.len()
+    let j: u64 = end
+    while j > start {
+        j = j - 1u64
+        if raw[j] == 46u8 {
+            end = j
+            break
+        }
+    }
+    if end <= start {
+        return path.clone()
+    }
+    std.text.from_utf8_lossy(raw[start..end])
+}
+
+priv fn push_unique_str(mut dst: Vec<str>, val: str) {
+    let t = val.trim()
+    if t.len() == 0u64 { return }
+    for existing in dst {
+        if existing == t { return }
+    }
+    dst.push(move t)
+}
+
+priv fn max_rfc3339_str(a: str, b: str) -> str {
+    if a.len() == 0u64 { return b.clone() }
+    if b.len() == 0u64 { return a.clone() }
+    let na = parse_rfc3339_ns_bytes(a) ?? 0i64
+    let nb = parse_rfc3339_ns_bytes(b) ?? 0i64
+    if nb > na { b.clone() } else { a.clone() }
+}
+
+priv fn estimate_merged_headroom(
+    model: str,
+    tokens_5h: u64,
+    tokens_7d: u64,
+    active_sessions_5h: u64,
+    recent_429: u64,
+    context_limit_hits: u64,
+    cooldown: bool,
+    min_source_headroom: f64,
+) -> f64 {
+    // Approximate weighted burn conservatively from raw totals + caps, bounded by min_source_headroom.
+    let mb: [u8] = model
+    let cap_5h: f64 = if bytes_contains_ci(mb, "haiku") || bytes_contains_ci(mb, "flash") || bytes_contains_ci(mb, "mini") || bytes_contains_ci(mb, "ember") {
+        80000000.0
+    } else if bytes_contains_ci(mb, "sonnet") || bytes_contains_ci(mb, "sol") {
+        40000000.0
+    } else if bytes_contains_ci(mb, "opus") || bytes_contains_ci(mb, "astra") || bytes_contains_ci(mb, "neon") {
+        25000000.0
+    } else {
+        30000000.0
+    }
+    let cap_7d: f64 = if bytes_contains_ci(mb, "haiku") || bytes_contains_ci(mb, "flash") || bytes_contains_ci(mb, "mini") || bytes_contains_ci(mb, "ember") {
+        1400000000.0
+    } else if bytes_contains_ci(mb, "sonnet") || bytes_contains_ci(mb, "sol") {
+        800000000.0
+    } else if bytes_contains_ci(mb, "opus") || bytes_contains_ci(mb, "astra") || bytes_contains_ci(mb, "neon") {
+        600000000.0
+    } else {
+        650000000.0
+    }
+    let burn_5h_pct = std.num.clamp(tokens_5h.to_f64() * 100.0 / (cap_5h * 2.0), 0.0, 100.0)
+    let burn_7d_pct = std.num.clamp(tokens_7d.to_f64() * 100.0 / (cap_7d * 2.0), 0.0, 100.0)
+    let dom = if burn_5h_pct > burn_7d_pct * 0.85 { burn_5h_pct } else { burn_7d_pct * 0.85 }
+    let sess_p = std.num.clamp(active_sessions_5h.to_f64() * 0.8, 0.0, 15.0)
+    let ctx_p = std.num.clamp(context_limit_hits.to_f64() * 0.5, 0.0, 10.0)
+    let rl_p = std.num.clamp(recent_429.to_f64() * 25.0, 0.0, 90.0)
+    let est = std.num.clamp(100.0 - dom - sess_p - ctx_p - rl_p, 0.0, 100.0)
+    let combined = if min_source_headroom < est { min_source_headroom } else { est }
+    if cooldown && combined > 10.0 {
+        round2(10.0)
+    } else {
+        round2(combined)
+    }
+}
+
+pub fn merge_quota_reports(
+    reports: Vec<QuotaReport>,
+    source_labels: Vec<str>,
+) -> QuotaReport needs { std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let now_ns: i64 = std.time.wall_ns()
+
+    let window_hours: u64 = 5u64
+    let weekly_days: u64 = 7u64
+    let saw_window: bool = false
+    let total_files_scanned: u64 = 0u64
+    let total_bytes_scanned: u64 = 0u64
+    let merged_sources: Vec<str> = Vec.new<str>()
+    let sup_set: Set<str> = Set.new<str>()
+    let sup_list: Vec<str> = Vec.new<str>()
+
+    let by_key: Map<str, QuotaEntry> = Map.new<str, QuotaEntry>()
+    let min_hr_by_key: Map<str, f64> = Map.new<str, f64>()
+
+    let idx: u64 = 0u64
+    while idx < reports.len() {
+        let rep = reports[idx]
+        let fallback_label: str = if idx < source_labels.len() && source_labels[idx].len() > 0u64 {
+            source_labels[idx].clone()
+        } else {
+            "source-${idx + 1u64}"
+        }
+        let rep_host: str = if rep.host.trim().len() > 0u64 {
+            rep.host.trim()
+        } else {
+            fallback_label.clone()
+        }
+        push_unique_str(mut merged_sources, rep_host)
+
+        if !saw_window && rep.window_hours > 0u64 {
+            window_hours = rep.window_hours
+            weekly_days = if rep.weekly_days > 0u64 { rep.weekly_days } else { 7u64 }
+            saw_window = true
+        }
+        total_files_scanned = total_files_scanned + rep.files_scanned
+        total_bytes_scanned = total_bytes_scanned + rep.bytes_scanned
+
+        for sm in rep.superseded_filtered {
+            if sup_set.insert(sm.clone()) {
+                sup_list.push(sm.clone())
+            }
+        }
+
+        for e in rep.entries {
+            let e_host_trim = e.host.trim()
+            let key = "${e.instance_id}\t${e.provider}\t${e.model}"
+            match by_key.remove(key) {
+                .Some(prev) => {
+                    let prev_min = min_hr_by_key.lookup(key) ?? prev.headroom_pct
+                    let next_min = if e.headroom_pct < prev_min { e.headroom_pct } else { prev_min }
+                    min_hr_by_key.insert(key.clone(), next_min)
+
+                    let tags = prev.role_tags.clone()
+                    for t in e.role_tags {
+                        push_unique_str(mut tags, t)
+                    }
+                    let hosts = prev.hosts.clone()
+                    if hosts.len() == 0u64 && prev.host.len() > 0u64 {
+                        push_unique_str(mut hosts, prev.host)
+                    }
+                    if e.hosts.len() > 0u64 {
+                        for eh in e.hosts { push_unique_str(mut hosts, eh) }
+                    } else if e_host_trim.len() > 0u64 {
+                        push_unique_str(mut hosts, e_host_trim)
+                    } else {
+                        push_unique_str(mut hosts, rep_host)
+                    }
+                    let host_joined = std.text.join(hosts, ",")
+                    let tok5 = prev.tokens_5h + e.tokens_5h
+                    let tok7 = prev.tokens_7d + e.tokens_7d
+                    let s5 = prev.active_sessions_5h + e.active_sessions_5h
+                    let s7 = prev.sessions_7d + e.sessions_7d
+                    let r429 = prev.recent_429 + e.recent_429
+                    let ctx = prev.context_limit_hits + e.context_limit_hits
+                    let cd = prev.cooldown_active || e.cooldown_active || r429 >= 3u64
+                    let hr = estimate_merged_headroom(e.model, tok5, tok7, s5, r429, ctx, cd, next_min)
+                    let prov_inst = if prev.provider_instance_id.len() > 0u64 {
+                        prev.provider_instance_id.clone()
+                    } else {
+                        e.provider_instance_id.clone()
+                    }
+                    let merged_e = QuotaEntry {
+                        instance_id: prev.instance_id,
+                        provider_instance_id: prov_inst,
+                        host: host_joined,
+                        hosts: hosts,
+                        model: prev.model,
+                        provider: prev.provider,
+                        role_tags: tags,
+                        headroom_pct: hr,
+                        recent_429: r429,
+                        cooldown_active: cd,
+                        tokens_5h: tok5,
+                        tokens_7d: tok7,
+                        active_sessions_5h: s5,
+                        sessions_7d: s7,
+                        context_limit_hits: ctx,
+                        last_429_at: max_rfc3339_str(prev.last_429_at, e.last_429_at),
+                        last_context_limit_at: max_rfc3339_str(prev.last_context_limit_at, e.last_context_limit_at),
+                    }
+                    by_key.insert(move key, move merged_e)
+                },
+                .None => {
+                    let hosts: Vec<str> = Vec.new<str>()
+                    if e.hosts.len() > 0u64 {
+                        for eh in e.hosts { push_unique_str(mut hosts, eh) }
+                    } else if e_host_trim.len() > 0u64 {
+                        push_unique_str(mut hosts, e_host_trim)
+                    } else {
+                        push_unique_str(mut hosts, rep_host)
+                    }
+                    let host_joined = std.text.join(hosts, ",")
+                    min_hr_by_key.insert(key.clone(), e.headroom_pct)
+                    let cloned = QuotaEntry {
+                        instance_id: e.instance_id.clone(),
+                        provider_instance_id: e.provider_instance_id.clone(),
+                        host: host_joined,
+                        hosts: hosts,
+                        model: e.model.clone(),
+                        provider: e.provider.clone(),
+                        role_tags: e.role_tags.clone(),
+                        headroom_pct: e.headroom_pct,
+                        recent_429: e.recent_429,
+                        cooldown_active: e.cooldown_active,
+                        tokens_5h: e.tokens_5h,
+                        tokens_7d: e.tokens_7d,
+                        active_sessions_5h: e.active_sessions_5h,
+                        sessions_7d: e.sessions_7d,
+                        context_limit_hits: e.context_limit_hits,
+                        last_429_at: e.last_429_at.clone(),
+                        last_context_limit_at: e.last_context_limit_at.clone(),
+                    }
+                    by_key.insert(move key, move cloned)
+                },
+            }
+        }
+        idx = idx + 1u64
+    }
+
+    let entries: Vec<QuotaEntry> = Vec.new<QuotaEntry>()
+    by_key.for_each(|_k: str, e: QuotaEntry| {
+        entries.push(QuotaEntry {
+            instance_id: e.instance_id.clone(),
+            provider_instance_id: e.provider_instance_id.clone(),
+            host: e.host.clone(),
+            hosts: e.hosts.clone(),
+            model: e.model.clone(),
+            provider: e.provider.clone(),
+            role_tags: e.role_tags.clone(),
+            headroom_pct: e.headroom_pct,
+            recent_429: e.recent_429,
+            cooldown_active: e.cooldown_active,
+            tokens_5h: e.tokens_5h,
+            tokens_7d: e.tokens_7d,
+            active_sessions_5h: e.active_sessions_5h,
+            sessions_7d: e.sessions_7d,
+            context_limit_hits: e.context_limit_hits,
+            last_429_at: e.last_429_at.clone(),
+            last_context_limit_at: e.last_context_limit_at.clone(),
+        })
+    })
+
+    sup_list.sort_by(|a: str, b: str| -> std.Ordering { std.bytes.cmp(a, b) })
+    entries.sort_by(|a: QuotaEntry, b: QuotaEntry| -> std.Ordering {
+        if a.cooldown_active && !b.cooldown_active { return std.Ordering.Less }
+        if !a.cooldown_active && b.cooldown_active { return std.Ordering.Greater }
+        if a.headroom_pct < b.headroom_pct { return std.Ordering.Less }
+        if a.headroom_pct > b.headroom_pct { return std.Ordering.Greater }
+        let ic = std.bytes.cmp(a.instance_id, b.instance_id)
+        if !(ic is std.Ordering.Equal) { return ic }
+        std.bytes.cmp(a.model, b.model)
+    })
+
+    let (tot5, tot7, s5, s7, r429, ctx) = compute_report_totals(entries)
+    let elapsed_ms: f64 = round2(timer.elapsed_ns().to_f64() / 1000000.0)
+    QuotaReport {
+        version: VERSION,
+        host: if merged_sources.len() > 0u64 { std.text.join(merged_sources, ",") } else { "merged" },
+        sources: merged_sources,
+        window_hours: window_hours,
+        weekly_days: weekly_days,
+        generated_at: format_ns_rfc3339(now_ns),
+        files_scanned: total_files_scanned,
+        bytes_scanned: total_bytes_scanned,
+        total_tokens_5h: tot5,
+        total_tokens_7d: tot7,
+        total_active_sessions_5h: s5,
+        total_sessions_7d: s7,
+        total_recent_429: r429,
+        total_context_limit_hits: ctx,
+        elapsed_ms: elapsed_ms,
+        entries: entries,
+        superseded_filtered: sup_list,
+    }
+}
+
+pub fn load_and_merge_quota_files(
+    paths: Vec<str>,
+) -> QuotaReport needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let reports: Vec<QuotaReport> = Vec.new<QuotaReport>()
+    let labels: Vec<str> = Vec.new<str>()
+    for p in paths {
+        let text = std.sys.Fs.read_text(p)?
+        let rep = std.json.decode<QuotaReport>(text)?
+        reports.push(move rep)
+        labels.push(path_stem_label(p))
+    }
+    merge_quota_reports(reports, labels)
+}

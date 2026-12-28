@@ -16,7 +16,7 @@ priv fn usage_text() -> str {
     b.push_str("  broute learn [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--allow-model ID]... [--no-supersede] [--days N] [--limit N] [--out PATH] [--json]\n")
     b.push_str("  broute spin-check [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--allow-model ID]... [--no-supersede] [--hours N] [--session PATH] [--json]\n")
     b.push_str("  broute pick [--stats PATH] --task \"...\" [--files f1,f2] [--tag TAG] [--quota-json PATH] [--live-quota] [--instance ID:PROV:PATH]... [--instances PATH] [--instance-map PATH] [--policy PATH] [--pin-model ID]... [--allow-model ID]... [--no-supersede] [--json]\n")
-    b.push_str("  broute quota [--instance ID:PROV:PATH]... [--instances PATH] [--instance-map PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--allow-model ID]... [--no-supersede] [--window-hours 5] [--weekly-days 7] [--out PATH] [--json]\n")
+    b.push_str("  broute quota [--instance ID:PROV:PATH]... [--instances PATH] [--instance-map PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--allow-model ID]... [--no-supersede] [--window-hours 5] [--weekly-days 7] [--cache PATH] [--no-cache] [--merge-quota FILE1,FILE2...] [--out PATH] [--json]\n")
     b.push_str("  broute watch [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--allow-model ID]... [--no-supersede] [--alerts-dir PATH] [--interval-ms 1000] [--once] [--max-cycles N] [--json]\n")
     b.push_str("  broute mcp [--stats PATH] [--alerts-dir PATH] [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH]\n")
     b.push_str("  broute --version | --help\n")
@@ -496,7 +496,14 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             }
         }
     } else if live_quota {
-        let qrep = run_quota_instances(clone_instances(insts), window_hours, weekly_days, policy_opt)
+        let qrep = run_quota_instances_cached(
+            clone_instances(insts),
+            window_hours,
+            weekly_days,
+            policy_opt,
+            default_quota_cache_path(),
+            local_hostname_label(),
+        )
         .Some(quota_snapshot_from_report(qrep))
     } else {
         .None
@@ -529,6 +536,9 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
     let no_supersede: bool = false
     let window_hours: u64 = 5u64
     let weekly_days: u64 = 7u64
+    let cache_path: str = ""
+    let no_cache: bool = false
+    let merge_files: Vec<str> = Vec.new<str>()
     let out_path: str = ""
     let as_json: bool = false
 
@@ -541,6 +551,17 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
             as_json = true
         } else if a == "--no-supersede" {
             no_supersede = true
+        } else if a == "--no-cache" {
+            no_cache = true
+        } else if take_opt_val(args, mut i, "--cache") is .Some(v) {
+            cache_path = v
+        } else if take_opt_val(args, mut i, "--merge-quota") is .Some(v) {
+            for part in v.split(",") {
+                let t = part.trim()
+                if t.len() > 0u64 {
+                    merge_files.push(expand_tilde(t))
+                }
+            }
         } else if take_opt_val(args, mut i, "--pin-model") is .Some(v) {
             pin_models.push(v)
         } else if take_opt_val(args, mut i, "--allow-model") is .Some(v) {
@@ -584,27 +605,55 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         i = i + 1u64
     }
 
-    let inst_map_opt: Option<Map<str, str>> = match load_opt_instance_map("quota", instance_map_path) {
-        .Some(m) => m,
-        .None => return 1u8,
+    let rep: QuotaReport = if merge_files.len() > 0u64 {
+        let merged_opt: Option<QuotaReport> = try {
+            .Some(load_and_merge_quota_files(merge_files)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+                write_stderr("broute quota: failed to load --merge-quota snapshot file(s)")
+                return 1u8
+            }
+        }
+        match merged_opt {
+            .Some(m) => m,
+            .None => return 1u8,
+        }
+    } else {
+        let inst_map_opt: Option<Map<str, str>> = match load_opt_instance_map("quota", instance_map_path) {
+            .Some(m) => m,
+            .None => return 1u8,
+        }
+        let insts: Vec<InstanceConfig> = match resolve_cli_instances(
+            "quota",
+            instances_file,
+            explicit_specs,
+            claude_dir,
+            codex_dir,
+            has_explicit_sources,
+        ) {
+            .Some(v) => annotate_instance_labels(v, inst_map_opt, true),
+            .None => return 1u8,
+        }
+        let policy_opt: Option<PolicyConfig> = match load_opt_policy("quota", policy_path) {
+            .Some(p) => apply_cli_policy_overrides(p, pin_models, allow_models, no_supersede),
+            .None => return 1u8,
+        }
+        let eff_cache: str = if no_cache {
+            ""
+        } else if cache_path.len() > 0u64 {
+            expand_tilde(cache_path)
+        } else {
+            default_quota_cache_path()
+        }
+        run_quota_instances_cached(
+            insts,
+            window_hours,
+            weekly_days,
+            policy_opt,
+            eff_cache,
+            local_hostname_label(),
+        )
     }
-    let insts: Vec<InstanceConfig> = match resolve_cli_instances(
-        "quota",
-        instances_file,
-        explicit_specs,
-        claude_dir,
-        codex_dir,
-        has_explicit_sources,
-    ) {
-        .Some(v) => annotate_instance_labels(v, inst_map_opt, true),
-        .None => return 1u8,
-    }
-    let policy_opt: Option<PolicyConfig> = match load_opt_policy("quota", policy_path) {
-        .Some(p) => apply_cli_policy_overrides(p, pin_models, allow_models, no_supersede),
-        .None => return 1u8,
-    }
-
-    let rep = run_quota_instances(insts, window_hours, weekly_days, policy_opt)
     let pretty: str = pretty_json(std.json.encode(rep))
 
     if out_path.len() > 0u64 {

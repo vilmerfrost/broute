@@ -1806,6 +1806,63 @@ pub fn collect_jsonl_files(
     collect_jsonl_files_instance(root, "", provider, cutoff_ns, mut out)
 }
 
+priv fn is_ascii_digits_slice(s: [u8], start: u64, len: u64) -> bool {
+    if start + len > s.len() { return false }
+    let i: u64 = 0u64
+    while i < len {
+        let b = s[start + i]
+        if b < 48u8 || b > 57u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+// Conservative date-shard pruning for YYYY / YYYY/MM / YYYY/MM/DD session trees (Codex, Muse).
+// Uses a >= 2-day buffer so timezone/clock skew can never falsely skip a file inside cutoff_ns.
+priv fn is_date_dir_before_cutoff(root: str, full: str, cutoff_ns: i64) -> bool {
+    if cutoff_ns <= 0i64 || full.len() <= root.len() { return false }
+    let fraw: [u8] = full
+    let rlen: u64 = root.len()
+    let start: u64 = if rlen > 0u64 && fraw[rlen - 1u64] == 47u8 {
+        rlen
+    } else if rlen < fraw.len() && fraw[rlen] == 47u8 {
+        rlen + 1u64
+    } else {
+        return false
+    }
+    let rel: [u8] = fraw[start..fraw.len()]
+    let n: u64 = rel.len()
+    let margin_ns: i64 = 2i64 * 86400i64 * 1000000000i64
+
+    if n == 4u64 && is_ascii_digits_slice(rel, 0u64, 4u64) {
+        let y = std.text.from_utf8_lossy(rel)
+        if parse_rfc3339_ns_bytes("${y}-12-31T23:59:59Z") is .Some(end_ns) {
+            return end_ns + margin_ns < cutoff_ns
+        }
+    } else if n == 7u64 && rel[4u64] == 47u8 && is_ascii_digits_slice(rel, 0u64, 4u64) && is_ascii_digits_slice(rel, 5u64, 2u64) {
+        let y = std.text.from_utf8_lossy(rel[0..4])
+        let m = std.text.from_utf8_lossy(rel[5..7])
+        // Use day 28 + 5-day buffer (>= end of any 31-day month + 2-day timezone margin).
+        if parse_rfc3339_ns_bytes("${y}-${m}-28T23:59:59Z") is .Some(base_ns) {
+            return base_ns + (5i64 * 86400i64 * 1000000000i64) < cutoff_ns
+        }
+    } else if n == 10u64
+        && rel[4u64] == 47u8
+        && rel[7u64] == 47u8
+        && is_ascii_digits_slice(rel, 0u64, 4u64)
+        && is_ascii_digits_slice(rel, 5u64, 2u64)
+        && is_ascii_digits_slice(rel, 8u64, 2u64)
+    {
+        let y = std.text.from_utf8_lossy(rel[0..4])
+        let m = std.text.from_utf8_lossy(rel[5..7])
+        let d = std.text.from_utf8_lossy(rel[8..10])
+        if parse_rfc3339_ns_bytes("${y}-${m}-${d}T23:59:59Z") is .Some(end_ns) {
+            return end_ns + margin_ns < cutoff_ns
+        }
+    }
+    false
+}
+
 pub fn collect_jsonl_files_instance(
     root: str,
     instance_id: str,
@@ -1827,35 +1884,129 @@ pub fn collect_jsonl_files_instance(
         } catch {
             std.sys.IoError { .. } => continue
         }
+        // For Claude/Muse session dirs: process .jsonl files first so dead session subdirs
+        // (whose sibling .jsonl is >24h older than cutoff_ns) can be skipped with 0 extra syscalls.
+        let skip_old_claude_dirs: Set<str> = Set.new<str>()
+        let old_cutoff: i64 = if cutoff_ns > 86400000000000i64 {
+            cutoff_ns - 86400000000000i64
+        } else {
+            0i64
+        }
+        let muse_dir_has_jsonl: bool = false
+        let muse_dir_has_recent_jsonl: bool = false
         for e in entries {
+            if !(e.kind is std.sys.FileKind.File) { continue }
+            if !e.name.ends_with(".jsonl") { continue }
+            // Avoid double-counting Antigravity transcript_full.jsonl alongside transcript.jsonl.
+            if (provider is Provider.Antigravity) && e.name == "transcript_full.jsonl" {
+                continue
+            }
+            // Skip non-session metadata logs in Muse directories.
+            if (provider is Provider.Muse) && (e.name == "serve-exit.jsonl" || e.name == "tui-history.jsonl") {
+                continue
+            }
+            if provider is Provider.Muse {
+                muse_dir_has_jsonl = true
+            }
             let full: str = std.path.join(dir, e.name)
-            if e.kind is std.sys.FileKind.Dir {
-                stack.push(move full)
-            } else if e.kind is std.sys.FileKind.File {
-                if !e.name.ends_with(".jsonl") { continue }
-                // Avoid double-counting Antigravity transcript_full.jsonl alongside transcript.jsonl.
-                if (provider is Provider.Antigravity) && e.name == "transcript_full.jsonl" {
+            let st_res = try {
+                std.sys.Fs.stat(full)?
+            } catch {
+                std.sys.IoError { .. } => continue
+            }
+            if cutoff_ns <= 0i64 || st_res.modified.ns == 0i64 || st_res.modified.ns >= cutoff_ns {
+                if provider is Provider.Muse {
+                    muse_dir_has_recent_jsonl = true
+                }
+                out.push(FileEntry {
+                    path: move full,
+                    instance_id: instance_id.clone(),
+                    provider: provider,
+                    mtime_ns: st_res.modified.ns,
+                    size: st_res.len,
+                })
+            } else if old_cutoff > 0i64 && st_res.modified.ns < old_cutoff {
+                if (provider is Provider.Claude) && e.name.len() > 6u64 {
+                    let raw_name: [u8] = e.name
+                    let stem = std.text.from_utf8_lossy(raw_name[0..raw_name.len() - 6u64])
+                    skip_old_claude_dirs.insert(move stem)
+                }
+            } else if provider is Provider.Muse {
+                muse_dir_has_recent_jsonl = true
+            }
+        }
+        let skip_old_muse_subagent: bool = (provider is Provider.Muse)
+            && old_cutoff > 0i64
+            && muse_dir_has_jsonl
+            && !muse_dir_has_recent_jsonl
+        for e in entries {
+            if !(e.kind is std.sys.FileKind.Dir) { continue }
+            let full: str = std.path.join(dir, e.name)
+            if provider is Provider.Antigravity {
+                if e.name == "chunks"
+                    || e.name == "steps"
+                    || e.name == "tasks"
+                    || e.name == "scratch"
+                    || e.name == "browser"
+                    || e.name == "media"
+                    || e.name == "artifacts"
+                {
                     continue
                 }
-                // Skip non-session metadata logs in Muse directories.
-                if (provider is Provider.Muse) && (e.name == "serve-exit.jsonl" || e.name == "tui-history.jsonl") {
+                if dir == root {
+                    let direct_log = std.path.join(std.path.join(std.path.join(full, ".system_generated"), "logs"), "transcript.jsonl")
+                    let direct_st: Option<std.sys.Stat> = try {
+                        .Some(std.sys.Fs.stat(direct_log)?)
+                    } catch {
+                        std.sys.IoError { .. } => .None
+                    }
+                    if direct_st is .Some(st_res) {
+                        if cutoff_ns <= 0i64 || st_res.modified.ns == 0i64 || st_res.modified.ns >= cutoff_ns {
+                            out.push(FileEntry {
+                                path: move direct_log,
+                                instance_id: instance_id.clone(),
+                                provider: provider,
+                                mtime_ns: st_res.modified.ns,
+                                size: st_res.len,
+                            })
+                        }
+                        continue
+                    }
+                    let sysgen_dir = std.path.join(full, ".system_generated")
+                    let has_sysgen: bool = try {
+                        std.sys.Fs.exists(sysgen_dir)?
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if has_sysgen {
+                        continue
+                    }
+                }
+            } else if provider is Provider.Claude {
+                if e.name == "tool-results"
+                    || e.name == "memory"
+                    || e.name == "file-history"
+                    || e.name == "todos"
+                    || skip_old_claude_dirs.contains(e.name)
+                {
                     continue
                 }
-                let st_res = try {
-                    std.sys.Fs.stat(full)?
-                } catch {
-                    std.sys.IoError { .. } => continue
+            } else if provider is Provider.Muse {
+                if e.name == "approval-review"
+                    || e.name == "tool-outputs"
+                    || e.name == ".spool"
+                    || e.name == "input-assets"
+                    || (skip_old_muse_subagent && e.name == "subagent")
+                    || is_date_dir_before_cutoff(root, full, cutoff_ns)
+                {
+                    continue
                 }
-                if cutoff_ns <= 0i64 || st_res.modified.ns == 0i64 || st_res.modified.ns >= cutoff_ns {
-                    out.push(FileEntry {
-                        path: move full,
-                        instance_id: instance_id.clone(),
-                        provider: provider,
-                        mtime_ns: st_res.modified.ns,
-                        size: st_res.len,
-                    })
+            } else if provider is Provider.Codex {
+                if is_date_dir_before_cutoff(root, full, cutoff_ns) {
+                    continue
                 }
             }
+            stack.push(move full)
         }
     }
 }

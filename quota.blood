@@ -33,6 +33,7 @@ priv struct FileQuotaState {
     pub role_tags: Vec<str>,
     pub primary_model: str,
     pub seen_msg_ids: Set<u64>,
+    pub recent_msg_ids: Vec<u64>,
     pub models_seen_5h: Set<str>,
     pub models_seen_7d: Set<str>,
     pub last_ts_ns: i64,
@@ -57,6 +58,7 @@ priv fn new_file_quota_state(
         role_tags: role_tags.clone(),
         primary_model: "",
         seen_msg_ids: Set.new<u64>(),
+        recent_msg_ids: Vec.new<u64>(),
         models_seen_5h: Set.new<str>(),
         models_seen_7d: Set.new<str>(),
         last_ts_ns: fallback_ts_ns,
@@ -68,6 +70,18 @@ priv fn new_file_quota_state(
         bytes_scanned: 0u64,
         malformed_lines: 0u64,
     }
+}
+
+priv fn record_seen_msg_id(mut fs: FileQuotaState, mh: u64) -> bool {
+    let inserted = fs.seen_msg_ids.insert(mh)
+    if inserted {
+        fs.recent_msg_ids.push(mh)
+        if fs.recent_msg_ids.len() > QUOTA_CACHE_RECENT_MSG_IDS_CAP * 2u64 {
+            let start = fs.recent_msg_ids.len() - QUOTA_CACHE_RECENT_MSG_IDS_CAP
+            fs.recent_msg_ids = fs.recent_msg_ids.slice(start, fs.recent_msg_ids.len())
+        }
+    }
+    inserted
 }
 
 priv fn new_model_quota_agg(
@@ -611,7 +625,7 @@ priv fn process_quota_line(
                     if msg.opt_str_raw("id")? is .Some(mid) {
                         if mid.len() > 0u64 {
                             let mh: u64 = fnv1a_bytes(mid)
-                            count_usage = fs.seen_msg_ids.insert(move mh)
+                            count_usage = record_seen_msg_id(mut fs, mh)
                         }
                     }
                     if count_usage {
@@ -912,31 +926,222 @@ priv fn hydrate_factory_quota_settings(
     }
 }
 
-priv fn scan_quota_file(
+priv fn restore_file_state_from_cache(
+    cached: CachedQuotaFile,
+    instance_id: str,
+    provider: Provider,
+    role_tags: Vec<str>,
+    fallback_ts: i64,
+) -> (FileQuotaState, Map<str, ModelQuotaAgg>) {
+    let eff_prov = if !(provider is Provider.Unknown) {
+        provider
+    } else {
+        parse_provider(cached.provider)
+    }
+    let fs = new_file_quota_state(
+        instance_id,
+        eff_prov,
+        role_tags,
+        if cached.last_ts_ns > 0i64 { cached.last_ts_ns } else { fallback_ts },
+    )
+    fs.primary_model = cached.primary_model.clone()
+    fs.codex_has_turn_records = cached.codex_has_turn_records
+    fs.codex_cum_in = cached.codex_cum_in
+    fs.codex_cum_out = cached.codex_cum_out
+    fs.codex_cum_ts_ns = cached.codex_cum_ts_ns
+    fs.saw_any_usage = cached.saw_any_usage
+    for mid in cached.recent_msg_ids {
+        let _ = record_seen_msg_id(mut fs, mid)
+    }
+    let local_agg: Map<str, ModelQuotaAgg> = Map.new<str, ModelQuotaAgg>()
+    for cm in cached.models {
+        if cm.seen_5h { fs.models_seen_5h.insert(cm.model.clone()) }
+        if cm.seen_7d { fs.models_seen_7d.insert(cm.model.clone()) }
+        let row = ModelQuotaAgg {
+            instance_id: instance_id.clone(),
+            model: cm.model.clone(),
+            provider: eff_prov,
+            role_tags: role_tags.clone(),
+            tokens_5h: cm.tokens_5h,
+            tokens_7d: cm.tokens_7d,
+            weighted_5h: cm.weighted_5h,
+            weighted_7d: cm.weighted_7d,
+            active_sessions_5h: 0u64,
+            sessions_7d: 0u64,
+            recent_429_5h: cm.recent_429_5h,
+            recent_429_cooldown: cm.recent_429_cooldown,
+            last_429_ns: cm.last_429_ns,
+            context_limit_hits: cm.context_limit_hits,
+            last_context_limit_ns: cm.last_context_limit_ns,
+            has_provider_used_pct: cm.has_provider_used_pct,
+            provider_used_pct: cm.provider_used_pct,
+            provider_used_ts_ns: cm.provider_used_ts_ns,
+        }
+        let k = quota_agg_key(instance_id, cm.model)
+        local_agg.insert(move k, move row)
+    }
+    (fs, local_agg)
+}
+
+priv fn build_cached_file_entry(
+    fe: FileEntry,
+    fs: FileQuotaState,
+    local_agg: Map<str, ModelQuotaAgg>,
+    byte_offset: u64,
+    cutoff_5h_ns: i64,
+) -> CachedQuotaFile {
+    let models: Vec<CachedFileModelStat> = Vec.new<CachedFileModelStat>()
+    local_agg.for_each(|_k: str, r: ModelQuotaAgg| {
+        models.push(CachedFileModelStat {
+            model: r.model.clone(),
+            tokens_5h: r.tokens_5h,
+            tokens_7d: r.tokens_7d,
+            weighted_5h: r.weighted_5h,
+            weighted_7d: r.weighted_7d,
+            seen_5h: fs.models_seen_5h.contains(r.model),
+            seen_7d: fs.models_seen_7d.contains(r.model),
+            recent_429_5h: r.recent_429_5h,
+            recent_429_cooldown: r.recent_429_cooldown,
+            last_429_ns: r.last_429_ns,
+            context_limit_hits: r.context_limit_hits,
+            last_context_limit_ns: r.last_context_limit_ns,
+            has_provider_used_pct: r.has_provider_used_pct,
+            provider_used_pct: r.provider_used_pct,
+            provider_used_ts_ns: r.provider_used_ts_ns,
+        })
+    })
+    let keep_recent_ids: bool = cutoff_5h_ns <= 0i64 || fe.mtime_ns == 0i64 || fe.mtime_ns >= cutoff_5h_ns
+    let tail_ids: Vec<u64> = if !keep_recent_ids {
+        Vec.new<u64>()
+    } else if fs.recent_msg_ids.len() > QUOTA_CACHE_RECENT_MSG_IDS_CAP {
+        let start = fs.recent_msg_ids.len() - QUOTA_CACHE_RECENT_MSG_IDS_CAP
+        fs.recent_msg_ids.slice(start, fs.recent_msg_ids.len())
+    } else {
+        fs.recent_msg_ids.clone()
+    }
+    CachedQuotaFile {
+        path: fe.path.clone(),
+        instance_id: fe.instance_id.clone(),
+        provider: provider_name(fs.provider),
+        mtime_sec: fe.mtime_ns / 1000000000i64,
+        size_bytes: fe.size,
+        byte_offset: byte_offset,
+        primary_model: fs.primary_model.clone(),
+        last_ts_ns: fs.last_ts_ns,
+        recent_msg_ids: tail_ids,
+        codex_has_turn_records: fs.codex_has_turn_records,
+        codex_cum_in: fs.codex_cum_in,
+        codex_cum_out: fs.codex_cum_out,
+        codex_cum_ts_ns: fs.codex_cum_ts_ns,
+        saw_any_usage: fs.saw_any_usage,
+        models: models,
+    }
+}
+
+priv fn merge_cached_file_into_agg(
+    entry: CachedQuotaFile,
+    instance_id: str,
+    provider: Provider,
+    role_tags: Vec<str>,
+    cooldown_cutoff_ns: i64,
+    mut agg: Map<str, ModelQuotaAgg>,
+) {
+    let eff_prov = if !(provider is Provider.Unknown) {
+        provider
+    } else {
+        parse_provider(entry.provider)
+    }
+    for cm in entry.models {
+        let row = ensure_model_agg(mut agg, instance_id, cm.model, eff_prov, role_tags)
+        row.tokens_5h = row.tokens_5h + cm.tokens_5h
+        row.tokens_7d = row.tokens_7d + cm.tokens_7d
+        row.weighted_5h = row.weighted_5h + cm.weighted_5h
+        row.weighted_7d = row.weighted_7d + cm.weighted_7d
+        if cm.seen_5h {
+            row.active_sessions_5h = row.active_sessions_5h + 1u64
+        }
+        if cm.seen_7d {
+            row.sessions_7d = row.sessions_7d + 1u64
+        }
+        row.recent_429_5h = row.recent_429_5h + cm.recent_429_5h
+        if cm.recent_429_cooldown > 0u64 && cm.last_429_ns >= cooldown_cutoff_ns {
+            row.recent_429_cooldown = row.recent_429_cooldown + cm.recent_429_cooldown
+        }
+        if cm.last_429_ns > row.last_429_ns {
+            row.last_429_ns = cm.last_429_ns
+        }
+        row.context_limit_hits = row.context_limit_hits + cm.context_limit_hits
+        if cm.last_context_limit_ns > row.last_context_limit_ns {
+            row.last_context_limit_ns = cm.last_context_limit_ns
+        }
+        if cm.has_provider_used_pct {
+            if !row.has_provider_used_pct || cm.provider_used_ts_ns >= row.provider_used_ts_ns {
+                row.has_provider_used_pct = true
+                row.provider_used_pct = cm.provider_used_pct
+                row.provider_used_ts_ns = cm.provider_used_ts_ns
+            }
+        }
+        let k = quota_agg_key(instance_id, cm.model)
+        agg.insert(move k, move row)
+    }
+}
+
+priv fn scan_quota_file_cached(
     fe: FileEntry,
     role_tags: Vec<str>,
     now_ns: i64,
     cutoff_5h_ns: i64,
     cutoff_7d_ns: i64,
     cooldown_cutoff_ns: i64,
+    resume_opt: Option<CachedQuotaFile>,
     mut buf: std.bytes.Bytes,
-    mut agg: Map<str, ModelQuotaAgg>,
-) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+) -> (CachedQuotaFile, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     buf.clear()
     let fallback_ts: i64 = if fe.mtime_ns > 0i64 { fe.mtime_ns } else { now_ns }
-    let fs = new_file_quota_state(fe.instance_id, fe.provider, role_tags, fallback_ts)
+
+    let start_offset: u64 = 0u64
+    let is_incremental: bool = false
+    let old_codex_cum_in: u64 = 0u64
+    let old_codex_cum_out: u64 = 0u64
+    let (fs, local_agg) = match resume_opt {
+        .Some(prev) => {
+            start_offset = prev.byte_offset
+            is_incremental = start_offset > 0u64
+            old_codex_cum_in = prev.codex_cum_in
+            old_codex_cum_out = prev.codex_cum_out
+            restore_file_state_from_cache(prev, fe.instance_id, fe.provider, role_tags, fallback_ts)
+        },
+        .None => (
+            new_file_quota_state(fe.instance_id, fe.provider, role_tags, fallback_ts),
+            Map.new<str, ModelQuotaAgg>(),
+        ),
+    }
+
     let fd = std.sys.Fs.open(fe.path, std.sys.OpenHow.Read)?
     let skipping_oversized: bool = false
+    let read_cursor: u64 = start_offset
+    let complete_offset: u64 = start_offset
 
     loop {
         let n: u64 = try {
-            std.sys.Fs.read_some_max(fd, mut buf, STREAM_BUF_CAP)?
+            if is_incremental {
+                let rem: u64 = if fe.size > read_cursor { fe.size - read_cursor } else { 0u64 }
+                if rem == 0u64 {
+                    0u64
+                } else {
+                    let want = std.num.min(rem, STREAM_BUF_CAP)
+                    std.sys.Fs.read_at(fd, read_cursor, want, mut buf)?
+                }
+            } else {
+                std.sys.Fs.read_some_max(fd, mut buf, STREAM_BUF_CAP)?
+            }
         } catch {
             e => {
                 std.sys.Fs.close_quiet(move fd)
                 fail e
             }
         }
+        read_cursor = read_cursor + n
         fs.bytes_scanned = fs.bytes_scanned + n
 
         let pos: u64 = 0u64
@@ -951,7 +1156,7 @@ priv fn scan_quota_file(
                 if end > pos {
                     process_quota_line(
                         mut fs,
-                        mut agg,
+                        mut local_agg,
                         buf.view_of()[pos..end],
                         cutoff_5h_ns,
                         cutoff_7d_ns,
@@ -963,14 +1168,17 @@ priv fn scan_quota_file(
         }
 
         if pos > 0u64 {
+            complete_offset = complete_offset + pos
             buf.consume(pos)
         }
 
         if buf.len() >= STREAM_BUF_CAP {
             if skipping_oversized {
+                complete_offset = complete_offset + buf.len()
                 buf.clear()
             } else if should_skip_line_fast(buf.view_of()) || buf.len() >= MAX_LINE_BYTES {
                 skipping_oversized = true
+                complete_offset = complete_offset + buf.len()
                 buf.clear()
             }
         }
@@ -982,7 +1190,7 @@ priv fn scan_quota_file(
                 if end > 0u64 {
                     process_quota_line(
                         mut fs,
-                        mut agg,
+                        mut local_agg,
                         buf.view_of()[0..end],
                         cutoff_5h_ns,
                         cutoff_7d_ns,
@@ -996,40 +1204,40 @@ priv fn scan_quota_file(
 
     std.sys.Fs.close_quiet(move fd)
 
-    // Codex fallback: if no per-turn token_usage_record rows were seen, attribute cumulative token_count.
-    if !fs.codex_has_turn_records && fs.primary_model.len() > 0u64 && (fs.codex_cum_in > 0u64 || fs.codex_cum_out > 0u64) {
-        let raw_total: u64 = fs.codex_cum_in + fs.codex_cum_out
-        let weighted: u64 = (fs.codex_cum_in / 4u64) + (fs.codex_cum_out * 5u64)
-        add_usage_to_agg(
-            mut agg,
-            mut fs,
-            fs.primary_model.clone(),
-            raw_total,
-            weighted,
-            fs.codex_cum_ts_ns,
-            cutoff_5h_ns,
-            cutoff_7d_ns,
-        )
+    // Codex fallback: if no per-turn token_usage_record rows were seen, attribute cumulative token_count
+    // (or only the delta since cached cumulative totals on incremental tail scans!).
+    if !fs.codex_has_turn_records && fs.primary_model.len() > 0u64 {
+        let delta_in: u64 = if is_incremental {
+            if fs.codex_cum_in > old_codex_cum_in { fs.codex_cum_in - old_codex_cum_in } else { 0u64 }
+        } else {
+            fs.codex_cum_in
+        }
+        let delta_out: u64 = if is_incremental {
+            if fs.codex_cum_out > old_codex_cum_out { fs.codex_cum_out - old_codex_cum_out } else { 0u64 }
+        } else {
+            fs.codex_cum_out
+        }
+        if delta_in > 0u64 || delta_out > 0u64 {
+            let raw_total: u64 = delta_in + delta_out
+            let weighted: u64 = (delta_in / 4u64) + (delta_out * 5u64)
+            add_usage_to_agg(
+                mut local_agg,
+                mut fs,
+                fs.primary_model.clone(),
+                raw_total,
+                weighted,
+                fs.codex_cum_ts_ns,
+                cutoff_5h_ns,
+                cutoff_7d_ns,
+            )
+        }
     }
 
     // Factory Droid fallback: hydrate from sibling .settings.json if JSONL carried no usage rows.
-    hydrate_factory_quota_settings(fe.path, mut fs, mut agg, cutoff_5h_ns, cutoff_7d_ns)
+    hydrate_factory_quota_settings(fe.path, mut fs, mut local_agg, cutoff_5h_ns, cutoff_7d_ns)
 
-    // Credit distinct session counts per (instance_id, model) for 5h and 7d windows.
-    for m5 in fs.models_seen_5h.items_view() {
-        let row = ensure_model_agg(mut agg, fs.instance_id, m5, fs.provider, fs.role_tags)
-        row.active_sessions_5h = row.active_sessions_5h + 1u64
-        let k = quota_agg_key(fs.instance_id, m5)
-        agg.insert(move k, move row)
-    }
-    for m7 in fs.models_seen_7d.items_view() {
-        let row = ensure_model_agg(mut agg, fs.instance_id, m7, fs.provider, fs.role_tags)
-        row.sessions_7d = row.sessions_7d + 1u64
-        let k = quota_agg_key(fs.instance_id, m7)
-        agg.insert(move k, move row)
-    }
-
-    fs.bytes_scanned
+    let entry = build_cached_file_entry(fe, fs, local_agg, complete_offset, cutoff_5h_ns)
+    (entry, fs.bytes_scanned)
 }
 
 priv fn model_soft_caps(model: str) -> (f64, f64) {
@@ -1095,11 +1303,13 @@ priv fn compute_quota_entry(r: ModelQuotaAgg) -> QuotaEntry {
     }
 }
 
-pub fn run_quota_instances(
+pub fn run_quota_instances_cached(
     instances: Vec<InstanceConfig>,
     window_hours: u64,
     weekly_days: u64,
     policy_opt: Option<PolicyConfig>,
+    cache_path: str,
+    host_label: str,
 ) -> QuotaReport needs { std.sys.Fs, std.sys.Clock } {
     let timer = std.time.Timer.start()
     let now_ns: i64 = std.time.wall_ns()
@@ -1137,34 +1347,90 @@ pub fn run_quota_instances(
         collect_jsonl_files_instance(inst.dir, inst.id, parse_provider(inst.provider), file_cutoff_ns, mut files)
     }
 
+    let cache_enabled: bool = cache_path.len() > 0u64
+    let cached_map: Map<str, CachedQuotaFile> = if cache_enabled {
+        load_quota_cache(cache_path, window_hours, weekly_days)
+    } else {
+        Map.new<str, CachedQuotaFile>()
+    }
+    let initial_cache_count: u64 = cached_map.len()
+    let next_cache_entries: Vec<CachedQuotaFile> = Vec.new<CachedQuotaFile>()
+    let cache_dirty: bool = false
+
     let buf = std.bytes.Bytes.with_capacity(STREAM_BUF_CAP)
     let agg: Map<str, ModelQuotaAgg> = Map.new<str, ModelQuotaAgg>()
     let files_scanned: u64 = 0u64
     let bytes_scanned: u64 = 0u64
+    let cache_hits: u64 = 0u64
+    let cache_incremental: u64 = 0u64
+    let cache_misses: u64 = 0u64
 
     for fe in files {
         let rtags: Vec<str> = match tags_by_inst.lookup(fe.instance_id) {
             .Some(tv) => tv,
             .None => Vec.new<str>(),
         }
-        let scanned_opt: Option<u64> = try {
-            .Some(scan_quota_file(
-                fe,
-                rtags,
-                now_ns,
-                cutoff_5h_ns,
-                cutoff_7d_ns,
-                cooldown_cutoff_ns,
-                mut buf,
-                mut agg,
-            )?)
-        } catch {
-            std.sys.IoError { .. } => .None
+        let cur_mtime_sec: i64 = fe.mtime_ns / 1000000000i64
+        let cached_opt: Option<CachedQuotaFile> = if cache_enabled {
+            cached_map.remove(fe.path)
+        } else {
+            .None
         }
-        if scanned_opt is .Some(b) {
-            files_scanned = files_scanned + 1u64
-            bytes_scanned = bytes_scanned + b
+
+        let reuse_exact: bool = false
+        let resume_entry: Option<CachedQuotaFile> = .None
+        if cached_opt is .Some(prev) {
+            let stale_5h = cutoff_5h_ns > 0i64 && fe.mtime_ns > 0i64 && fe.mtime_ns < cutoff_5h_ns && cached_file_has_5h_activity(prev)
+            if !stale_5h && prev.mtime_sec == cur_mtime_sec && prev.size_bytes == fe.size {
+                reuse_exact = true
+                merge_cached_file_into_agg(prev, fe.instance_id, fe.provider, rtags, cooldown_cutoff_ns, mut agg)
+                next_cache_entries.push(move prev)
+                files_scanned = files_scanned + 1u64
+                cache_hits = cache_hits + 1u64
+            } else if !stale_5h
+                && fe.size > prev.byte_offset
+                && prev.byte_offset > 0u64
+                && prev.byte_offset == prev.size_bytes
+            {
+                resume_entry = .Some(move prev)
+            }
         }
+
+        if !reuse_exact {
+            let was_inc = resume_entry.is_some()
+            let scanned_opt: Option<(CachedQuotaFile, u64)> = try {
+                .Some(scan_quota_file_cached(
+                    fe,
+                    rtags,
+                    now_ns,
+                    cutoff_5h_ns,
+                    cutoff_7d_ns,
+                    cooldown_cutoff_ns,
+                    resume_entry,
+                    mut buf,
+                )?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if scanned_opt is .Some((entry, b)) {
+                merge_cached_file_into_agg(entry, fe.instance_id, fe.provider, rtags, cooldown_cutoff_ns, mut agg)
+                if cache_enabled {
+                    next_cache_entries.push(move entry)
+                    cache_dirty = true
+                }
+                files_scanned = files_scanned + 1u64
+                bytes_scanned = bytes_scanned + b
+                if was_inc {
+                    cache_incremental = cache_incremental + 1u64
+                } else {
+                    cache_misses = cache_misses + 1u64
+                }
+            }
+        }
+    }
+
+    if cache_enabled && (cache_dirty || next_cache_entries.len() != initial_cache_count) {
+        save_quota_cache_quiet(cache_path, window_hours, weekly_days, now_ns, move next_cache_entries)
     }
 
     let observed_models: Vec<str> = Vec.new<str>()
@@ -1187,6 +1453,12 @@ pub fn run_quota_instances(
             if label_by_inst.lookup(entry.instance_id) is .Some(lbl) {
                 entry.provider_instance_id = lbl
             }
+            if host_label.len() > 0u64 {
+                entry.host = host_label.clone()
+                let hs: Vec<str> = Vec.new<str>()
+                hs.push(host_label.clone())
+                entry.hosts = hs
+            }
             entries.push(move entry)
         }
     })
@@ -1204,18 +1476,43 @@ pub fn run_quota_instances(
         std.bytes.cmp(a.model, b.model)
     })
 
+    let (tot5, tot7, s5, s7, r429, ctx) = compute_report_totals(entries)
     let elapsed_ms: f64 = round2(timer.elapsed_ns().to_f64() / 1000000.0)
+    let srcs: Vec<str> = Vec.new<str>()
+    if host_label.len() > 0u64 {
+        srcs.push(host_label.clone())
+    }
     QuotaReport {
         version: VERSION,
+        host: host_label.clone(),
+        sources: srcs,
         window_hours: window_hours,
         weekly_days: weekly_days,
         generated_at: format_ns_rfc3339(now_ns),
         files_scanned: files_scanned,
         bytes_scanned: bytes_scanned,
+        cache_hits: cache_hits,
+        cache_incremental: cache_incremental,
+        cache_misses: cache_misses,
+        total_tokens_5h: tot5,
+        total_tokens_7d: tot7,
+        total_active_sessions_5h: s5,
+        total_sessions_7d: s7,
+        total_recent_429: r429,
+        total_context_limit_hits: ctx,
         elapsed_ms: elapsed_ms,
         entries: entries,
         superseded_filtered: superseded_filtered,
     }
+}
+
+pub fn run_quota_instances(
+    instances: Vec<InstanceConfig>,
+    window_hours: u64,
+    weekly_days: u64,
+    policy_opt: Option<PolicyConfig>,
+) -> QuotaReport needs { std.sys.Fs, std.sys.Clock } {
+    run_quota_instances_cached(instances, window_hours, weekly_days, policy_opt, "", "")
 }
 
 pub fn quota_snapshot_from_report(rep: QuotaReport) -> QuotaSnapshot {
@@ -1273,6 +1570,19 @@ pub fn format_quota_table(rep: QuotaReport) -> str {
     out.push_str(" MB) in ")
     out.push_str(fmt_fixed1(rep.elapsed_ms))
     out.push_str(" ms")
+    if rep.cache_hits > 0u64 || rep.cache_incremental > 0u64 {
+        out.push_str(" | cache: ")
+        out.push_u64(rep.cache_hits)
+        out.push_str(" hit, ")
+        out.push_u64(rep.cache_incremental)
+        out.push_str(" inc, ")
+        out.push_u64(rep.cache_misses)
+        out.push_str(" miss")
+    }
+    if rep.sources.len() > 1u64 {
+        out.push_str(" | hosts: ")
+        out.push_str(std.text.join(rep.sources, ", "))
+    }
     if rep.superseded_filtered.len() > 0u64 {
         out.push_str(" | filtered superseded: ")
         out.push_u64(rep.superseded_filtered.len())
@@ -1291,7 +1601,17 @@ pub fn format_quota_table(rep: QuotaReport) -> str {
     } else {
         false
     }
+    let has_hosts: bool = rep.sources.len() > 1u64 || for e in rep.entries {
+        if e.host.len() > 0u64 {
+            break true
+        }
+    } else {
+        false
+    }
 
+    if has_hosts {
+        out.push_str(pad_right("HOST", 18u64))
+    }
     out.push_str(pad_right("INSTANCE", 18u64))
     if has_t3_labels {
         out.push_str(pad_right("T3_INSTANCE", 24u64))
@@ -1308,6 +1628,10 @@ pub fn format_quota_table(rep: QuotaReport) -> str {
     out.push_byte(10u8)
 
     for e in rep.entries {
+        if has_hosts {
+            let h_disp: str = if e.host.len() > 0u64 { e.host.clone() } else { "-" }
+            out.push_str(pad_right(h_disp, 18u64))
+        }
         let inst_disp: str = if e.instance_id.len() > 0u64 { e.instance_id.clone() } else { e.provider.clone() }
         out.push_str(pad_right(inst_disp, 18u64))
         if has_t3_labels {
@@ -1323,6 +1647,20 @@ pub fn format_quota_table(rep: QuotaReport) -> str {
         out.push_str(pad_left(std.text.show(e.active_sessions_5h), 8u64))
         out.push_str(pad_left(std.text.show(e.recent_429), 6u64))
         out.push_str(pad_left(std.text.show(e.context_limit_hits), 6u64))
+        out.push_byte(10u8)
+    }
+
+    if rep.sources.len() > 1u64 || rep.entries.len() > 1u64 {
+        out.push_str("\ntotals: 5h=")
+        out.push_str(fmt_compact_tokens(rep.total_tokens_5h))
+        out.push_str(" | 7d=")
+        out.push_str(fmt_compact_tokens(rep.total_tokens_7d))
+        out.push_str(" | sess_5h=")
+        out.push_u64(rep.total_active_sessions_5h)
+        out.push_str(" | 429s=")
+        out.push_u64(rep.total_recent_429)
+        out.push_str(" | ctx=")
+        out.push_u64(rep.total_context_limit_hits)
         out.push_byte(10u8)
     }
 
