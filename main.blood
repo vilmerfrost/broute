@@ -18,10 +18,11 @@ priv fn usage_text() -> str {
     b.push_str("  broute learn [--t3-db PATH | --no-t3] [--outcomes-jsonl PATH|-] [--cache PATH] [--matrix PATH] [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--exclude-model PATTERN]... [--allow-model ID]... [--no-supersede] [--days N] [--limit N] [--out PATH] [--json]\n")
     b.push_str("  broute spin-check [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--allow-model ID]... [--no-supersede] [--hours N] [--session PATH] [--json]\n")
     b.push_str("  broute pick [--usage-snapshot PATH] [--role ROLE] [--lang LANG] [--effort LEVEL] [--session PATH] [--matrix PATH] [--stats PATH] [--task \"...\"] [--files f1,f2] [--tag TAG] [--quota-json PATH] [--live-quota] [--no-quota-cache] [--no-auto-learn] [--outcomes PATH] [--verbose | --candidates] [--instance ID:PROV:PATH]... [--instances PATH] [--instance-map PATH] [--policy PATH] [--pin-model ID]... [--exclude-model PATTERN]... [--allow-model ID]... [--no-supersede] [--json]\n")
-    b.push_str("  broute quota [--usage-snapshot PATH] [--instance ID:PROV:PATH]... [--instances PATH] [--instance-map PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--exclude-model PATTERN]... [--allow-model ID]... [--no-supersede] [--window-hours 5] [--weekly-days 7] [--cache PATH] [--no-cache] [--merge-quota FILE1,FILE2...] [--remote HOST]... [--include-excluded] [--out PATH] [--json]\n")
+    b.push_str("  broute quota [--live] [--usage-snapshot PATH] [--instance ID:PROV:PATH]... [--instances PATH] [--instance-map PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--exclude-model PATTERN]... [--allow-model ID]... [--no-supersede] [--window-hours 5] [--weekly-days 7] [--cache PATH] [--no-cache] [--merge-quota FILE1,FILE2...] [--remote HOST]... [--include-excluded] [--out PATH] [--json]\n")
     b.push_str("  broute status [--usage-snapshot PATH] [quota options]\n")
+    b.push_str("  --live collects a private schema 1 snapshot at --out PATH or ~/.cache/broute/usage-snapshot.json. Picks only read it.\n")
     b.push_str("  Usage file precedence: --usage-snapshot, BROUTE_USAGE_SNAPSHOT, policy usage_snapshot_path, ~/.cache/broute/usage-snapshot.json\n")
-    b.push_str("  broute watch [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--exclude-model PATTERN]... [--allow-model ID]... [--no-supersede] [--alerts-dir PATH] [--interval-ms 1000] [--once] [--max-cycles N] [--json]\n")
+    b.push_str("  broute watch [--live [--out PATH]] [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--exclude-model PATTERN]... [--allow-model ID]... [--no-supersede] [--alerts-dir PATH] [--interval-ms 1000] [--once] [--max-cycles N] [--json]\n")
     b.push_str("  broute mcp [--matrix PATH] [--stats PATH] [--alerts-dir PATH] [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH]\n")
     b.push_str("  broute --version | --help\n")
     bytes_to_str(b)
@@ -642,7 +643,8 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std
     write_stdout(format_pick_result(res))
 }
 
-priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let live = false
     let usage_path = ""
     let claude_dir: str = ""
     let codex_dir: str = ""
@@ -672,6 +674,8 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Process
             return write_stdout(usage_text())
         } else if take_opt_val(args, mut i, "--usage-snapshot") is .Some(v) {
             usage_path = v
+        } else if a == "--live" {
+            live = true
         } else if a == "--json" {
             as_json = true
         } else if a == "--no-supersede" {
@@ -741,6 +745,10 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Process
         .Some(p) => apply_exclusions(apply_cli_policy_overrides(p, pin_models, allow_models, no_supersede), exclusions),
         .None => return 1u8,
     }
+    if live && (!merge_files.is_empty() || !remotes.is_empty() || usage_path != "") {
+        write_stderr("broute quota: use --live separately from --remote, --merge-quota and --usage-snapshot")
+        return 2u8
+    }
     let rep: QuotaReport = if merge_files.len() > 0u64 && remotes.len() == 0u64 {
         let merged_opt: Option<QuotaReport> = try {
             .Some(load_and_merge_quota_files(merge_files)?)
@@ -769,6 +777,16 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Process
         ) {
             .Some(v) => annotate_instance_labels(v, inst_map_opt, !has_explicit_sources),
             .None => return 1u8,
+        }
+        if live {
+            let report = try { refresh_live(insts, policy_opt, out_path)? } catch {
+                std.sys.IoError { .. } => {
+                    write_stderr("broute quota: could not write private usage snapshot")
+                    return 1u8
+                }
+            }
+            if as_json { return write_stdout("${std.json.encode(report)}\n") }
+            return write_stdout(live_text(report))
         }
         let eff_cache: str = if no_cache {
             ""
@@ -835,7 +853,9 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Process
     write_stdout(format_quota_table(rep))
 }
 
-priv fn cmd_watch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn cmd_watch(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let live = false
+    let out_path = ""
     let claude_dir: str = ""
     let codex_dir: str = ""
     let instances_file: str = ""
@@ -859,6 +879,10 @@ priv fn cmd_watch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
             return write_stdout(usage_text())
         } else if a == "--once" {
             once = true
+        } else if a == "--live" {
+            live = true
+        } else if take_opt_val(args, mut i, "--out") is .Some(v) {
+            out_path = v
         } else if a == "--json" {
             as_json = true
         } else if a == "--no-supersede" {
@@ -917,12 +941,24 @@ priv fn cmd_watch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         .Some(v) => v,
         .None => return 1u8,
     }
-    let policy_opt: Option<PolicyConfig> = match load_opt_policy("watch", policy_path) {
+    if !live && out_path != "" {
+        write_stderr("broute watch: --out requires --live")
+        return 2u8
+    }
+    let policy_opt: Option<PolicyConfig> = match load_opt_policy(if live { "quota" } else { "watch" }, policy_path) {
         .Some(p) => apply_exclusions(apply_cli_policy_overrides(p, pin_models, allow_models, no_supersede), exclusions),
         .None => return 1u8,
     }
 
-    let rep = run_watch_instances(insts, alerts_dir, policy_opt, interval_ms, once, max_cycles)
+    let rep = try {
+        let fleet: Option<Vec<InstanceConfig>> = if live {
+            .Some(annotate_instance_labels(insts, .None, !has_explicit_sources))
+        } else { .None }
+        run_watch_instances(insts, alerts_dir, policy_opt, interval_ms, once, max_cycles, fleet, out_path)?
+    } catch { std.sys.IoError { .. } => {
+        write_stderr("broute watch: could not write private usage snapshot")
+        return 1u8
+    } }
     if as_json {
         let pretty: str = pretty_json(std.json.encode(rep))
         return write_stdout("${pretty}\n")
@@ -1021,7 +1057,7 @@ priv fn cmd_matrix(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
     }
 }
 
-pub fn dispatch_cli(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub fn dispatch_cli(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if args.len() == 0u64 {
         return write_stdout(usage_text())
     }
@@ -1064,7 +1100,7 @@ pub fn main() -> u8 {
 }
 
 test "version_nonempty" {
-    assert(version() == "1.2.1")
+    assert(version() == "1.3.0")
 }
 
 @derive(std.Json)

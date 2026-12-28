@@ -1,0 +1,85 @@
+namespace broute
+
+@derive(std.Eq, std.Json)
+pub struct QuotaEndpoint {
+    pub id: str = "",
+    pub provider: str = "",
+    pub url: str = "",
+}
+
+priv struct LocalRequest {
+    address: std.sys.SocketAddr,
+    request: str,
+}
+
+// Build the socket address ourselves. No resolver, proxy, redirects or URL
+// re-interpretation by a second parser. Send only an origin-form GET.
+priv fn local_request(url: str) -> Option<LocalRequest> {
+    if !url.starts_with("http://") || url.len() > 4096u64 { return .None }
+    for c in url.chars() {
+        if c < 33 || c > 126 || c == 92 || c == 35 { return .None }
+    }
+    let end = try { url.find_from("/", 7u64)? } catch { std.NotFound { .. } => url.len() }
+    let authority = url[7u64..end]
+    let start = if authority.starts_with("localhost:") || authority.starts_with("127.0.0.1:") {
+        10u64
+    } else if authority.starts_with("[::1]:") { 6u64 } else { return .None }
+    let digits = authority[start..authority.len()]
+    for c in digits.chars() { if c < 48 || c > 57 { return .None } }
+    let port = try { std.num.parse_u64(digits)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if port == 0u64 || port > 65535u64 { return .None }
+    let address: std.sys.SocketAddr = if start == 6u64 {
+        .V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: port.to_u16() }
+    } else {
+        .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port.to_u16() }
+    }
+    let path = if end == url.len() { "/" } else { url[end..url.len()].clone() }
+    if path.starts_with("//") { return .None }
+    .Some(LocalRequest { address: address,
+        request: "GET $path HTTP/1.0\r\nHost: $authority\r\nConnection: close\r\nAccept: application/json\r\n\r\n" })
+}
+
+priv fn local_body(response: str) -> str {
+    if !response.starts_with("HTTP/1.1 200 ") && !response.starts_with("HTTP/1.0 200 ") { return "" }
+    let split = try { response.find("\r\n\r\n")? } catch { std.NotFound { .. } => return "" }
+    response[split + 4u64..response.len()].clone()
+}
+
+priv fn fetch_local(req: LocalRequest) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let timer = std.time.Timer.start()
+    let fd = std.sys.Net.connect(req.address, .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Net.send(fd, req.request)?
+    let response = std.bytes.Bytes.new()
+    while timer.elapsed_ns() < 2000000000u64 && response.len() < 1048576u64 {
+        let n = try { std.sys.Net.recv_upto(fd, mut response, 16384u64)? } catch {
+            e => {
+                if e.kind is .WouldBlock {
+                    std.time.sleep(std.time.millis(5))
+                    continue
+                }
+                fail e
+            }
+        }
+        if n == 0u64 {
+            return try { local_body(response.to_str()?) } catch { std.Malformed { .. } => return "" }
+        }
+    }
+    ""
+}
+
+priv fn parse_endpoint(body: str, mut account: UsageAccount) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    if root.field("version")?.as_u64()? != 1u64 { return }
+    let accounts = root.field("accounts")?
+    while accounts.next_elem()? is .Some(item) {
+        let windows = item.field("windows")?
+        while windows.next_elem()? is .Some(w) {
+            let kind = w.str_or("kind", "")?
+            if kind != "weekly" && kind != "session" { continue }
+            add_window(mut account, if kind == "weekly" { "week" } else { "session" },
+                w.field("usedPercent")?.as_f64()?, w.opt_str("resetsAt")?, .None, .None)
+        }
+    }
+}

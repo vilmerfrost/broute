@@ -9,7 +9,7 @@ namespace broute
 // 5. End-to-end broute mcp returning instance_id + model + superseded_filtered, honoring tag, explicit_model, and BROUTE_OFF=1
 
 test "supersession_never_picks_or_suggests_older_versions_even_at_100pct_vs_1pct" {
-    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         let now_ns: i64 = std.time.wall_ns()
         let t_10m = ts_ago(now_ns, 600i64)
 
@@ -126,7 +126,7 @@ test "supersession_never_picks_or_suggests_older_versions_even_at_100pct_vs_1pct
 }
 
 test "multi_account_same_flagship_account_shift_first" {
-    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         let now_ns: i64 = std.time.wall_ns()
         let t_3m = ts_ago(now_ns, 180i64)
         let t_1h = ts_ago(now_ns, 3600i64)
@@ -202,7 +202,7 @@ test "multi_account_same_flagship_account_shift_first" {
 }
 
 test "custom_instances_antigravity_fenced_factory_droid_muse_and_incremental_watch" {
-    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         let now_ns: i64 = std.time.wall_ns()
         let t_5m = ts_ago(now_ns, 300i64)
         let now_us: i64 = now_ns / 1000i64
@@ -356,7 +356,7 @@ test "zero_config_auto_discovery_anonymizes_multi_account_dirs" {
 }
 
 test "mcp_slice2_instance_id_supersession_tag_explicit_and_broute_off" {
-    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         let now_ns: i64 = std.time.wall_ns()
         let t_2m = ts_ago(now_ns, 120i64)
 
@@ -438,7 +438,7 @@ test "mcp_slice2_instance_id_supersession_tag_explicit_and_broute_off" {
 }
 
 test "pinned_fallback_model_never_superseded_by_newer_minor_in_logs" {
-    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         let now_ns: i64 = std.time.wall_ns()
         let t_5m = ts_ago(now_ns, 300i64)
 
@@ -530,7 +530,7 @@ test "antigravity_call_mcp_tool_spin_grouping_by_server_and_tool" {
 }
 
 test "quota_instance_label_mapping_explicit_and_t3_settings" {
-    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         let now_ns: i64 = std.time.wall_ns()
         let t_4m = ts_ago(now_ns, 240i64)
 

@@ -368,7 +368,9 @@ pub fn run_watch_instances(
     interval_ms: u64,
     once: bool,
     max_cycles: u64,
-) -> WatchReport needs { std.sys.Fs, std.sys.Clock } {
+    live_instances: Option<Vec<InstanceConfig>>,
+    out: str,
+) -> WatchReport needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let total_timer = std.time.Timer.start()
     let watcher = new_watch_state_instances(instances, alerts_dir, policy_opt, DEFAULT_WATCH_WINDOW_SECS)
     let limit: u64 = if once { 1u64 } else { max_cycles }
@@ -378,6 +380,9 @@ pub fn run_watch_instances(
     let sleep_ms: i64 = if interval_ms == 0u64 { 100i64 } else { interval_ms.to_i64() }
 
     loop {
+        if live_instances is .Some(fleet) {
+            refresh_live(fleet, policy_opt, out)?
+        }
         let cyc = run_watch_cycle(mut watcher)
         cycles_run = cycles_run + 1u64
         total_bytes_read = total_bytes_read + cyc.bytes_read

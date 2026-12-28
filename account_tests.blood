@@ -65,7 +65,7 @@ test "account quota effort aliases and cached sliding burn expire without reread
 }
 
 test "account quota exclusions apply to picks learning and watch fallbacks" {
-    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
         let ts = ts_ago(std.time.wall_ns(), 60i64)
         write_fixture("/logs/a.jsonl", usage_line("claude-opus-5-6", 300u64, ts))?
         write_fixture("/logs/b.jsonl", usage_line("claude-fable-demo", 300u64, ts))?
@@ -94,7 +94,7 @@ test "account quota exclusions apply to picks learning and watch fallbacks" {
 }
 
 test "account quota native T3 custom root cached pick and explicit precedence" {
-    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
         std.sys.Env.Test.set("HOME", "/fixture")
         write_fixture("/fixture/.t3/userdata/settings.json", r#"{"providerInstances":{"claudeAgent":{"driver":"claudeAgent","config":{"homePath":"/profiles/writer"}}}}"#)?
         std.sys.Fs.make_dir_all("/fixture/.t3/userdata/providers/codex/metadata")?
@@ -137,7 +137,7 @@ priv layer MockBssh: std.sys.Process {
 }
 
 test "account quota remote joins local once and tolerates timeout and invalid JSON" {
-    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, MockBssh } {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, MockBssh } {
         std.sys.Env.Test.set("BROUTE_BSSH_BIN", "/mock/bssh")
         let ts = ts_ago(std.time.wall_ns(), 60i64)
         let log = usage_line("claude-opus-5-6", 300u64, ts)

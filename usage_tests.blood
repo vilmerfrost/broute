@@ -118,7 +118,7 @@ test "usage pool totals cover fenced and custom profiles without joining separat
 }
 
 test "usage CLI discovery precedence, policy pooling, status alias and compact picks" {
-    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1700000000000000000i64 })
         std.sys.Env.Test.set("HOME", "/fixture")
         write_fixture("/fixture/.cache/broute/usage-snapshot.json", usage_fixture())?

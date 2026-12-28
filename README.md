@@ -3,7 +3,7 @@
   <img src="logo/wordmark-light.svg" alt="broute" height="56">
 </picture>
 
-broute 1.2.1 recommends a model, account and effort for a task. It runs locally and only gives advice. Cost, subscription spend, estimated quota and historical rate limits have zero weight in the model score.
+broute 1.3.0 recommends a model, account and effort for a task. It runs locally and only gives advice. Cost, subscription spend, estimated quota and historical rate limits have zero weight in the model score.
 
 ## Pick a model
 
@@ -103,9 +103,40 @@ A model with a recorded review decline cannot be the sole reviewer for a protect
 ./broute quota --exclude-model 'example-*' --exclude-model other-model
 ```
 
+### Collect live quota
+
+```sh
+./broute quota --live --json
+./broute watch --live --interval-ms 60000
+./broute quota --live --out ./usage.json
+./broute pick --usage-snapshot ./usage.json --role worker --lang python --json
+```
+
+`quota --live` writes a schema 1 snapshot to `~/.cache/broute/usage-snapshot.json`. Use `--out PATH` to replace that destination for either live command. The terminal report shows account headroom, source and reset time. JSON includes each window and a `probes` list with the result for each source and account. Use ordinary `quota` for model token counts, host merges and local estimates. Keep `--remote`, `--merge-quota` and `--usage-snapshot` separate from `--live`.
+
+`watch --live` refreshes once per cycle before checking for spin. It waits the interval after each cycle. Add `--once` for one refresh. Neither command needs Python or an orchestrator. Picks read the file locally and never run these probes. The separate `pick --live-quota` flag scans local transcripts.
+
+| Source | Reading |
+| --- | --- |
+| Codex | The newest valid session event in recent JSONL tails supplies primary and secondary windows. A fresher Vitals reading wins for matching 100 and 200 plans. |
+| Vitals | `vitals limits --json` matches Claude accounts by email in memory. It checks the account's `.claude.json` and falls back to `~/.claude.json` for the default home. |
+| Muse | `muse usage --json` supplies shared session and weekly windows. A null allowance yields `no_reading`. |
+| Antigravity | `antigravity usage --json` uses PATH, then the active platform build under `~/.t3/tools/antigravity-acp`. Set `antigravity_usage_home` in JSON policy to override HOME for this command alone. |
+| Factory or another pool | Set `quota_endpoints` in JSON policy. Use the pool ID, provider and a local v1 quota URL. |
+
+Replace `PORT` with the numeric port of your local service.
+
+```json
+{"quota_endpoints":[{"id":"factory","provider":"factory","url":"http://localhost:PORT/v1/quota/aurora"}]}
+```
+
+Only HTTP to `localhost`, `127.0.0.1` or `[::1]` with an explicit port is accepted. The client connects directly to loopback and never follows redirects. Optional CLIs run concurrently with a 15-second budget each. Each endpoint has a two-second budget. The provider tools may use their own signed-in connections.
+
+The collector writes atomically at mode `0600`. Use nonpersonal machine IDs for accounts and pools. It discards account emails, raw provider output, service URLs and home paths. On a failed probe, the collector reuses unexpired windows from the same account at the destination, retains the original observation time and sets `stale` to true. A successful reading replaces that fallback.
+
 ### Supply a local usage snapshot
 
-`pick`, `quota` and `status` (an alias for `quota`) read an optional JSON file without contacting a provider. Set `--usage-snapshot PATH`, `BROUTE_USAGE_SNAPSHOT`, or `usage_snapshot_path` in JSON policy, in that order. The last fallback is `~/.cache/broute/usage-snapshot.json`. These commands use `~/.config/broute/policy.json` unless you pass `--policy PATH`.
+By default, `pick`, `quota` and `status` (an alias for `quota`) read an optional JSON file without contacting a provider. Set `--usage-snapshot PATH`, `BROUTE_USAGE_SNAPSHOT`, or `usage_snapshot_path` in JSON policy, in that order. The last fallback is `~/.cache/broute/usage-snapshot.json`. These commands use `~/.config/broute/policy.json` unless you pass `--policy PATH`.
 
 ```sh
 ./broute pick --role worker --lang python --usage-snapshot ./usage.json --json
@@ -133,7 +164,7 @@ The largest active `used_percent` wins. A `model` window applies only when its m
 
 ### Read the numbers
 
-Compact picks, verbose candidates and quota rows include `quota_source` (`snapshot`, `provider`, `estimate` or `default`). The limiting window supplies `resets_at` and rounded `resets_in_min`. Both are null when unknown. Codex reports the active primary or secondary window with the highest usage. Its percentage overrides token estimates across the pool. A recent 429 can still block routing.
+Compact picks, verbose candidates and offline quota rows include `quota_source` (`snapshot`, `provider`, `estimate` or `default`). The limiting window supplies `resets_at` and rounded `resets_in_min`. Both are null when unknown. Codex reports the active primary or secondary window with the highest usage. Its percentage overrides token estimates across the pool. A recent 429 can still block routing.
 
 Each row identifies a model and an account. `tokens_5h` and `tokens_7d` are the model's contribution. `account_tokens_5h`, `account_tokens_7d`, `account_headroom_pct` and `headroom_pct` describe the whole account. Count account totals once per logical pool. A 429 blocks the entire pool. Model-specific snapshot limits can change headroom for individual candidates. Quota strips the effort suffixes `-minimal`, `-low`, `-medium`, `-high`, `-xhigh`, `-max` and `-ultra`. Skill scores keep exact model IDs.
 

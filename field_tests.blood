@@ -54,7 +54,7 @@ test "field docs aliases without task and read only review precedence" {
 }
 
 test "field compact json with optional candidate details and quota cache bypass" {
-    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
         std.sys.Env.Test.set("XDG_CACHE_HOME", "/cache")
         let stat = CachedFileModelStat { model: "gpt-6.3-astra", seen_5h: true,
             has_provider_used_pct: true, provider_used_pct: 58.0, recent_429_5h: 1u64 }
@@ -142,7 +142,7 @@ priv layer FixtureSqlite: std.sys.Process {
 }
 
 test "field lazy T3 refresh honors opt out and separates completion from verified outcomes" {
-    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, FixtureSqlite } {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, FixtureSqlite } {
         std.sys.Env.Test.set("HOME", "/fixture")
         write_fixture(default_t3_path(), "fixture")?
         assert dispatch_cli(["matrix", "--no-auto-learn", "--json"]) == 0u8

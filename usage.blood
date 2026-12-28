@@ -6,6 +6,7 @@ namespace broute
 pub struct UsageWindow {
     pub kind: str = "",
     pub model: Option<str> = .None,
+    pub pace: Option<str> = .None,
     pub used_percent: Option<f64> = .None,
     pub resets_at: Option<str> = .None,
 }

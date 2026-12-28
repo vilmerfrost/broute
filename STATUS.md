@@ -1,9 +1,12 @@
 # broute Status
 
 - **Toolchain:** Blood `0.0.25`
-- **Status:** **1.2.1** (`broute learn`, `broute spin-check`, `broute pick --live-quota`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, strict latest-model supersession, and Antigravity [P0] / Factory Droid / Muse support)
+- **Status:** **1.3.0** (`broute learn`, `broute spin-check`, `broute pick --live-quota`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, strict latest-model supersession, and Antigravity [P0] / Factory Droid / Muse support)
 
-## 1.2.1
+## 1.3.0
+
+- `quota --live` and `watch --live` collect private schema 1 snapshots in Blood. Codex session tails, Vitals, Muse, Antigravity and optional loopback endpoints supply account windows. Each source can fail independently.
+- `live_quota_tests.blood` covers matching, timestamp conversion, loopback restrictions, stale recovery, file permissions and watch refreshes.
 
 - `usage.blood` reads local schema 1 snapshots for pick, quota and status. JSON reports the source and next reset. `usage_tests.blood` covers discovery, account matching, freshness and expiry.
 - Codex percentages override soft caps. Schema 3 caches both reset times. Claude estimates discount cached prompts while retaining raw totals. Policy can map launcher IDs to shared pools.

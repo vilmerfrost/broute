@@ -1,0 +1,139 @@
+namespace broute
+
+test "live vitals matches Claude homes in memory and separate Codex tiers" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/fixture")
+        let config = r#"{"oauthAccount":{"emailAddress":"Alpha\u0040invalid"}}"#
+        write_fixture("/fixture/.claude.json", config)?
+        write_fixture("/secondary/.claude.json", config.replace("Alpha", "Beta"))?
+        let raw = r#"{"measured_at":"2026-12-28T16:45:26Z","plans":[
+            {"tool":"Claude","account":"BETA\u0040invalid","limits":[{"kind":"week","used_percent":9}]},
+            {"tool":"Claude","account":"alpha\u0040invalid","asked_minutes_ago":1,"limits":[
+                {"kind":"week","used_percent":59,"resets_at":"2026-12-30T21:00:00Z","pace":"on_pace"},
+                {"kind":"model","model":"Fable","used_percent":1}]},
+            {"tool":"Codex","plan":"Pro 100","limits":[{"kind":"week","used_percent":10}]},
+            {"tool":"Codex","plan":"200","limits":[{"kind":"week","used_percent":12}]}
+        ]}"#
+        let a = parse_vitals(raw, 0, "a", "claude", claude_email("/fixture/.claude/projects"))
+        let b = parse_vitals(raw, 0, "b", "claude", claude_email("/secondary"))
+        assert a.reading_at == .Some("2026-12-28T16:44:26Z")
+        assert a.windows.len() == 2u64 && a.windows[0].pace == .Some("on_pace")
+        assert a.windows[0].used_percent == .Some(59.0) && a.windows[1].model == .Some("Fable")
+        assert b.windows[0].used_percent == .Some(9.0)
+        assert parse_vitals(raw, 0, "c", "claude", "").status == "unavailable"
+        let primary = parse_vitals(raw, 0, "codex", "codex", "")
+        let other = parse_vitals(raw, 0, "codex-100", "codex", "")
+        assert primary.windows[0].used_percent == .Some(12.0)
+        assert other.windows[0].used_percent == .Some(10.0)
+        let json = std.json.encode(UsageSnapshot { schema: 1u64, accounts: [a, b, primary, other] })
+        assert !json.contains("@") && !json.contains("invalid") && !json.contains("/fixture")
+    }
+}
+
+test "live Muse converts milliseconds to UTC and accepts null allowances" {
+    let a = live_account("muse", "muse", 0)
+    parse_muse(r#"{"schemaVersion":1,"allowance":{"window":{"usedPercent":2,"resetsAtMs":1798493687000},"weekly":{"usedPercent":0,"resetsAtMs":1799020800000},"asOfMs":1798476326171}}"#, mut a)?
+    assert a.status == "ok" && a.windows.len() == 2u64
+    assert a.windows[0].kind == "session" && a.windows[0].resets_at == .Some("2026-12-28T21:34:47Z")
+    assert a.windows[1].kind == "week" && a.windows[1].resets_at == .Some("2027-01-04T00:00:00Z")
+    let empty = live_account("muse", "muse", 0)
+    parse_muse(r#"{"schemaVersion":1,"allowance":null,"reason":"server_sent_no_usage"}"#, mut empty)?
+    assert empty.status == "no_reading" && empty.windows.is_empty()
+}
+
+test "live Antigravity clamps fractions and ignores sign-in instructions" {
+    let a = live_account("antigravity", "antigravity", 0)
+    parse_antigravity("Please sign in", mut a)?
+    assert a.status == "unavailable"
+    parse_antigravity(r#"{"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.57123,"reset_time":"2027-01-01T04:00:00Z"},{"window":"weekly","remaining_fraction":-0.1}]}]}}}"#, mut a)?
+    assert a.windows.len() == 2u64
+    assert a.windows[0].kind == "session" && a.windows[0].used_percent == .Some(42.88)
+    assert a.windows[1].kind == "week" && a.windows[1].used_percent == .Some(100.0)
+}
+
+test "live endpoint accepts only literal loopback with a numeric port and refuses redirects" {
+    for host in ["localhost", "127.0.0.1", "[::1]"] {
+        let req = local_request("http://${host}:1234/v1/quota")
+        assert req.is_some()
+    }
+    for bad in ["https://example.com", "https://localhost:80/", "http://169.254.169.254/metadata",
+        "file:///etc/passwd", "gopher://localhost:80/", "http://localhost:80@other/",
+        "http://localhost.example:80/", "http://127.0.0.1:0", "http://[::1]:65536/",
+        "http://localhost:80/a\r\nHost: other", "http://localhost:80//other"] {
+        assert local_request(bad).is_none()
+    }
+    assert local_body("HTTP/1.1 302 Found\r\nLocation: /other\r\n\r\n{}") == ""
+    let policy = std.json.decode<PolicyConfig>(r#"{"quota_endpoints":[{"id":"factory","provider":"factory","url":"http://localhost:1234/v1/quota"}]}"#)?
+    assert policy.quota_endpoints.len() == 1u64
+    let a = live_account("factory", "factory", 0)
+    parse_endpoint(r#"{"version":1,"accounts":[{"id":"private","providerInstanceId":"unused","windows":[{"kind":"session","usedPercent":2,"resetsAt":"2026-12-31T20:17:58Z"},{"kind":"weekly","usedPercent":4}]}]}"#, mut a)?
+    assert a.windows.len() == 2u64 && a.windows[0].used_percent == .Some(2.0)
+    assert a.windows[1].kind == "week" && !std.json.encode(a).contains("private")
+}
+
+test "live last good preserves observation time and removes expired windows" {
+    let previous = std.json.decode<UsageSnapshot>(r#"{"schema":1,"accounts":[{"id":"muse","provider":"muse","status":"ok","reading_at":"2026-12-27T00:00:00Z","windows":[{"kind":"session","used_percent":100,"resets_at":"2026-12-28T00:00:00Z"},{"kind":"week","used_percent":17,"resets_at":"2027-01-01T00:00:00Z","pace":"sensitive"}]}]}"#)?
+    let now = usage_time(.Some("2026-12-28T00:00:00Z"))
+    for status in ["unavailable", "error", "no_reading"] {
+        let a = live_account("muse", "muse", now)
+        a.status = status.clone()
+        let old = last_good(a, previous, now)
+        assert old.stale && old.status == "ok" && old.reading_at == previous.accounts[0].reading_at
+        assert old.windows.len() == 1u64 && old.windows[0].kind == "week" && old.windows[0].pace.is_none()
+        assert last_good(a, previous, usage_time(old.windows[0].resets_at)).status == status
+    }
+}
+
+test "live CLI refreshes private Codex windows in quota and every watch tick" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/fixture")
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1700000000000000000i64 })
+        write_fixture("/logs/a.jsonl", r#"{"timestamp":"2023-11-14T22:13:20Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":4,"resets_at":1700000040},"secondary":{"used_percent":25,"resets_at":1700003600}}}}"#)?
+        assert dispatch_cli(["quota","--live","--instance","codex:codex:/logs","--out","/private/test.json","--json"]) == 0u8
+        let live = load_usage_snapshot("/private/test.json", .None)
+        assert live.schema == 1u64 && live.accounts[0].windows.len() == 2u64
+        assert live.accounts[0].windows[0].kind == "session" && live.accounts[0].windows[1].kind == "week"
+        assert !quota_cache_mode_is_loose("/private/test.json")
+        let report = std.json.decode<LiveReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert report.entries[0].quota_source == "codex_jsonl" && report.entries[0].headroom_pct == .Some(75.0)
+        assert report.entries[0].resets_in_min == .Some(60i64)
+        assert load_usage_snapshot("", .None).schema == 0u64
+        assert dispatch_cli(["watch","--live","--instance","codex:codex:/logs","--max-cycles","2","--interval-ms","1000"]) == 0u8
+        let watched = load_usage_snapshot("", .None)
+        assert watched.collected_at == .Some("2023-11-14T22:13:21Z")
+        assert watched.accounts[0].windows.len() == 2u64
+    }
+}
+
+test "live Codex compares observation times and ignores expired windows" {
+    let now = usage_time(.Some("2023-11-14T22:13:20Z"))
+    let raw = r#"{"measured_at":"2023-11-14T22:13:20Z","plans":[{"tool":"Codex","plan":"Pro 200","asked_minutes_ago":1,"limits":[{"kind":"week","used_percent":10}]}]}"#
+    let vitals = parse_vitals(raw, now, "codex", "codex", "")
+    let a = live_account("codex", "codex", now)
+    let line = r#"{"timestamp":"2023-11-14T22:13:00Z","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":80,"resets_at":1700000000},"secondary":{"used_percent":42,"resets_at":1700003600}}}}"#
+    codex_event(line.replace("22:13:00", "22:12:00"), now, mut a)?
+    assert !prefer_codex_event(a, vitals)
+    codex_event(line, now, mut a)?
+    assert prefer_codex_event(a, vitals)
+    codex_event(line.replace("22:13:00", "22:11:00"), now, mut a)?
+    assert a.windows.len() == 1u64 && a.windows[0].kind == "week"
+    assert a.windows[0].used_percent == .Some(42.0) && prefer_codex_event(a, vitals)
+}
+
+test "live failed probe uses only its own destination and strips private fields" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/fixture")
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1700000000000000000i64 })
+        write_fixture("/usage.json", r#"{"schema":1,"accounts":[{"id":"muse","provider":"muse","status":"ok","label":"secret","windows":[{"kind":"week","used_percent":22,"resets_at":"2027-01-01T00:00:00Z"},{"kind":"model","model":"secret\u0040invalid","used_percent":90}]}]}"#)?
+        write_fixture("/policy.json", r#"{"quota_endpoints":[{"id":"factory","provider":"factory","url":"file:///secret"}]}"#)?
+        assert dispatch_cli(["quota","--live","--policy","/policy.json","--out","/usage.json","--json"]) == 0u8
+        let report = std.sys.Stdio.Capture.stdout_text()?
+        let saved = std.sys.Fs.read_text("/usage.json")?
+        for text in [report, saved] {
+            assert !text.contains("secret") && !text.contains("@") && !text.contains("/fixture")
+            assert text.contains("refused")
+        }
+        let current = load_usage_snapshot("/usage.json", .None)
+        assert current.accounts[0].stale && current.accounts[0].windows.len() == 1u64
+    }
+}

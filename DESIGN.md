@@ -1,6 +1,6 @@
 # broute Architecture & Design
 
-## Routing in 1.2.1
+## Routing in 1.3.0
 
 1. `learn` and `sync-telemetry` read terminal T3 runs and external outcomes. The SQLite subprocess extracts exact model and effort, classifies child threads and discards workspace paths. The snapshot stores normalized outcomes without review text. Both files use atomic private writes. CLI pick and matrix reuse this sync path on a missing or stale default matrix. They apply optional JSON exports in memory. T3 proxy counts stay separate from verified observations.
 2. `skills_score.blood` accumulates exponentially decayed component sums for each role, language and model. The prior uses other buckets for that model and the policy order. A successful turn can inform reliability without supplying a gate result.
@@ -10,6 +10,14 @@
 ## Quota data flow
 
 Directory discovery resolves T3 instance IDs before scanning. The CLI lists independent roots in parallel and keeps a single cache writer. Each file retains recent usage timestamps and parser offsets. Local scans, cached picks and host merges apply one account pool to each visible model row. The router uses this pool for account health. Exclusions constrain the eligible model list. A private short-lived projection caches pooled rows by file identity, timestamps and fleet. The projection key includes the policy pool map. It expires at the next provider reset, burn or cooldown boundary. The schema 3 file cache stores both Codex windows. The newest provider percentage in a pool supersedes token estimates. `usage.blood` reads the optional local schema 1 file separately on each CLI invocation and evaluates model constraints after pooling. Role filtering runs before ranking and preserves physical scan roots. Only an explicit `quota --remote` starts bssh.
+
+## Live quota collection
+
+`quota --live` and each `watch --live` cycle call `refresh_live`. The process batch keeps an independent timeout and result for each optional CLI. The Codex reader checks the newest 12 recent files per instance, up to 512 KiB per tail. It compares event time with the Vitals measurement minus the reported age. Claude matching uses the local OAuth email only in memory.
+
+`quota_endpoint.blood` constructs a numeric loopback socket directly from the validated authority. The HTTP/1.0 request uses an origin-form path and asks for connection close. The reader bounds the response to 1 MiB and accepts only status 200. No DNS, proxy or redirect handling is involved.
+
+The collector reconstructs windows from allowed fields, removes expired readings and stages a private schema 1 replacement. It preserves observation times when falling back to an older reading. The report lists each attempt separately from the selected source. Picks retain their existing file-only quota input.
 
 ## Core Safety & Quality Invariants
 
