@@ -20,9 +20,9 @@ broute ranks qualified models by quality. It chooses the healthiest available ac
   <img src="docs/pick-light.svg" alt="Example with no learned outcomes. The auth refactor goes to Opus at 40% headroom. The README typo goes to Astra at 25%. Haiku has 100% headroom and wins neither task." width="760">
 </picture>
 
-Use `--role worker|reviewer|parent|audit|debug|docs` and `--lang python|blood|ts|vue|sql|shell|docs|c|bicep` to override inference from the task and files. Other domain labels also work. Coding defaults to `high`. Security, access-control and deep audits by reviewers or auditors default to `xhigh`. Use `--effort` to override the recommendation.
+Supply a task, role or language. Use `--role worker|reviewer|parent|audit|debug|docs` and `--lang python|blood|ts|vue|sql|shell|docs|c|bicep` to override inference from the task and files. Other domain labels also work. Coding defaults to `high`. Security, access-control and deep audits by reviewers or auditors default to `xhigh`. Use `--effort` to override the recommendation.
 
-JSON includes `model`, `recommended_effort`, `account_instance`, `fallback_model`, `confidence`, `sample_n`, `quality_score`, `guardrails`, `reason` and `elapsed_ms`. The timer includes input loading and routing. Process startup and output formatting are separate. Normal picks read only local files. Live quota and session scans are opt-in. The MCP tool `broute_pick` accepts `role`, `lang`, `effort` and `session` and preserves an explicit model choice. Start it with `broute mcp [--matrix PATH] [--policy PATH]`.
+JSON includes `model`, `recommended_effort`, `account_instance`, `fallback_model`, `confidence`, `sample_n`, `quality_score`, `guardrails`, `reason` and `elapsed_ms`. The timer includes input loading and routing. Process startup and output formatting are separate. Ordinary picks read local files. Only an explicit live or session scan opens transcripts. The MCP tool `broute_pick` accepts `role`, `lang`, `effort` and `session` and preserves an explicit model choice. Start it with `broute mcp [--matrix PATH] [--policy PATH]`.
 
 ## Refresh the skill matrix
 
@@ -50,6 +50,8 @@ Each export replaces the cached snapshot. Subsequent syncs reuse it without dupl
 Pass `--policy policy.toml` to sync, matrix and pick. Rerun sync after changing the half-life. The other weights apply to the cached sums on each pick.
 
 ```toml
+excluded_models = ["claude-fable-*"]
+
 [quality]
 half_life_days = 14
 min_samples = 15
@@ -72,23 +74,39 @@ The prior combines the policy order and the exact model's other buckets. The def
 
 A model with a recorded review decline cannot be the sole reviewer for a protected domain. The `no_sole_security_review` guard identifies this filter. If no eligible reviewer remains, arrange dual review. A weighted `CODE_DONE` share of at least 20% adds `require_final_verification`.
 
-## Quota from your own logs
+## Account quota and burn rate
 
-`broute quota` reads the transcripts on your machine and estimates what each account has left over the last 5 hours and 7 days. It makes no network calls. `pick --live-quota` uses the same numbers.
+`broute quota` reads local transcripts. It contacts another machine only when you pass `--remote`. A regular `pick` discovers accounts and reads the default quota cache if present. Use `--live-quota` to refresh it or `--quota-json` to route from a saved report.
 
 ```sh
-./broute quota                                            # what each account has left
-./broute pick --live-quota --task "Fix the export"        # pick a model with those numbers
-./broute quota --out laptop.json                          # save this machine's numbers
-./broute quota --merge-quota laptop.json,server.json      # add up several machines
+./broute quota --json
+./broute pick --role worker --lang python --json
+./broute pick --live-quota --task "Fix the export"
+./broute quota --remote host-a --remote host-b --json
+./broute quota --out laptop.json
+./broute quota --merge-quota laptop.json,server.json
+./broute quota --exclude-model 'example-*' --exclude-model other-model
 ```
 
-- **The first scan is slow, the next ones are not.** broute keeps a cache and reads only new log lines. On one machine with 4.8 GB of logs, the first scan took 3.9 s and the next took 0.07 s. The cache is in `~/.cache/broute/quota-cache.json`. Move it with `--cache PATH` or skip it with `--no-cache`.
-- **The cache is private.** It lists local transcript paths, so only you can read it (mode `0600`).
-- **Merging never counts a file twice.** If you list the same snapshot again, broute ignores the copy.
-- **`--pin-model ID` keeps a model in play.** broute normally drops a model once a newer version of it exists. Repeat the flag to pin several.
+### Read the numbers
 
-The numbers are estimates from token counts and rate-limit errors, not figures from the provider.
+Each row identifies a model and an account. `tokens_5h` and `tokens_7d` are the model's contribution. `account_tokens_5h`, `account_tokens_7d`, `account_headroom_pct` and `headroom_pct` describe the whole account. Read those fields once per `instance_id`. Every model on that account shares active cooldowns. Quota strips the effort suffixes `-minimal`, `-low`, `-medium`, `-high`, `-xhigh`, `-max` and `-ultra`. Skill scores keep exact model IDs.
+
+The estimate uses the lowest observed soft caps on the account and respects tighter model or provider estimates. Both quota rows and the selected pick report `burn_tokens_per_min` from the last 30 minutes. `eta_to_5h_cap_min` divides remaining five-hour tokens by that rate. It is zero at the cap and JSON `null` when idle below the cap. The estimate assumes a constant rate and ignores future window resets.
+
+### Resolve accounts
+
+Quota and pick read `providerInstances` in `~/.t3/userdata/settings.json` without changing it. A known directory uses its T3 ID for `instance_id`, `provider_instance_id` and the selected `account_instance`. Unmapped directories keep synthetic IDs. Use `--instances` to supply explicit accounts or `--instance-map` to override labels by directory or synthetic ID. Both accept TOML and JSON. Explicit account IDs stay intact. Check IDs before sharing a report or combining machines.
+
+### Filter models
+
+`quota`, `pick`, `watch` and `learn` accept repeated `--exclude-model` flags. Use an exact ID or a prefix followed by `*`. Quote wildcards in the shell. The top-level `excluded_models` array replaces the default list. CLI patterns extend it. Exclusions take precedence over pins, allowlists and fallback rules. They hide models in quota and transcript statistics and prevent recommendations. Billed tokens still count toward the shared pool. Use `quota --include-excluded` to inspect hidden rows.
+
+### Cache and remote reports
+
+The first scan builds a private cache in `$XDG_CACHE_HOME/broute/quota-cache.json` or `~/.cache/broute/quota-cache.json`. Its transcript paths and timestamped usage stay in a mode `0600` file. Schema 2 rebuilds older caches once. Later scans read appended bytes and age recent usage even on cache hits. Use `quota --cache PATH` for another location or `--no-cache` to skip it.
+
+`--merge-quota` alone reads files only. Each distinct `--remote HOST` adds a live source to the local scan and any supplied files. It runs `bssh exec --timeout 5s HOST -- broute quota --json`. Set `BROUTE_BSSH_BIN` to override the executable. Unavailable hosts and invalid responses appear in `remote_errors`. Other sources still contribute. Byte-identical snapshots count once. Use the same ID for the same account across hosts and distinct IDs for siblings.
 
 ## Stuck agents
 
@@ -124,10 +142,10 @@ blood build --release -o ./broute
 
 `--json` works on all three, and on `quota`. `BROUTE_OFF=1` turns `pick` off.
 
-Without live quota or a quota file, accounts are assumed available. Set `cooldown_active` or `rate_limited` to true for an unavailable account. Use distinct `instance_id` values for siblings.
+Accounts without cached, live or supplied quota data are assumed available. Set `cooldown_active` or `rate_limited` to true for an unavailable account. Use distinct `instance_id` values for siblings.
 
 ```sh
-# --quota-json: how much each model has left, and its recent rate-limit errors
+# A minimal --quota-json file can also supply a single model estimate
 {"entries": [{"model": "claude-opus-5-6", "headroom_pct": 40, "recent_429": 0}]}
 
 # --policy: your own list for a kind of job, in order of preference

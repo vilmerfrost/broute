@@ -15,6 +15,7 @@ pub struct ModelFamilyVer {
 
 pub struct SupersessionIndex {
     pub superseded_by: Map<str, str>,
+    pub excluded_models: Vec<str> = ["claude-fable-*"],
     pub allowed_models: Set<str>,
     pub pinned_models: Set<str>,
     pub has_allowlist: bool,
@@ -116,6 +117,8 @@ pub fn base_model_name(model: str) -> str {
             || last == "medium"
             || last == "low"
             || last == "minimal"
+            || last == "max"
+            || last == "ultra"
             || last == "thinking"
             || is_date_stamp(last)
         {
@@ -394,6 +397,7 @@ pub fn build_supersession_index(
 
     SupersessionIndex {
         superseded_by: superseded_map,
+        excluded_models: exclusion_patterns(policy),
         allowed_models: allowed,
         pinned_models: pinned,
         has_allowlist: has_allowlist,
@@ -435,8 +439,25 @@ pub fn is_model_superseded(idx: SupersessionIndex, model: str) -> bool {
     superseded_by_of(idx, model).is_some()
 }
 
+pub fn exclusion_patterns(policy: Option<PolicyConfig>) -> Vec<str> {
+    if policy is .Some(p) { return p.excluded_models.clone() }
+    ["claude-fable-*"]
+}
+
+pub fn model_excluded(patterns: Vec<str>, model: str) -> bool {
+    let exact = ascii_lower_str(model)
+    let base = quota_model(exact)
+    for pattern in patterns {
+        let p = ascii_lower_str(pattern.trim())
+        if p.ends_with("*") {
+            if exact.starts_with(p[0u64..p.len() - 1u64]) { return true }
+        } else if p == exact || p == base { return true }
+    }
+    false
+}
+
 pub fn is_model_eligible(idx: SupersessionIndex, model: str) -> bool {
-    if is_model_superseded(idx, model) {
+    if model_excluded(idx.excluded_models, model) || is_model_superseded(idx, model) {
         return false
     }
     if idx.has_allowlist {
@@ -580,6 +601,7 @@ pub fn split_toml_kv(line: str) -> Option<(str, str)> {
 pub fn parse_policy_toml(text: str) -> PolicyConfig {
     let rules: Vec<PolicyRule> = Vec.new<PolicyRule>()
     let deprecated: Vec<DeprecatedRule> = Vec.new<DeprecatedRule>()
+    let excluded: Vec<str> = ["claude-fable-*"]
     let allowed: Vec<str> = Vec.new<str>()
     let pinned: Vec<str> = Vec.new<str>()
     let quality = QualityPolicy {}
@@ -641,6 +663,8 @@ pub fn parse_policy_toml(text: str) -> PolicyConfig {
                     quality.worker_effort = unquote_toml_str(v)
                 } else if k == "audit_effort" {
                     quality.audit_effort = unquote_toml_str(v)
+                } else if k == "excluded_models" {
+                    excluded = parse_toml_string_array(v)
                 } else if k == "allowed_models" {
                     for m in parse_toml_string_array(v) { allowed.push(m.clone()) }
                 } else if k == "pinned_models" {
@@ -710,6 +734,7 @@ pub fn parse_policy_toml(text: str) -> PolicyConfig {
     PolicyConfig {
         rules: rules,
         deprecated: deprecated,
+        excluded_models: excluded,
         allowed_models: allowed,
         pinned_models: pinned,
         quality: quality,

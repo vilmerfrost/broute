@@ -378,7 +378,7 @@ test "classify_all_six_task_buckets" {
 }
 
 test "broute_off_kill_switch" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         std.sys.Env.Test.set("BROUTE_OFF", "1")
         let rc = dispatch_cli(["pick", "--task", "Implement auth", "--json"])
         assert rc == 0u8
@@ -391,7 +391,7 @@ test "broute_off_kill_switch" {
 }
 
 test "cli_json_round_trips_learn_spin_pick" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         seed_six_bucket_fixtures()?
 
         // 1. broute learn --out /tmp/stats.json --json

@@ -88,7 +88,7 @@ pub fn suggest_qualified_fallback_with_policy(
             return m.clone()
         }
     }
-    "claude-opus-5-6"
+    ""
 }
 
 priv fn is_doc_file(f: str) -> bool {
@@ -259,14 +259,14 @@ priv fn lookup_quota_for_instance(
 ) -> (f64, u64, bool, bool) {
     let target_base = base_model_name(model)
     if q is .Some(snap) {
-        // Exact (instance_id, model) or (instance_id, base_model) match first.
+        // All models on an account share quota and active blocks.
         if instance_id.len() > 0u64 {
             let matched: bool = false
             let worst_pct: f64 = 100.0
             let sum_429: u64 = 0u64
             let any_cd: bool = false
             for e in snap.entries {
-                if e.instance_id == instance_id && (e.model == model || base_model_name(e.model) == target_base) {
+                if e.instance_id == instance_id {
                     matched = true
                     let pct = std.num.clamp(e.headroom_pct, 0.0, 100.0)
                     if pct < worst_pct { worst_pct = pct }
@@ -511,6 +511,23 @@ pub fn route_fleet(
     let available = candidates.len() > 0u64 && !candidates[0u64].blocked && !candidates[0u64].cooldown_active
     let top_instance = if available { candidates[0u64].instance_id.clone() } else { "" }
     let top_provider = if available { candidates[0u64].provider.clone() } else { "" }
+    let provider_id = ""
+    let burn = 0.0
+    let eta: Option<f64> = .None
+    if top_instance != "" {
+        for inst in instances {
+            if inst.id == top_instance { provider_id = inst.provider_instance_id.clone() }
+        }
+        if quota is .Some(snap) {
+            for e in snap.entries {
+                if e.instance_id != top_instance { continue }
+                if provider_id == "" { provider_id = e.provider_instance_id.clone() }
+                burn = e.burn_tokens_per_min
+                eta = e.eta_to_5h_cap_min
+                break
+            }
+        }
+    }
     let top_model = if available { candidates[0u64].model.clone() } else { "" }
     let n = if available { candidates[0u64].sessions } else { 0u64 }
     let score = if available { candidates[0u64].score } else { 0.0 }
@@ -552,6 +569,9 @@ pub fn route_fleet(
         disabled: false,
         role: role, language: lang, recommended_effort: effort,
         account_instance: top_instance.clone(),
+        provider_instance_id: provider_id,
+        burn_tokens_per_min: burn,
+        eta_to_5h_cap_min: eta,
         fallback_model: if fallbacks.len() > 0u64 { fallbacks[0u64].clone() } else { "" },
         confidence: confidence_name(n, q.min_samples), sample_n: n, quality_score: score,
         guardrails: guards, elapsed_ms: latency_us.to_f64() / 1000.0,
@@ -574,15 +594,12 @@ pub fn load_learn_report(path: str) -> LearnReport needs { std.sys.Fs } fails { 
 
 pub fn load_quota_snapshot(path: str) -> QuotaSnapshot needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let text = std.sys.Fs.read_text(path)?
-    let rep_opt: Option<QuotaReport> = try {
-        .Some(std.json.decode<QuotaReport>(text)?)
-    } catch {
-        std.json.Bad { .. } => .None
-    }
-    if rep_opt is .Some(rep) {
-        return quota_snapshot_from_report(rep)
-    }
-    std.json.decode<QuotaSnapshot>(text)?
+    // Reports and hand-authored snapshots share the entries envelope.
+    let snap = std.json.decode<QuotaSnapshot>(text)?
+    let pools = Map.new<str, AccountPool>()
+    collect_account_usage(mut pools, snap.entries)
+    apply_account_usage(pools, mut snap.entries)
+    snap
 }
 
 pub fn format_pick_result(res: PickResult) -> str {

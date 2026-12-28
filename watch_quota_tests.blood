@@ -34,7 +34,7 @@ priv fn extract_mcp_tool_text(resp_line: str) -> str fails { std.json.Bad } {
 }
 
 test "quota_5h_7d_pressure_and_429_cooldown_shift_to_qualified_fallback" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         let now_ns: i64 = std.time.wall_ns()
         let t_5m = ts_ago(now_ns, 300i64)
         let t_2h = ts_ago(now_ns, 7200i64)
@@ -133,7 +133,7 @@ test "quota_5h_7d_pressure_and_429_cooldown_shift_to_qualified_fallback" {
 }
 
 test "quota_qualification_before_quota_even_when_primary_in_429_cooldown" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         let now_ns: i64 = std.time.wall_ns()
         let t_2m = ts_ago(now_ns, 120i64)
 
@@ -267,7 +267,7 @@ test "watch_incremental_byte_offset_detects_appended_4x_tool_error_fast" {
 }
 
 test "watch_clean_active_sessions_zero_false_alerts" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         seed_six_bucket_fixtures()?
         let rc = dispatch_cli([
             "watch",
@@ -290,7 +290,7 @@ test "watch_clean_active_sessions_zero_false_alerts" {
 }
 
 test "mcp_jsonrpc_round_trip_explicit_choice_and_broute_off" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         seed_six_bucket_fixtures()?
 
         // Build stats file via learn.
@@ -441,7 +441,7 @@ test "mcp_jsonrpc_round_trip_explicit_choice_and_broute_off" {
 }
 
 test "quota_incremental_cache_cold_warm_append_rotate_and_prune" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         let now_ns: i64 = std.time.wall_ns()
         let t_10m = ts_ago(now_ns, 600i64)
         let t_2m = ts_ago(now_ns, 120i64)
@@ -635,7 +635,7 @@ test "quota_cache_is_owner_only_and_tightens_old_0644_cache" {
 }
 
 test "quota_merge_multi_host_snapshots_json_and_table" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         let mac_rep = QuotaReport {
             version: VERSION,
             host: "workstation-mac",

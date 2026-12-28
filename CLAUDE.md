@@ -7,3 +7,5 @@
 5. **Shipping gate:** Pass `blood check && blood lint && blood test` (`0` lint findings). Zero PII, account IDs, or private paths; never touch `logo/` or `LICENSE`.
 6. **Routing 1.1.0.** Keep quality independent of cost and quota. Match exact model IDs, then select an available account. Protect sole reviews after declines and preserve the three-failure pivot and five-failure reroute.
 7. **Telemetry.** Use read-only SQLite with JSON support for sync tests. Keep native helpers out of worker metrics and review text out of snapshots. Stage both cache files at mode `0600`. Exercise `pick` and MCP against the same offline matrix.
+8. **Account quota.** Resolve T3 settings read-only. Keep explicit IDs and mappings authoritative. Pool normalized billing rows before exclusions. Keep 30-minute samples private and age them on cache hits. Verify idle and capped ETAs in quota and pick.
+9. **Host merging.** Mock `BROUTE_BSSH_BIN` for `--remote`. Check partial failure, byte-identical snapshots and shared account totals with `account_tests.blood`. Keep the default `claude-fable-*` exclusion effective even for pinned models.

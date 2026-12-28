@@ -3,9 +3,9 @@ namespace broute
 // Incremental per-file quota cache + multi-host `--merge-quota` fleet aggregator.
 //
 // Cache contract:
-// - Stores per-file `(path, mtime_sec, size_bytes, byte_offset, parser resume state, per-model stats)`
+// - Stores per-file `(path, mtime_sec, size_bytes, byte_offset, parser resume state, per-model stats, timestamped recent usage)`
 //   in `$XDG_CACHE_HOME/broute/quota-cache.json` (fallback `$HOME/.cache/broute/quota-cache.json`).
-// - Exact `(mtime_sec, size_bytes)` match -> reuse cached stats with ZERO file read.
+// - An unchanged file reuses cached stats. Age recent samples at read time, even on a hit.
 // - File grew (`size_bytes > byte_offset` and `byte_offset == cached.size_bytes`) -> seek to
 //   `byte_offset` via `read_at` and parse ONLY newly appended tail bytes.
 // - File shrank/rotated (`size_bytes < byte_offset`) -> re-parse from byte 0 cleanly.
@@ -13,12 +13,20 @@ namespace broute
 // - Owner-only: the cache lists local transcript paths, so it and its staging file are mode `0600`.
 //   A looser cache from an older broute is rewritten as `0600` on the next run, even a warm one.
 
-pub const QUOTA_CACHE_SCHEMA_VERSION: u64 = 1u64
+pub const QUOTA_CACHE_SCHEMA_VERSION: u64 = 2u64
 pub const QUOTA_CACHE_RECENT_MSG_IDS_CAP: u64 = 4u64
 pub const QUOTA_CACHE_MODE: u32 = 0o600u32
 
+@derive(Copy, std.Eq, std.Json)
+pub struct BurnSample {
+    pub at_ns: i64,
+    pub tokens: u64,
+}
+
 @derive(std.Eq, std.Json)
 pub struct CachedFileModelStat {
+    @std.Json(omit_empty)
+    pub recent: Vec<BurnSample> = Vec.new<BurnSample>(),
     pub model: str,
     pub tokens_5h: u64 = 0u64,
     pub tokens_7d: u64 = 0u64,
@@ -54,7 +62,6 @@ pub struct CachedQuotaFile {
     pub codex_has_turn_records: bool = false,
     pub codex_cum_in: u64 = 0u64,
     pub codex_cum_out: u64 = 0u64,
-    pub codex_cum_ts_ns: i64 = 0i64,
     pub saw_any_usage: bool = false,
     @std.Json(omit_empty)
     pub models: Vec<CachedFileModelStat> = Vec.new<CachedFileModelStat>(),
@@ -269,48 +276,70 @@ priv fn max_rfc3339_str(a: str, b: str) -> str {
     if nb > na { b.clone() } else { a.clone() }
 }
 
-priv fn estimate_merged_headroom(
-    model: str,
-    tokens_5h: u64,
-    tokens_7d: u64,
-    active_sessions_5h: u64,
-    recent_429: u64,
-    context_limit_hits: u64,
-    cooldown: bool,
-    min_source_headroom: f64,
-) -> f64 {
-    // Approximate weighted burn conservatively from raw totals + caps, bounded by min_source_headroom.
-    let mb: [u8] = model
-    let cap_5h: f64 = if bytes_contains_ci(mb, "haiku") || bytes_contains_ci(mb, "flash") || bytes_contains_ci(mb, "mini") || bytes_contains_ci(mb, "ember") {
-        80000000.0
-    } else if bytes_contains_ci(mb, "sonnet") || bytes_contains_ci(mb, "sol") {
-        40000000.0
-    } else if bytes_contains_ci(mb, "opus") || bytes_contains_ci(mb, "astra") || bytes_contains_ci(mb, "neon") {
-        25000000.0
-    } else {
-        30000000.0
+// The per-model rows remain additive. Account fields repeat on each sibling
+// row, so a report that already contains pools contributes each pool once.
+@derive(Copy)
+pub struct AccountPool {
+    pub tokens5: u64 = 0u64,
+    pub tokens7: u64 = 0u64,
+    pub cap5: f64 = 0.0,
+    pub cap7: f64 = 0.0,
+    pub burn: f64 = 0.0,
+    pub headroom: f64 = 100.0,
+    pub cooldown: bool = false,
+}
+
+priv fn pool_key(e: QuotaEntry) -> str {
+    if e.instance_id == "" { return "model:${quota_model(e.model)}" }
+    "account:${e.instance_id}"
+}
+
+pub fn collect_account_usage(mut pools: Map<str, AccountPool>, rows: Vec<QuotaEntry>) {
+    let accounted = Set.new<str>()
+    for e in rows {
+        let key = pool_key(e)
+        let pooled = e.cap_5h > 0.0 && e.cap_7d > 0.0
+        let p = pools.lookup(key) ?? AccountPool {}
+        let (c5, c7) = if pooled { (e.cap_5h, e.cap_7d) } else { model_soft_caps(e.model) }
+        // Take the most conservative observed soft limits, independent of row order.
+        if p.cap5 == 0.0 || c5 < p.cap5 { p.cap5 = c5 }
+        if p.cap7 == 0.0 || c7 < p.cap7 { p.cap7 = c7 }
+        if !pooled || accounted.insert(key.clone()) {
+            p.tokens5 = p.tokens5 + (if pooled { e.account_tokens_5h } else { e.tokens_5h })
+            p.tokens7 = p.tokens7 + (if pooled { e.account_tokens_7d } else { e.tokens_7d })
+            p.burn = p.burn + e.burn_tokens_per_min
+        }
+        p.cooldown = p.cooldown || e.cooldown_active || e.rate_limited
+        p.headroom = std.num.min(p.headroom, e.headroom_pct)
+        pools.insert(move key, p)
     }
-    let cap_7d: f64 = if bytes_contains_ci(mb, "haiku") || bytes_contains_ci(mb, "flash") || bytes_contains_ci(mb, "mini") || bytes_contains_ci(mb, "ember") {
-        1400000000.0
-    } else if bytes_contains_ci(mb, "sonnet") || bytes_contains_ci(mb, "sol") {
-        800000000.0
-    } else if bytes_contains_ci(mb, "opus") || bytes_contains_ci(mb, "astra") || bytes_contains_ci(mb, "neon") {
-        600000000.0
-    } else {
-        650000000.0
-    }
-    let burn_5h_pct = std.num.clamp(tokens_5h.to_f64() * 100.0 / (cap_5h * 2.0), 0.0, 100.0)
-    let burn_7d_pct = std.num.clamp(tokens_7d.to_f64() * 100.0 / (cap_7d * 2.0), 0.0, 100.0)
-    let dom = if burn_5h_pct > burn_7d_pct * 0.85 { burn_5h_pct } else { burn_7d_pct * 0.85 }
-    let sess_p = std.num.clamp(active_sessions_5h.to_f64() * 0.8, 0.0, 15.0)
-    let ctx_p = std.num.clamp(context_limit_hits.to_f64() * 0.5, 0.0, 10.0)
-    let rl_p = std.num.clamp(recent_429.to_f64() * 25.0, 0.0, 90.0)
-    let est = std.num.clamp(100.0 - dom - sess_p - ctx_p - rl_p, 0.0, 100.0)
-    let combined = if min_source_headroom < est { min_source_headroom } else { est }
-    if cooldown && combined > 10.0 {
-        round2(10.0)
-    } else {
-        round2(combined)
+}
+
+pub fn apply_account_usage(pools: Map<str, AccountPool>, mut rows: Vec<QuotaEntry>) {
+    let i = 0u64
+    while i < rows.len() {
+        let key = pool_key(rows[i])
+        if pools.lookup(key) is .Some(p) {
+            let used = std.num.max(p.tokens5.to_f64() / p.cap5, p.tokens7.to_f64() / p.cap7)
+            let remaining = std.num.clamp(100.0 * (1.0 - used), 0.0, 100.0)
+            let hr = round2(std.num.min(p.headroom, remaining))
+            rows[i].headroom_pct = hr
+            rows[i].account_headroom_pct = hr
+            rows[i].account_tokens_5h = p.tokens5
+            rows[i].account_tokens_7d = p.tokens7
+            rows[i].cap_5h = p.cap5
+            rows[i].cap_7d = p.cap7
+            rows[i].cooldown_active = p.cooldown
+            rows[i].burn_tokens_per_min = p.burn
+            rows[i].eta_to_5h_cap_min = if p.tokens5.to_f64() >= p.cap5 {
+                .Some(0.0)
+            } else if p.burn <= 0.0 {
+                .None
+            } else {
+                .Some((p.cap5 - p.tokens5.to_f64()) / p.burn)
+            }
+        }
+        i = i + 1u64
     }
 }
 
@@ -331,7 +360,7 @@ pub fn merge_quota_reports(
     let sup_list: Vec<str> = Vec.new<str>()
 
     let by_key: Map<str, QuotaEntry> = Map.new<str, QuotaEntry>()
-    let min_hr_by_key: Map<str, f64> = Map.new<str, f64>()
+    let pools = Map.new<str, AccountPool>()
 
     let idx: u64 = 0u64
     while idx < reports.len() {
@@ -362,124 +391,44 @@ pub fn merge_quota_reports(
             }
         }
 
+        collect_account_usage(mut pools, rep.entries)
         for e in rep.entries {
-            let e_host_trim = e.host.trim()
-            let key = "${e.instance_id}\t${e.provider}\t${e.model}"
-            match by_key.remove(key) {
+            let model = quota_model(e.model)
+            let key = "${pool_key(e)}\t${model}"
+            let row = match by_key.remove(key) {
                 .Some(prev) => {
-                    let prev_min = min_hr_by_key.lookup(key) ?? prev.headroom_pct
-                    let next_min = if e.headroom_pct < prev_min { e.headroom_pct } else { prev_min }
-                    min_hr_by_key.insert(key.clone(), next_min)
-
-                    let tags = prev.role_tags.clone()
-                    for t in e.role_tags {
-                        push_unique_str(mut tags, t)
-                    }
-                    let hosts = prev.hosts.clone()
-                    if hosts.len() == 0u64 && prev.host.len() > 0u64 {
-                        push_unique_str(mut hosts, prev.host)
-                    }
-                    if e.hosts.len() > 0u64 {
-                        for eh in e.hosts { push_unique_str(mut hosts, eh) }
-                    } else if e_host_trim.len() > 0u64 {
-                        push_unique_str(mut hosts, e_host_trim)
-                    } else {
-                        push_unique_str(mut hosts, rep_host)
-                    }
-                    let host_joined = std.text.join(hosts, ",")
-                    let tok5 = prev.tokens_5h + e.tokens_5h
-                    let tok7 = prev.tokens_7d + e.tokens_7d
-                    let s5 = prev.active_sessions_5h + e.active_sessions_5h
-                    let s7 = prev.sessions_7d + e.sessions_7d
-                    let r429 = prev.recent_429 + e.recent_429
-                    let ctx = prev.context_limit_hits + e.context_limit_hits
-                    let cd = prev.cooldown_active || e.cooldown_active || r429 >= 3u64
-                    let hr = estimate_merged_headroom(e.model, tok5, tok7, s5, r429, ctx, cd, next_min)
-                    let prov_inst = if prev.provider_instance_id.len() > 0u64 {
-                        prev.provider_instance_id.clone()
-                    } else {
-                        e.provider_instance_id.clone()
-                    }
-                    let merged_e = QuotaEntry {
-                        instance_id: prev.instance_id,
-                        provider_instance_id: prov_inst,
-                        host: host_joined,
-                        hosts: hosts,
-                        model: prev.model,
-                        provider: prev.provider,
-                        role_tags: tags,
-                        headroom_pct: hr,
-                        recent_429: r429,
-                        cooldown_active: cd,
-                        tokens_5h: tok5,
-                        tokens_7d: tok7,
-                        active_sessions_5h: s5,
-                        sessions_7d: s7,
-                        context_limit_hits: ctx,
-                        last_429_at: max_rfc3339_str(prev.last_429_at, e.last_429_at),
-                        last_context_limit_at: max_rfc3339_str(prev.last_context_limit_at, e.last_context_limit_at),
-                    }
-                    by_key.insert(move key, move merged_e)
+                    let r = prev
+                    r.tokens_5h = r.tokens_5h + e.tokens_5h
+                    r.tokens_7d = r.tokens_7d + e.tokens_7d
+                    r.active_sessions_5h = r.active_sessions_5h + e.active_sessions_5h
+                    r.sessions_7d = r.sessions_7d + e.sessions_7d
+                    r.recent_429 = r.recent_429 + e.recent_429
+                    r.context_limit_hits = r.context_limit_hits + e.context_limit_hits
+                    r.last_429_at = max_rfc3339_str(r.last_429_at, e.last_429_at)
+                    r.last_context_limit_at = max_rfc3339_str(r.last_context_limit_at, e.last_context_limit_at)
+                    if r.provider_instance_id == "" { r.provider_instance_id = e.provider_instance_id.clone() }
+                    for t in e.role_tags { push_unique_str(mut r.role_tags, t) }
+                    r
                 },
-                .None => {
-                    let hosts: Vec<str> = Vec.new<str>()
-                    if e.hosts.len() > 0u64 {
-                        for eh in e.hosts { push_unique_str(mut hosts, eh) }
-                    } else if e_host_trim.len() > 0u64 {
-                        push_unique_str(mut hosts, e_host_trim)
-                    } else {
-                        push_unique_str(mut hosts, rep_host)
-                    }
-                    let host_joined = std.text.join(hosts, ",")
-                    min_hr_by_key.insert(key.clone(), e.headroom_pct)
-                    let cloned = QuotaEntry {
-                        instance_id: e.instance_id.clone(),
-                        provider_instance_id: e.provider_instance_id.clone(),
-                        host: host_joined,
-                        hosts: hosts,
-                        model: e.model.clone(),
-                        provider: e.provider.clone(),
-                        role_tags: e.role_tags.clone(),
-                        headroom_pct: e.headroom_pct,
-                        recent_429: e.recent_429,
-                        cooldown_active: e.cooldown_active,
-                        tokens_5h: e.tokens_5h,
-                        tokens_7d: e.tokens_7d,
-                        active_sessions_5h: e.active_sessions_5h,
-                        sessions_7d: e.sessions_7d,
-                        context_limit_hits: e.context_limit_hits,
-                        last_429_at: e.last_429_at.clone(),
-                        last_context_limit_at: e.last_context_limit_at.clone(),
-                    }
-                    by_key.insert(move key, move cloned)
-                },
+                .None => e.clone(),
             }
+            row.model = model
+            if e.hosts.len() > 0u64 {
+                for h in e.hosts { push_unique_str(mut row.hosts, h) }
+            } else if e.host != "" {
+                push_unique_str(mut row.hosts, e.host)
+            } else {
+                push_unique_str(mut row.hosts, rep_host)
+            }
+            row.host = std.text.join(row.hosts, ",")
+            by_key.insert(move key, move row)
         }
         idx = idx + 1u64
     }
 
     let entries: Vec<QuotaEntry> = Vec.new<QuotaEntry>()
-    by_key.for_each(|_k: str, e: QuotaEntry| {
-        entries.push(QuotaEntry {
-            instance_id: e.instance_id.clone(),
-            provider_instance_id: e.provider_instance_id.clone(),
-            host: e.host.clone(),
-            hosts: e.hosts.clone(),
-            model: e.model.clone(),
-            provider: e.provider.clone(),
-            role_tags: e.role_tags.clone(),
-            headroom_pct: e.headroom_pct,
-            recent_429: e.recent_429,
-            cooldown_active: e.cooldown_active,
-            tokens_5h: e.tokens_5h,
-            tokens_7d: e.tokens_7d,
-            active_sessions_5h: e.active_sessions_5h,
-            sessions_7d: e.sessions_7d,
-            context_limit_hits: e.context_limit_hits,
-            last_429_at: e.last_429_at.clone(),
-            last_context_limit_at: e.last_context_limit_at.clone(),
-        })
-    })
+    by_key.for_each(|_k: str, e: QuotaEntry| { entries.push(e.clone()) })
+    apply_account_usage(pools, mut entries)
 
     sup_list.sort_by(|a: str, b: str| -> std.Ordering { std.bytes.cmp(a, b) })
     entries.sort_by(|a: QuotaEntry, b: QuotaEntry| -> std.Ordering {
@@ -515,19 +464,81 @@ pub fn merge_quota_reports(
     }
 }
 
+priv struct QuotaSources {
+    pub reports: Vec<QuotaReport> = Vec.new<QuotaReport>(),
+    pub labels: Vec<str> = Vec.new<str>(),
+    pub seen: Set<str> = Set.new<str>(),
+}
+
+priv fn append_snapshot(mut sources: QuotaSources, text: str, label: str) fails { std.json.Bad } {
+    if !sources.seen.insert(text.clone()) { return }
+    let report = std.json.decode<QuotaReport>(text)?
+    sources.reports.push(move report)
+    sources.labels.push(label.clone())
+}
+
+priv fn append_files(mut sources: QuotaSources, paths: Vec<str>)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    for p in paths {
+        append_snapshot(mut sources, std.sys.Fs.read_text(p)?, path_stem_label(p))?
+    }
+}
+
 pub fn load_and_merge_quota_files(
     paths: Vec<str>,
 ) -> QuotaReport needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let reports: Vec<QuotaReport> = Vec.new<QuotaReport>()
-    let labels: Vec<str> = Vec.new<str>()
-    let seen: Set<str> = Set.new<str>()
-    for p in paths {
-        let text = std.sys.Fs.read_text(p)?
-        // The same snapshot listed twice (or copied) would double that host's usage.
-        if !seen.insert(text.clone()) { continue }
-        let rep = std.json.decode<QuotaReport>(text)?
-        reports.push(move rep)
-        labels.push(path_stem_label(p))
+    let sources = QuotaSources {}
+    append_files(mut sources, paths)?
+    merge_quota_reports(sources.reports, sources.labels)
+}
+
+pub fn merge_live_quota(local: QuotaReport, paths: Vec<str>, hosts: Vec<str>) -> QuotaReport
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let sources = QuotaSources {}
+    sources.reports.push(local.clone())
+    sources.labels.push("local")
+    append_files(mut sources, paths)?
+    let errors = Vec.new<str>()
+    let bin = std.sys.Env.var("BROUTE_BSSH_BIN") ?? "bssh"
+    let contacted = Set.new<str>()
+    for host in hosts {
+        if !contacted.insert(host.clone()) { continue }
+        if host == "" || host.starts_with("-") {
+            errors.push("invalid remote host")
+            continue
+        }
+        let cmd = std.sys.command(bin)
+        cmd.args = ["exec", "--timeout", "5s", host.clone(), "--", "broute", "quota", "--json"]
+        cmd.timeout_ns = 5000000000u64
+        try {
+            let output = std.sys.Process.run(cmd)?
+            append_snapshot(mut sources, output.stdout, host)?
+        } catch {
+            std.sys.IoError { .. } | std.sys.Nonzero { .. } => errors.push("${host}: unavailable or timed out"),
+            std.json.Bad { .. } => errors.push("${host}: invalid quota report"),
+        }
     }
-    merge_quota_reports(reports, labels)
+    let result = merge_quota_reports(sources.reports, sources.labels)
+    result.remote_errors = errors
+    result.cache_hits = local.cache_hits
+    result.cache_misses = local.cache_misses
+    result.cache_incremental = local.cache_incremental
+    result
+}
+
+// Filter only after pooling so excluded activity still consumes shared quota.
+pub fn filter_quota_models(mut report: QuotaReport, patterns: Vec<str>) {
+    let visible = Vec.new<QuotaEntry>()
+    for row in report.entries {
+        if !model_excluded(patterns, row.model) { visible.push(row.clone()) }
+    }
+    let (t5, t7, s5, s7, r429, ctx) = compute_report_totals(visible)
+    report.entries = visible
+    report.total_tokens_5h = t5
+    report.total_tokens_7d = t7
+    report.total_active_sessions_5h = s5
+    report.total_sessions_7d = s7
+    report.total_recent_429 = r429
+    report.total_context_limit_hits = ctx
 }

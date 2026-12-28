@@ -1,0 +1,192 @@
+namespace broute
+
+priv fn usage_line(model: str, tokens: u64, ts: str) -> str {
+    "{\"type\":\"assistant\",\"timestamp\":\"$ts\",\"message\":{\"id\":\"$model-$tokens\",\"model\":\"$model\",\"usage\":{\"input_tokens\":$tokens,\"output_tokens\":0},\"content\":[]}}\n"
+}
+
+test "account quota pools billed models and shares cooldown across unobserved siblings" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
+        let now = std.time.wall_ns()
+        let recent = ts_ago(now, 60i64)
+        let old = ts_ago(now, 86400i64)
+        let log = usage_line("claude-opus-5-6-high", 25000000u64, recent)
+        log.push(usage_line("claude-haiku-5-5", 200u64, recent))
+        log.push(usage_line("claude-haiku-5-5", 100u64, old))
+        log.push(usage_line("claude-fable-demo", 300u64, recent))
+        log.push("{\"type\":\"rate_limit\",\"timestamp\":\"$recent\",\"model\":\"claude-opus-5-6\"}\n")
+        write_fixture("/a/messages.jsonl", log)?
+        let fleet: Vec<InstanceConfig> = [InstanceConfig { id: "a", provider: "claude", dir: "/a" }]
+        let q = run_quota_instances(fleet, 5u64, 7u64, .None)
+        assert q.entries.len() == 2u64
+        for e in q.entries {
+            assert e.model == "claude-opus-5-6" || e.model == "claude-haiku-5-5"
+            assert e.account_tokens_5h == 25000500u64
+            assert e.account_tokens_7d == 25000600u64
+            assert e.headroom_pct == 0.0 && e.account_headroom_pct == 0.0
+            assert e.cooldown_active
+            assert e.eta_to_5h_cap_min == .Some(0.0)
+        }
+        let pick = pick_model_fleet(.None, "fix", [], .Some(quota_snapshot_from_report(q)), .None, fleet, "")
+        assert pick.model == ""
+        for c in pick.candidates { assert c.cooldown_active }
+    }
+}
+
+test "account quota effort aliases and cached sliding burn expire without rereading" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1700000000000000000i64 })
+        let now = std.time.wall_ns()
+        let ts = ts_ago(now, 120i64)
+        for suffix in ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"] {
+            assert quota_model("gemini-4-neon-$suffix") == "gemini-4-neon"
+        }
+        let path = "/ag/brain/transcript.jsonl"
+        write_fixture(path, "{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"$ts\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":300}\n")?
+        let insts: Vec<InstanceConfig> = [InstanceConfig { id: "ag", dir: "/ag", provider: "antigravity" }]
+        let cache = "/cache/q.json"
+        let cold = run_quota_instances_cached(insts, 5u64, 7u64, .None, cache, "")
+        assert cold.entries[0u64].burn_tokens_per_min == 10.0
+        append_fixture(path, "{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"$ts\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":600}\n")?
+        let tail = run_quota_instances_cached(insts, 5u64, 7u64, .None, cache, "")
+        assert tail.cache_incremental == 1u64
+        let warm = run_quota_instances_cached(insts, 5u64, 7u64, .None, cache, "")
+        assert warm.entries.len() == 1u64 && warm.bytes_scanned == 0u64
+        let row = warm.entries[0u64]
+        assert row.model == "gemini-4-neon"
+        assert row.account_tokens_5h == 900u64
+        assert row.burn_tokens_per_min == 30.0
+        assert row.eta_to_5h_cap_min == .Some((25000000.0 - 900.0) / 30.0)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1800000000000i64 })
+        let idle = run_quota_instances_cached(insts, 5u64, 7u64, .None, cache, "")
+        assert idle.bytes_scanned == 0u64
+        assert idle.entries[0u64].burn_tokens_per_min == 0.0
+        assert std.json.encode(idle).contains("\"eta_to_5h_cap_min\":null")
+    }
+}
+
+test "account quota exclusions apply to picks learning and watch fallbacks" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        let ts = ts_ago(std.time.wall_ns(), 60i64)
+        write_fixture("/logs/a.jsonl", usage_line("claude-opus-5-6", 300u64, ts))?
+        write_fixture("/logs/b.jsonl", usage_line("claude-fable-demo", 300u64, ts))?
+        write_fixture("/logs/c.jsonl", usage_line("claude-haiku-5-5", 600u64, ts))?
+        assert dispatch_cli(["quota", "--claude-dir", "/logs", "--exclude-model", "claude-haiku-*",
+            "--exclude-model", "claude-opus-5-6", "--json"]) == 0u8
+        let q = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert q.entries.len() == 0u64
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["quota", "--claude-dir", "/logs", "--include-excluded", "--json"]) == 0u8
+        assert std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?.entries.len() == 3u64
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "Build parser in Blood", "--instance", "a:claude:/logs",
+            "--pin-model", "claude-fable-demo", "--exclude-model", "claude-opus-*", "--json"]) == 0u8
+        let result = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        for c in result.candidates {
+            assert !c.model.starts_with("claude-fable-") && c.model != "claude-opus-5-6"
+        }
+        let policy = parse_policy_toml("excluded_models = [\"claude-fable-*\", \"claude-opus-5-6\"]")
+        let learn = run_learn_instances(instances_from_legacy_dirs("/logs", ""), 7u64, 0u64, .Some(policy.clone()))
+        assert learn.stats.len() == 1u64
+        assert learn.stats[0u64].model == "claude-haiku-5-5"
+        let fb = suggest_qualified_fallback_with_policy(TaskBucket.BloodPkg, "gpt-6.3-astra", .Some(policy))
+        assert fb == "gemini-4-neon"
+    }
+}
+
+test "account quota native T3 custom root cached pick and explicit precedence" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/fixture")
+        write_fixture("/fixture/.t3/userdata/settings.json", r#"{"providerInstances":{"claudeAgent":{"driver":"claudeAgent","config":{"homePath":"/profiles/writer"}}}}"#)?
+        std.sys.Fs.make_dir_all("/fixture/.t3/userdata/providers/codex/metadata")?
+        write_fixture("/profiles/writer/projects/chat.jsonl", usage_line("claude-opus-5-6", 300u64, ts_ago(std.time.wall_ns(), 60i64)))?
+        assert dispatch_cli(["quota", "--json"]) == 0u8
+        let q = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert q.entries.len() == 1u64 && q.entries[0u64].instance_id == "claudeAgent"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--role", "worker", "--lang", "python", "--json"]) == 0u8
+        let p = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert p.account_instance == "claudeAgent" && p.provider_instance_id == p.account_instance
+        assert p.burn_tokens_per_min == 10.0 && p.eta_to_5h_cap_min == .Some(2499970.0)
+        write_fixture("/manual.toml", "[[instance]]\nid = \"chosen\"\nprovider = \"claude\"\ndir = \"/profiles/writer/projects\"\nprovider_instance_id = \"override\"\n")?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--role", "worker", "--instances", "/manual.toml", "--json"]) == 0u8
+        let manual = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert manual.account_instance == "chosen" && manual.provider_instance_id == "override"
+    }
+}
+
+// This layer checks the exact executable, argv and deadline. It cannot reach a host.
+priv layer MockBssh: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program != "/mock/bssh" || cmd.args.len() != 8u64 || cmd.timeout_ns < 5000000000u64 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "")
+        }
+        let host = cmd.args[3u64]
+        if std.text.join(cmd.args, " ") != "exec --timeout 5s $host -- broute quota --json" {
+            fail std.sys.io(std.sys.IoKind.Invalid, "")
+        }
+        if host == "offline" { fail std.sys.io(std.sys.IoKind.TimedOut, "") }
+        let json = r#"{"version":"1.1.0","host":"test-node","window_hours":5,"weekly_days":7,"generated_at":"","files_scanned":1,"bytes_scanned":100,"elapsed_ms":1.0,"entries":[{"instance_id":"a","provider":"claude","model":"claude-haiku-5-5-low","tokens_5h":300,"tokens_7d":600,"burn_tokens_per_min":10.0,"headroom_pct":87.0}]}"#
+        std.sys.Output { status: .Code { code: 0u8 }, stdout: if host == "bad" { "invalid" } else { json }, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1u32 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() { () }
+    fn exit(_code: u8) { () }
+}
+
+test "account quota remote joins local once and tolerates timeout and invalid JSON" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, MockBssh } {
+        std.sys.Env.Test.set("BROUTE_BSSH_BIN", "/mock/bssh")
+        let ts = ts_ago(std.time.wall_ns(), 60i64)
+        let log = usage_line("claude-opus-5-6", 300u64, ts)
+        log.push(usage_line("claude-sonnet-5-5", 300u64, ts))
+        write_fixture("/local/chat.jsonl", log)?
+        assert dispatch_cli(["quota", "--instance", "a:claude:/local", "--no-cache",
+            "--remote", "ok", "--remote", "offline", "--remote", "duplicate", "--remote", "bad", "--json"]) == 0u8
+        let q = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert q.remote_errors.len() == 2u64
+        assert q.remote_errors[0u64].contains("offline")
+        assert q.remote_errors[1u64].contains("bad")
+        assert q.entries.len() == 3u64 && q.total_tokens_5h == 900u64
+        assert q.total_tokens_7d == 1200u64
+        for e in q.entries {
+            assert e.account_tokens_5h == 900u64 && e.account_tokens_7d == 1200u64
+            assert e.burn_tokens_per_min == 30.0
+            assert e.eta_to_5h_cap_min == .Some(24999100.0 / 30.0)
+            assert e.headroom_pct == 87.0
+        }
+    }
+}
+
+test "account quota cumulative Codex only bills recent deltas in burn" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let now = std.time.wall_ns()
+        let old = ts_ago(now, 3600i64)
+        let recent = ts_ago(now, 60i64)
+        let log = "{\"timestamp\":\"$old\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.3-astra\"}}\n"
+        log.push("{\"timestamp\":\"$old\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":3000}}}}\n")
+        log.push("{\"timestamp\":\"$recent\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":3300}}}}\n")
+        write_fixture("/codex/chat.jsonl", log)?
+        let q = run_quota_instances(instances_from_legacy_dirs("", "/codex"), 5u64, 7u64, .None)
+        assert q.entries[0u64].tokens_5h == 3300u64
+        assert q.entries[0u64].burn_tokens_per_min == 10.0
+    }
+}
+
+test "account quota file groups legacy rows without promoting historical errors to a block" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Env.Test } {
+        let snap = QuotaSnapshot { entries: [
+            QuotaEntry { instance_id: "one", model: "claude-haiku-5-5", tokens_5h: 15000000u64, headroom_pct: 95.0 },
+            QuotaEntry { instance_id: "one", model: "claude-opus-5-6", tokens_5h: 10000000u64, headroom_pct: 80.0, recent_429: 4u64 },
+            QuotaEntry { instance_id: "two", model: "claude-opus-5-6", headroom_pct: 10.0 },
+        ] }
+        write_fixture("/reports/old.json", std.json.encode(snap))?
+        let pooled = load_quota_snapshot("/reports/old.json")?
+        assert pooled.entries[0u64].account_tokens_5h == 25000000u64
+        assert pooled.entries[0u64].headroom_pct == 0.0 && !pooled.entries[0u64].cooldown_active
+        let p = pick_model(.None, "Build parser in Blood", [], .Some(pooled), .None)
+        assert p.account_instance == "two" && p.model == "claude-opus-5-6"
+    }
+}

@@ -4,8 +4,8 @@ namespace broute
 // Supports:
 //   1. Repeatable CLI flags: --instance <id>:<provider>:<path>[:tag1,tag2]
 //   2. Config file: --instances PATH (instances.toml or JSON)
-//   3. Zero-config auto-discovery of local multi-account dirs with clean anonymized IDs
-//      (claude-1, claude-2, codex-1, antigravity-1, factory-droid-1, muse-1 — NEVER leaking private names).
+//   3. Local directory discovery with synthetic IDs until T3 or explicit labels resolve
+//      (for example claude-1 and codex-1). Never derive an ID from a private directory name.
 
 pub fn expand_tilde(path: str) -> str needs { std.sys.Env } {
     if path == "~" {
@@ -289,12 +289,13 @@ pub fn discover_local_instances() -> Vec<InstanceConfig> needs { std.sys.Env, st
     for tname in t3_codex_dirs {
         let base = std.path.join(t3_codex_root, tname)
         let sess_dir = std.path.join(base, "sessions")
-        let target = if path_exists_quiet(sess_dir) { sess_dir } else { base }
-        if path_exists_quiet(target) {
+        // T3 also stores launcher metadata here. An empty metadata directory
+        // must never become an apparently fresh account in the picker.
+        if path_exists_quiet(sess_dir) {
             out.push(InstanceConfig {
                 id: "codex-${codex_idx}",
                 provider: "codex",
-                dir: target,
+                dir: sess_dir,
                 role_tags: ["worker"],
                 enabled: true,
             })
@@ -512,6 +513,12 @@ pub fn load_instance_label_map(path: str) -> Map<str, str> needs { std.sys.Env, 
 // Strictly read-only T3 providerInstances metadata reader (reads $HOME/.t3/userdata/settings.json
 // if present; never fails if missing, never reads secrets/tokens, never hardcodes any user path).
 pub fn load_t3_instance_map_from_file(settings_path: str, home: str) -> Map<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let homes = Vec.new<InstanceConfig>()
+    read_t3_settings(settings_path, home, mut homes)
+}
+
+priv fn read_t3_settings(settings_path: str, home: str, mut homes: Vec<InstanceConfig>) -> Map<str, str>
+    needs { std.sys.Env, std.sys.Fs } {
     let out: Map<str, str> = Map.new<str, str>()
     if settings_path.len() == 0u64 || !path_exists_quiet(settings_path) {
         return out
@@ -532,6 +539,7 @@ pub fn load_t3_instance_map_from_file(settings_path: str, home: str) -> Map<str,
                         if inst_key.len() == 0u64 { continue }
                         let entry = fld.value
                         if !(entry.kind()? is .Object) { continue }
+                        if !entry.bool_or("enabled", true)? { continue }
                         let driver: str = match entry.opt_str_raw("driver")? {
                             .Some(d) => std.text.from_utf8_lossy(d).trim(),
                             .None => "",
@@ -545,8 +553,31 @@ pub fn load_t3_instance_map_from_file(settings_path: str, home: str) -> Map<str,
                             }
                         }
 
+                        if (driver == "codex" || driver == "claudeAgent" || driver == "antigravity") && home != "" {
+                            let root = std.path.join(std.path.join(home, ".t3/userdata/providers"), driver)
+                            for key in [inst_key.clone(), sha256_hex_str(inst_key)] {
+                                let dir = std.path.join(root, key)
+                                if driver == "antigravity" {
+                                    register_dir_label(mut out, std.path.join(dir, "antigravity-acp/brain"), inst_key)
+                                } else {
+                                    register_dir_label(mut out, dir, inst_key)
+                                }
+                            }
+                        }
                         if home_path.len() > 0u64 {
                             register_dir_label(mut out, home_path, inst_key)
+                            if driver == "codex" || driver == "claudeAgent" {
+                                let claude = driver == "claudeAgent"
+                                let leaf = if claude { "projects" } else { "sessions" }
+                                let dir = std.path.join(norm_dir_key(home_path), leaf)
+                                if path_exists_quiet(dir) {
+                                    homes.push(InstanceConfig {
+                                        id: inst_key.clone(), provider_instance_id: inst_key.clone(),
+                                        provider: if claude { "claude" } else { "codex" },
+                                        dir: dir, role_tags: ["worker"], enabled: true,
+                                    })
+                                }
+                            }
                         } else if home.len() > 0u64 {
                             if driver == "claudeAgent" {
                                 register_dir_label(mut out, std.path.join(home, ".claude"), inst_key)
@@ -558,14 +589,6 @@ pub fn load_t3_instance_map_from_file(settings_path: str, home: str) -> Map<str,
                             } else if driver == "acpRegistry" && bytes_contains_ci(inst_key, "factory_droid") && !bytes_contains_ci(inst_key, "personal") {
                                 register_dir_label(mut out, std.path.join(home, ".factory"), inst_key)
                             }
-                        }
-                        if driver == "antigravity" && home.len() > 0u64 {
-                            let h = sha256_hex_str(inst_key)
-                            let ag_brain = std.path.join(
-                                std.path.join(home, ".t3/userdata/providers/antigravity"),
-                                "${h}/antigravity-acp/brain",
-                            )
-                            register_dir_label(mut out, ag_brain, inst_key)
                         }
                     }
                 }
@@ -593,14 +616,22 @@ pub fn annotate_instance_labels(
     explicit_map: Option<Map<str, str>>,
     auto_t3: bool,
 ) -> Vec<InstanceConfig> needs { std.sys.Env, std.sys.Fs } {
-    let t3_map: Map<str, str> = if auto_t3 {
-        load_t3_instance_map_from_home()
+    let homes = Vec.new<InstanceConfig>()
+    let home = std.sys.Env.var("HOME") ?? ""
+    let t3_map: Map<str, str> = if auto_t3 && home != "" {
+        read_t3_settings(std.path.join(home, ".t3/userdata/settings.json"), home, mut homes)
     } else {
         Map.new<str, str>()
     }
 
     let out: Vec<InstanceConfig> = Vec.new<InstanceConfig>()
-    for inst in instances {
+    let discovered = clone_instances(instances)
+    let known_dirs = Set.new<str>()
+    for inst in instances { known_dirs.insert(norm_dir_key(inst.dir)) }
+    for extra in move homes {
+        if known_dirs.insert(extra.dir.clone()) { discovered.push(move extra) }
+    }
+    for inst in discovered {
         let label: str = inst.provider_instance_id.clone()
         let dir_norm = if inst.dir.len() > 0u64 { norm_dir_key(inst.dir) } else { "" }
 
@@ -626,11 +657,15 @@ pub fn annotate_instance_labels(
             }
         }
 
+        let tags = inst.role_tags.clone()
+        if inst.provider == "antigravity" && label.ends_with("-fenced") && !tags.contains("fenced") {
+            tags.push("fenced")
+        }
         out.push(InstanceConfig {
-            id: inst.id.clone(),
+            id: if label != "" && auto_t3 { label.clone() } else { inst.id.clone() },
             provider: inst.provider.clone(),
             dir: inst.dir.clone(),
-            role_tags: inst.role_tags.clone(),
+            role_tags: tags,
             enabled: inst.enabled,
             provider_instance_id: label,
         })

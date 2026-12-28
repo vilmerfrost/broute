@@ -31,6 +31,9 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - Test pivots at three and reroutes at five identical failures. Include a reset case and an incremental watch escalation. Measure the 2 ms offline routing target separately from process startup. Timing assertions must allow at least 5000 ms.
 - Preserve multi-provider account-shift-first routing (`--live-quota`), zero superseded-model selection, incremental `pread` spin detection, and `BROUTE_OFF=1` scoping (`pick` and MCP only; does NOT stop `spin-check`/`quota`).
 - The quota cache lists local transcript paths: keep it and its staging file at mode `0600` (`write_private_atomic`), never `std.sys.Fs.write_atomic` (always `0644`). `--merge-quota` counts byte-identical snapshots once.
+- Pool 5h and 7d usage, cooldowns and 30-minute burn by `instance_id` before filtering. Keep model tokens additive. Count repeated account totals once per source. Strip effort only for billing and preserve exact skill IDs.
+- Resolve real T3 IDs from read-only settings for quota and pick. Honor explicit overrides. Keep synthetic fallback IDs free of directory names. A cached pick must never scan transcripts.
+- Exercise `--exclude-model` on quota, pick, learn and watch fallbacks. Default to `claude-fable-*`. Test `--remote` with a mock `BROUTE_BSSH_BIN` and cover unreachable hosts. Supply `std.tasks.PoolTasks` to CLI tests for parallel directory discovery.
 - Keep `package.blood` `version` equal to `VERSION` in `types.blood`.
-- Keep unit tests in `route_tests.blood`, `slice2_tests.blood`, `watch_quota_tests.blood` and `skill_routing_tests.blood` passing with `0` lint findings.
+- Keep unit tests in `route_tests.blood`, `slice2_tests.blood`, `watch_quota_tests.blood`, `skill_routing_tests.blood` and `account_tests.blood` passing with `0` lint findings.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, account IDs, client names, or secrets.

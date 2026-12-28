@@ -193,7 +193,7 @@ INSERT INTO orchestration_v2_projection_runs VALUES
 }
 
 test "skill_spin_three_five_reset_and_session_scoped_pick" {
-    provide { std.sys.Env.Test, std.sys.Clock.Live, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.Clock.Live, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         let path = "/logs/active.jsonl"
         let lines = "{\"type\":\"turn_context\",\"payload\":{\"model\":\"claude-opus-5-6\"}}\n"
         assert command_signature("exec", "check   a") == command_signature("exec", " check a ")
@@ -228,7 +228,7 @@ test "skill_spin_three_five_reset_and_session_scoped_pick" {
 }
 
 test "skill_jsonl_stdin_cli_policy_and_mcp_share_offline_matrix" {
-    provide { std.sys.Env.Test, std.sys.Clock.Live, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.Clock.Live, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         std.sys.Env.Test.set("XDG_CACHE_HOME", "/cache")
         let line = std.json.encode(skill_sample("gpt-6.3-astra", true))
         let input = ""

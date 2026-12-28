@@ -7,6 +7,10 @@
 3. `pick` and `broute_pick` share the offline picker. Qualification, supersession, decline history and active session failures constrain eligibility. Each model gets one quality score. Availability determines whether it can run, then headroom orders sibling accounts. No cost or quota enters quality.
 4. `spin-check` reports peak failure streaks. `watch` follows appends and emits threshold crossings. `pick --session` uses the current streak to avoid penalizing a recovered session.
 
+## Quota data flow
+
+Directory discovery resolves T3 instance IDs before scanning. The CLI lists independent roots in parallel and keeps a single cache writer. Each file retains recent usage timestamps and parser offsets. Local scans, cached picks and host merges apply one account pool to each visible model row. The router uses this pool for account health. Exclusions constrain the eligible model list. Only an explicit `quota --remote` starts bssh.
+
 ## Core Safety & Quality Invariants
 
 1. **Qualification before quota:** A task category ONLY considers models in its qualified tier (backed by historical win rates + explicit policy rules). Free quota alone never downgrades a critical task.
