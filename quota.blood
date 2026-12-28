@@ -1429,7 +1429,7 @@ pub fn run_quota_instances_cached(
         }
     }
 
-    if cache_enabled && (cache_dirty || next_cache_entries.len() != initial_cache_count) {
+    if cache_enabled && (cache_dirty || next_cache_entries.len() != initial_cache_count || quota_cache_mode_is_loose(cache_path)) {
         save_quota_cache_quiet(cache_path, window_hours, weekly_days, now_ns, move next_cache_entries)
     }
 

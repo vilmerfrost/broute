@@ -1,6 +1,6 @@
 # broute Status
 
-- **Toolchain:** Blood `0.0.23`
+- **Toolchain:** Blood `0.0.25`
 - **Status:** **Slice 0 + Slice 1 + Slice 2 complete** (`broute learn`, `broute spin-check`, `broute pick --live-quota`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, strict latest-model supersession, and Antigravity [P0] / Factory Droid / Muse support)
 
 ## Milestones

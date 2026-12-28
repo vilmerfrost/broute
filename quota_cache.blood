@@ -10,9 +10,12 @@ namespace broute
 //   `byte_offset` via `read_at` and parse ONLY newly appended tail bytes.
 // - File shrank/rotated (`size_bytes < byte_offset`) -> re-parse from byte 0 cleanly.
 // - Prunes entries for deleted files; saves atomically; degrades silently on read-only cache dir.
+// - Owner-only: the cache lists local transcript paths, so it and its staging file are mode `0600`.
+//   A looser cache from an older broute is rewritten as `0600` on the next run, even a warm one.
 
 pub const QUOTA_CACHE_SCHEMA_VERSION: u64 = 1u64
 pub const QUOTA_CACHE_RECENT_MSG_IDS_CAP: u64 = 4u64
+pub const QUOTA_CACHE_MODE: u32 = 0o600u32
 
 @derive(std.Eq, std.Json)
 pub struct CachedFileModelStat {
@@ -130,6 +133,33 @@ pub fn load_quota_cache(
     out
 }
 
+/// True when an existing cache grants any group or other access and so must be rewritten.
+pub fn quota_cache_mode_is_loose(cache_path: str) -> bool needs { std.sys.Fs } {
+    try {
+        (std.sys.Fs.stat(cache_path)?.mode & 0o077u16) != 0u16
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// `std.sys.Fs.write_atomic` always stages at `0644`; this stages at `0600` before any byte lands.
+priv fn write_private_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let staged = std.sys.AtomicFile.create(path, QUOTA_CACHE_MODE)?
+    let write_err: Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(staged, bytes)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    match write_err {
+        .Some(e) => {
+            std.sys.AtomicFile.abort(move staged)
+            fail e
+        },
+        .None => std.sys.AtomicFile.commit(move staged)?,
+    }
+}
+
 pub fn save_quota_cache_quiet(
     cache_path: str,
     window_hours: u64,
@@ -159,7 +189,7 @@ pub fn save_quota_cache_quiet(
                 std.sys.Fs.make_dir_all(dir)?
             }
         }
-        std.sys.Fs.write_atomic(cache_path, payload)?
+        write_private_atomic(cache_path, payload)?
         true
     } catch {
         std.sys.IoError { .. } => false
@@ -490,8 +520,11 @@ pub fn load_and_merge_quota_files(
 ) -> QuotaReport needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let reports: Vec<QuotaReport> = Vec.new<QuotaReport>()
     let labels: Vec<str> = Vec.new<str>()
+    let seen: Set<str> = Set.new<str>()
     for p in paths {
         let text = std.sys.Fs.read_text(p)?
+        // The same snapshot listed twice (or copied) would double that host's usage.
+        if !seen.insert(text.clone()) { continue }
         let rep = std.json.decode<QuotaReport>(text)?
         reports.push(move rep)
         labels.push(path_stem_label(p))

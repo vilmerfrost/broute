@@ -5,7 +5,7 @@
 
 broute suggests which AI model should take a coding task, and spots agents that are stuck. It learns from the Claude Code and Codex transcripts already on your machine, and never changes them. It is a single native [Blood](https://blood-lang.org) binary.
 
-Early work: it only prints advice. It can't switch models for you, and you have to give it your quota numbers yourself.
+It only prints advice and can't switch models for you. It estimates how much quota each account has left from your local transcripts, so you don't have to type in any numbers.
 
 ## The list comes before quota
 
@@ -31,6 +31,24 @@ reason: qualified for multi_file_impl (win=72.0%, n=0, quota=40.0%, 429=0)
 
 The whole command took a median of 2.2 to 2.5 ms in three sets of 300 runs on a busy Apple M5. Starting `/usr/bin/true` took 1.6 ms.
 
+## Quota from your own logs
+
+`broute quota` reads the transcripts on your machine and estimates what each account has left over the last 5 hours and 7 days. It makes no network calls. `pick --live-quota` uses the same numbers.
+
+```sh
+./broute quota                                            # what each account has left
+./broute pick --live-quota --task "Fix the export"        # pick a model with those numbers
+./broute quota --out laptop.json                          # save this machine's numbers
+./broute quota --merge-quota laptop.json,server.json      # add up several machines
+```
+
+- **The first scan is slow, the next ones are not.** broute keeps a cache and reads only new log lines. On one machine with 4.8 GB of logs, the first scan took 3.9 s and the next took 0.07 s. The cache is in `~/.cache/broute/quota-cache.json`. Move it with `--cache PATH` or skip it with `--no-cache`.
+- **The cache is private.** It lists local transcript paths, so only you can read it (mode `0600`).
+- **Merging never counts a file twice.** If you list the same snapshot again, broute ignores the copy.
+- **`--pin-model ID` keeps a model in play.** broute normally drops a model once a newer version of it exists. Repeat the flag to pin several.
+
+The numbers are estimates from token counts and rate-limit errors, not figures from the provider.
+
 ## Stuck agents
 
 `broute spin-check` looks through the last 48 hours of transcripts. Here a test session failed the same way five times (output trimmed):
@@ -51,8 +69,8 @@ It checks once, when you run it. Alerts show a short tag in place of the file pa
 ## Build
 
 ```sh
-blood check && blood test          # needs Blood 0.0.23
-blood build --release -o broute    # makes ./broute, about 750 KB
+blood check && blood test          # needs Blood 0.0.25
+blood build --release -o broute    # makes ./broute, about 1.5 MB
 ```
 
 ## Use
@@ -63,9 +81,9 @@ blood build --release -o broute    # makes ./broute, about 750 KB
 ./broute spin-check --hours 48                            # look for stuck agents
 ```
 
-`--json` works on all three. `BROUTE_OFF=1` turns `pick` off.
+`--json` works on all three, and on `quota`. `BROUTE_OFF=1` turns `pick` off.
 
-Two optional files steer `pick`. Without a quota file, every model counts as having 80% left.
+Two optional files steer `pick`. Without `--live-quota` or a quota file, every model counts as having 80% left.
 
 ```sh
 # --quota-json: how much each model has left, and its recent rate-limit errors
