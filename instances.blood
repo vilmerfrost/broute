@@ -100,6 +100,7 @@ pub fn parse_instances_toml(text: str) -> Vec<InstanceConfig> needs { std.sys.En
     let cur_dir: str = ""
     let cur_tags: Vec<str> = Vec.new<str>()
     let cur_enabled: bool = true
+    let cur_prov_inst: str = ""
 
     for raw_line in text.lines() {
         let line = strip_toml_comment(raw_line)
@@ -114,12 +115,14 @@ pub fn parse_instances_toml(text: str) -> Vec<InstanceConfig> needs { std.sys.En
                     dir: expand_tilde(cur_dir),
                     role_tags: cur_tags,
                     enabled: cur_enabled,
+                    provider_instance_id: cur_prov_inst.clone(),
                 })
                 cur_id = ""
                 cur_prov = ""
                 cur_dir = ""
                 cur_tags = Vec.new<str>()
                 cur_enabled = true
+                cur_prov_inst = ""
             }
             let raw: [u8] = line
             let hdr = std.text.from_utf8_lossy(raw[2..raw.len() - 2u64]).trim()
@@ -137,6 +140,8 @@ pub fn parse_instances_toml(text: str) -> Vec<InstanceConfig> needs { std.sys.En
                     cur_dir = unquote_toml_str(v)
                 } else if k == "role_tags" || k == "tags" {
                     cur_tags = parse_toml_string_array(v)
+                } else if k == "provider_instance_id" || k == "t3_instance" || k == "label" {
+                    cur_prov_inst = unquote_toml_str(v)
                 } else if k == "enabled" {
                     let lv = unquote_toml_str(v)
                     cur_enabled = !(lv == "false" || lv == "FALSE" || lv == "0")
@@ -153,6 +158,7 @@ pub fn parse_instances_toml(text: str) -> Vec<InstanceConfig> needs { std.sys.En
             dir: expand_tilde(cur_dir),
             role_tags: cur_tags,
             enabled: cur_enabled,
+            provider_instance_id: cur_prov_inst,
         })
     }
 
@@ -172,6 +178,7 @@ pub fn load_instances_file(path: str) -> Vec<InstanceConfig> needs { std.sys.Env
                 dir: expand_tilde(inst.dir),
                 role_tags: inst.role_tags.clone(),
                 enabled: inst.enabled,
+                provider_instance_id: inst.provider_instance_id.clone(),
             })
         }
         return out
@@ -395,6 +402,237 @@ pub fn clone_instances(src: Vec<InstanceConfig>) -> Vec<InstanceConfig> {
             dir: inst.dir.clone(),
             role_tags: inst.role_tags.clone(),
             enabled: inst.enabled,
+            provider_instance_id: inst.provider_instance_id.clone(),
+        })
+    }
+    out
+}
+
+priv fn sha256_hex_str(s: str) -> str {
+    let digest = std.crypto.sha256(s)
+    let hex_chars: [u8] = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let byte = digest[i].to_u64()
+        b.push_byte(hex_chars[(byte >> 4u64) & 15u64])
+        b.push_byte(hex_chars[byte & 15u64])
+        i = i + 1u64
+    }
+    bytes_to_str(b)
+}
+
+priv fn norm_dir_key(p: str) -> str needs { std.sys.Env } {
+    let exp = expand_tilde(p.trim())
+    let norm = std.path.normalize(exp)
+    if norm.len() > 1u64 && norm.ends_with("/") {
+        let raw: [u8] = norm
+        return std.text.from_utf8_lossy(raw[0..raw.len() - 1u64])
+    }
+    norm
+}
+
+priv fn register_dir_label(mut m: Map<str, str>, dir_raw: str, label: str) needs { std.sys.Env } {
+    if dir_raw.len() == 0u64 || label.len() == 0u64 { return }
+    let norm = norm_dir_key(dir_raw)
+    if norm.len() > 0u64 {
+        m.insert(norm.clone(), label.clone())
+        m.insert(std.path.join(norm, "sessions"), label.clone())
+        m.insert(std.path.join(norm, "projects"), label.clone())
+    }
+}
+
+// Parse an optional --instance-map file (JSON object { "key": "label" } or TOML key = "label").
+// Keys may be synthetic IDs ("codex-1") OR directory paths ("~/.codex-alt/sessions").
+pub fn load_instance_label_map(path: str) -> Map<str, str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let out: Map<str, str> = Map.new<str, str>()
+    let text = std.sys.Fs.read_text(path)?
+    let trimmed = text.trim()
+    if trimmed.starts_with("{") {
+        let cur = std.json.Cursor.new(trimmed)
+        if cur.kind()? is .Object {
+            while cur.next_field()? is .Some(fld) {
+                let k = std.text.from_utf8_lossy(fld.key_raw).trim()
+                if fld.value.kind()? is .Str {
+                    let v = std.text.from_utf8_lossy(fld.value.as_str_raw()?).trim()
+                    if k.len() > 0u64 && v.len() > 0u64 {
+                        out.insert(k.clone(), v.clone())
+                        if k.contains("/") || k.starts_with("~") {
+                            register_dir_label(mut out, k, v)
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+    // TOML format: "codex-1" = "codex" or [[map]] with id/dir/provider_instance_id
+    let in_block: bool = false
+    let cur_id: str = ""
+    let cur_dir: str = ""
+    let cur_label: str = ""
+    for raw_line in text.lines() {
+        let line = strip_toml_comment(raw_line)
+        if line.len() == 0u64 { continue }
+        if line.starts_with("[[") && line.ends_with("]]") {
+            if in_block && cur_label.len() > 0u64 {
+                if cur_id.len() > 0u64 { out.insert(cur_id.clone(), cur_label.clone()) }
+                if cur_dir.len() > 0u64 { register_dir_label(mut out, cur_dir, cur_label) }
+            }
+            cur_id = ""
+            cur_dir = ""
+            cur_label = ""
+            let raw: [u8] = line
+            let hdr = std.text.from_utf8_lossy(raw[2..raw.len() - 2u64]).trim()
+            in_block = hdr == "map" || hdr == "mapping" || hdr == "mappings"
+            continue
+        }
+        if split_toml_kv(line) is .Some((k_raw, v_raw)) {
+            let k = unquote_toml_str(k_raw)
+            let v = unquote_toml_str(v_raw)
+            if in_block {
+                if k == "id" { cur_id = v }
+                else if k == "dir" || k == "path" { cur_dir = v }
+                else if k == "provider_instance_id" || k == "t3_instance" || k == "label" { cur_label = v }
+            } else if k.len() > 0u64 && v.len() > 0u64 {
+                out.insert(k.clone(), v.clone())
+                if k.contains("/") || k.starts_with("~") {
+                    register_dir_label(mut out, k, v)
+                }
+            }
+        }
+    }
+    if in_block && cur_label.len() > 0u64 {
+        if cur_id.len() > 0u64 { out.insert(cur_id, cur_label.clone()) }
+        if cur_dir.len() > 0u64 { register_dir_label(mut out, cur_dir, cur_label) }
+    }
+    out
+}
+
+// Strictly read-only T3 providerInstances metadata reader (reads $HOME/.t3/userdata/settings.json
+// if present; never fails if missing, never reads secrets/tokens, never hardcodes any user path).
+pub fn load_t3_instance_map_from_file(settings_path: str, home: str) -> Map<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Map<str, str> = Map.new<str, str>()
+    if settings_path.len() == 0u64 || !path_exists_quiet(settings_path) {
+        return out
+    }
+    let text: str = try {
+        std.sys.Fs.read_text(settings_path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return out
+    }
+    let _ = try {
+        let cur = std.json.Cursor.new(text)
+        if cur.kind()? is .Object {
+            if cur.opt_field("providerInstances")? is .Some(pi_cur) {
+                if pi_cur.kind()? is .Object {
+                    let pi = pi_cur
+                    while pi.next_field()? is .Some(fld) {
+                        let inst_key = std.text.from_utf8_lossy(fld.key_raw).trim()
+                        if inst_key.len() == 0u64 { continue }
+                        let entry = fld.value
+                        if !(entry.kind()? is .Object) { continue }
+                        let driver: str = match entry.opt_str_raw("driver")? {
+                            .Some(d) => std.text.from_utf8_lossy(d).trim(),
+                            .None => "",
+                        }
+                        let home_path: str = ""
+                        if entry.opt_field("config")? is .Some(cfg) {
+                            if cfg.kind()? is .Object {
+                                if cfg.opt_str_raw("homePath")? is .Some(hp) {
+                                    home_path = std.text.from_utf8_lossy(hp).trim()
+                                }
+                            }
+                        }
+
+                        if home_path.len() > 0u64 {
+                            register_dir_label(mut out, home_path, inst_key)
+                        } else if home.len() > 0u64 {
+                            if driver == "claudeAgent" {
+                                register_dir_label(mut out, std.path.join(home, ".claude"), inst_key)
+                            } else if driver == "codex" {
+                                register_dir_label(mut out, std.path.join(home, ".codex"), inst_key)
+                            } else if driver == "muse" && !bytes_contains_ci(inst_key, "fenced") {
+                                register_dir_label(mut out, std.path.join(home, ".local/share/muse"), inst_key)
+                                register_dir_label(mut out, std.path.join(home, ".muse"), inst_key)
+                            } else if driver == "acpRegistry" && bytes_contains_ci(inst_key, "factory_droid") && !bytes_contains_ci(inst_key, "personal") {
+                                register_dir_label(mut out, std.path.join(home, ".factory"), inst_key)
+                            }
+                        }
+                        if driver == "antigravity" && home.len() > 0u64 {
+                            let h = sha256_hex_str(inst_key)
+                            let ag_brain = std.path.join(
+                                std.path.join(home, ".t3/userdata/providers/antigravity"),
+                                "${h}/antigravity-acp/brain",
+                            )
+                            register_dir_label(mut out, ag_brain, inst_key)
+                        }
+                    }
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    out
+}
+
+pub fn load_t3_instance_map_from_home() -> Map<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(h) => h,
+        .None => return Map.new<str, str>(),
+    }
+    if home.len() == 0u64 { return Map.new<str, str>() }
+    let settings_path = std.path.join(home, ".t3/userdata/settings.json")
+    load_t3_instance_map_from_file(settings_path, home)
+}
+
+pub fn annotate_instance_labels(
+    instances: Vec<InstanceConfig>,
+    explicit_map: Option<Map<str, str>>,
+    auto_t3: bool,
+) -> Vec<InstanceConfig> needs { std.sys.Env, std.sys.Fs } {
+    let t3_map: Map<str, str> = if auto_t3 {
+        load_t3_instance_map_from_home()
+    } else {
+        Map.new<str, str>()
+    }
+
+    let out: Vec<InstanceConfig> = Vec.new<InstanceConfig>()
+    for inst in instances {
+        let label: str = inst.provider_instance_id.clone()
+        let dir_norm = if inst.dir.len() > 0u64 { norm_dir_key(inst.dir) } else { "" }
+
+        if explicit_map is .Some(em) {
+            if em.lookup(inst.id) is .Some(v) {
+                label = v
+            } else if dir_norm.len() > 0u64 {
+                if em.lookup(dir_norm) is .Some(v2) {
+                    label = v2
+                }
+            }
+        }
+        if label.len() == 0u64 && auto_t3 {
+            if dir_norm.len() > 0u64 {
+                if t3_map.lookup(dir_norm) is .Some(v3) {
+                    label = v3
+                }
+            }
+            if label.len() == 0u64 {
+                if t3_map.lookup(inst.id) is .Some(v4) {
+                    label = v4
+                }
+            }
+        }
+
+        out.push(InstanceConfig {
+            id: inst.id.clone(),
+            provider: inst.provider.clone(),
+            dir: inst.dir.clone(),
+            role_tags: inst.role_tags.clone(),
+            enabled: inst.enabled,
+            provider_instance_id: label,
         })
     }
     out

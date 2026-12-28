@@ -436,3 +436,146 @@ test "mcp_slice2_instance_id_supersession_tag_explicit_and_broute_off" {
         assert off_p.reason.contains("BROUTE_OFF")
     }
 }
+
+test "pinned_fallback_model_never_superseded_by_newer_minor_in_logs" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let now_ns: i64 = std.time.wall_ns()
+        let t_5m = ts_ago(now_ns, 300i64)
+
+        // Policy pins gpt-6.1-sol via fallback_order + pinned_models; logs contain gpt-6.2-sol!
+        let pol_toml = "pinned_models = [\"gpt-6.1-sol\"]\nfallback_order = [\"gpt-6.3-astra\", \"gpt-6.1-sol\", \"gpt-6.2-sol\"]\n"
+        write_fixture("/pin/policy.toml", pol_toml)?
+        let pol = load_policy_config("/pin/policy.toml")?
+
+        let sup_idx = build_supersession_index(.Some(pol.clone()), ["gpt-6.3-astra", "gpt-6.1-sol", "gpt-6.2-sol", "claude-opus-5-5"])
+        // Pinned gpt-6.1-sol MUST stay eligible even when gpt-6.2-sol is present!
+        assert !is_model_superseded(sup_idx, "gpt-6.1-sol")
+        assert is_model_eligible(sup_idx, "gpt-6.1-sol")
+        assert !is_model_superseded(sup_idx, "gpt-6.2-sol")
+        // Unpinned older model claude-opus-5-5 is still superseded!
+        assert is_model_superseded(sup_idx, "claude-opus-5-5")
+
+        // Verify --pin-model and --no-supersede CLI flags on `broute quota` preserve gpt-6.1-sol when gpt-6.2-sol is in logs.
+        let cx = std.bytes.Bytes.with_capacity(1024u64)
+        cx.push_str("{\"timestamp\":\"${t_5m}\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.1-sol\"}}\n")
+        cx.push_str("{\"timestamp\":\"${t_5m}\",\"type\":\"token_usage_record\",\"payload\":{\"model\":\"gpt-6.1-sol\",\"usage\":{\"input_tokens\":5000,\"output_tokens\":800}}}\n")
+        cx.push_str("{\"timestamp\":\"${t_5m}\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.2-sol\"}}\n")
+        cx.push_str("{\"timestamp\":\"${t_5m}\",\"type\":\"token_usage_record\",\"payload\":{\"model\":\"gpt-6.2-sol\",\"usage\":{\"input_tokens\":4000,\"output_tokens\":700}}}\n")
+        write_fixture("/pin_codex/sess.jsonl", bytes_to_str(cx))?
+
+        let rc_q = dispatch_cli(["quota", "--instance", "codex-1:codex:/pin_codex", "--pin-model", "gpt-6.1-sol", "--json"])
+        assert rc_q == 0u8
+        let qrep = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !qrep.superseded_filtered.contains("gpt-6.1-sol")
+        let saw_61: bool = false
+        let saw_62: bool = false
+        for e in qrep.entries {
+            if e.model == "gpt-6.1-sol" { saw_61 = true }
+            if e.model == "gpt-6.2-sol" { saw_62 = true }
+        }
+        assert saw_61
+        assert saw_62
+
+        // Also verify --no-supersede keeps every model eligible without explicit pins.
+        let ns_pol = apply_cli_policy_overrides(.None, Vec.new<str>(), Vec.new<str>(), true)
+        let ns_idx = build_supersession_index(ns_pol, ["gpt-6.1-sol", "gpt-6.2-sol"])
+        assert !is_model_superseded(ns_idx, "gpt-6.1-sol")
+    }
+}
+
+test "antigravity_call_mcp_tool_spin_grouping_by_server_and_tool" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
+        // Case A: 6 consecutive failing `call_mcp_tool` calls to 6 DISTINCT (ServerName, ToolName) pairs -> 0 spin alerts!
+        let distinct_jl = std.bytes.Bytes.with_capacity(4096u64)
+        distinct_jl.push_str("{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"Inspect repository structure\"}\n")
+        let pairs: Vec<(str, str)> = [
+            ("worker-toolpack", "code_search"),
+            ("worker-toolpack", "code_read"),
+            ("worker-toolpack", "code_glob"),
+            ("worker-toolpack", "git_inspect"),
+            ("vitals", "system_status"),
+            ("vitals", "ports"),
+        ]
+        let step: u64 = 1u64
+        for p in pairs {
+            distinct_jl.push_str("{\"step_index\":${step},\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon\",\"input_tokens\":500,\"output_tokens\":80,\"tool_calls\":[{\"name\":\"call_mcp_tool\",\"args\":{\"ServerName\":\"\\\"${p.0}\\\"\",\"ToolName\":\"\\\"${p.1}\\\"\"}}]}\n")
+            step = step + 1u64
+            distinct_jl.push_str("{\"step_index\":${step},\"type\":\"GENERIC\",\"status\":\"ERROR\",\"error\":\"not found\"}\n")
+            step = step + 1u64
+        }
+        write_fixture("/ag_spin/distinct.jsonl", bytes_to_str(distinct_jl))?
+
+        let rep_ok = run_spin_check_instances(Vec.new<InstanceConfig>(), 0u64, "/ag_spin/distinct.jsonl", .None)
+        assert rep_ok.files_scanned == 1u64
+        assert rep_ok.alerts.len() == 0u64
+
+        // Case B: 6 consecutive failing `call_mcp_tool` calls to the SAME (ServerName, ToolName) -> spin caught!
+        let same_jl = std.bytes.Bytes.with_capacity(4096u64)
+        same_jl.push_str("{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"Search for symbol\"}\n")
+        let s2: u64 = 1u64
+        while s2 <= 12u64 {
+            same_jl.push_str("{\"step_index\":${s2},\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon\",\"input_tokens\":500,\"output_tokens\":80,\"tool_calls\":[{\"name\":\"call_mcp_tool\",\"args\":{\"ServerName\":\"\\\"worker-toolpack\\\"\",\"ToolName\":\"\\\"code_search\\\"\"}}]}\n")
+            s2 = s2 + 1u64
+            same_jl.push_str("{\"step_index\":${s2},\"type\":\"GENERIC\",\"status\":\"ERROR\",\"error\":\"timeout\"}\n")
+            s2 = s2 + 1u64
+        }
+        write_fixture("/ag_spin/same.jsonl", bytes_to_str(same_jl))?
+
+        let rep_spin = run_spin_check_instances(Vec.new<InstanceConfig>(), 0u64, "/ag_spin/same.jsonl", .None)
+        assert rep_spin.files_scanned == 1u64
+        assert rep_spin.alerts.len() == 1u64
+        assert rep_spin.alerts[0u64].kind == "REPEATED_TOOL_ERROR"
+        assert rep_spin.alerts[0u64].tool == "mcp:worker-toolpack:code_search"
+    }
+}
+
+test "quota_instance_label_mapping_explicit_and_t3_settings" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let now_ns: i64 = std.time.wall_ns()
+        let t_4m = ts_ago(now_ns, 240i64)
+
+        std.sys.Env.Test.set("HOME", "/home/demo")
+        std.sys.Fs.make_dir_all("/home/demo/.codex/sessions")?
+        std.sys.Fs.make_dir_all("/home/demo/.codex-plan100/sessions")?
+        std.sys.Fs.make_dir_all("/home/demo/.t3/userdata")?
+
+        // Minimal T3 settings.json with providerInstances (no secrets!)
+        let t3_cfg = "{\"providerInstances\":{\"codex\":{\"driver\":\"codex\"},\"codex_codex_100_plan\":{\"driver\":\"codex\",\"config\":{\"homePath\":\"/home/demo/.codex-plan100\"}}}}"
+        write_fixture("/home/demo/.t3/userdata/settings.json", t3_cfg)?
+
+        let log_a = "{\"timestamp\":\"${t_4m}\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.3-astra\"}}\n{\"timestamp\":\"${t_4m}\",\"type\":\"token_usage_record\",\"payload\":{\"model\":\"gpt-6.3-astra\",\"usage\":{\"input_tokens\":8000,\"output_tokens\":900}}}\n"
+        write_fixture("/home/demo/.codex/sessions/a.jsonl", log_a)?
+        write_fixture("/home/demo/.codex-plan100/sessions/b.jsonl", log_a)?
+
+        // 1. Auto-read T3 metadata read-only during `broute quota`
+        let rc_auto = dispatch_cli(["quota", "--json"])
+        assert rc_auto == 0u8
+        let rep_auto = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        let saw_codex: bool = false
+        let saw_plan100: bool = false
+        for e in rep_auto.entries {
+            if e.instance_id == "codex-1" && e.provider_instance_id == "codex" { saw_codex = true }
+            if e.instance_id == "codex-2" && e.provider_instance_id == "codex_codex_100_plan" { saw_plan100 = true }
+        }
+        assert saw_codex
+        assert saw_plan100
+        let tbl = format_quota_table(rep_auto)
+        assert tbl.contains("T3_INSTANCE")
+        assert tbl.contains("codex_codex_100_plan")
+
+        // 2. Explicit --instance-map overrides labels cleanly
+        write_fixture("/home/demo/map.json", "{\"codex-1\":\"custom_primary\",\"/home/demo/.codex-plan100/sessions\":\"custom_secondary\"}")?
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_map = dispatch_cli(["quota", "--instance-map", "/home/demo/map.json", "--json"])
+        assert rc_map == 0u8
+        let rep_map = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        let saw_c1: bool = false
+        let saw_c2: bool = false
+        for e in rep_map.entries {
+            if e.instance_id == "codex-1" && e.provider_instance_id == "custom_primary" { saw_c1 = true }
+            if e.instance_id == "codex-2" && e.provider_instance_id == "custom_secondary" { saw_c2 = true }
+        }
+        assert saw_c1
+        assert saw_c2
+    }
+}

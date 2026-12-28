@@ -98,6 +98,7 @@ pub struct InstanceConfig {
     pub dir: str,
     pub role_tags: Vec<str> = Vec.new<str>(),
     pub enabled: bool = true,
+    pub provider_instance_id: str = "",
 }
 
 @derive(std.Eq, std.Json)
@@ -164,6 +165,7 @@ pub struct SpinReport {
 @derive(std.Eq, std.Json)
 pub struct QuotaEntry {
     pub instance_id: str = "",
+    pub provider_instance_id: str = "",
     pub model: str,
     pub provider: str = "",
     pub role_tags: Vec<str> = Vec.new<str>(),
@@ -251,6 +253,9 @@ pub struct PolicyConfig {
     pub rules: Vec<PolicyRule> = Vec.new<PolicyRule>(),
     pub deprecated: Vec<DeprecatedRule> = Vec.new<DeprecatedRule>(),
     pub allowed_models: Vec<str> = Vec.new<str>(),
+    pub pinned_models: Vec<str> = Vec.new<str>(),
+    pub fallback_order: Vec<str> = Vec.new<str>(),
+    pub no_supersede: bool = false,
 }
 
 @derive(std.Eq, std.Json)

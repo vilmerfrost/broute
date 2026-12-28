@@ -209,16 +209,37 @@ pub fn classify_task(task: str, files: Vec<str>) -> TaskBucket {
 
 priv fn raw_qualified_for_bucket(bucket: TaskBucket, policy: Option<PolicyConfig>) -> Vec<str> {
     let bname = bucket_name(bucket)
+    let out: Vec<str> = Vec.new<str>()
+    let seen: Set<str> = Set.new<str>()
+    let used_rule: bool = false
     if policy is .Some(p) {
         for r in p.rules {
             if r.bucket == bname && r.qualified_models.len() > 0u64 {
-                let out: Vec<str> = Vec.new<str>()
+                used_rule = true
                 for m in r.qualified_models {
-                    out.push(m.clone())
+                    if seen.insert(m.clone()) { out.push(m.clone()) }
                 }
-                return out
+                break
             }
         }
+        if !used_rule {
+            for dm in default_qualified_models(bucket) {
+                if seen.insert(dm.clone()) { out.push(dm.clone()) }
+            }
+        }
+        for fm in p.fallback_order {
+            let t = fm.trim()
+            if t.len() > 0u64 && seen.insert(t.clone()) {
+                out.push(t)
+            }
+        }
+        for pm in p.pinned_models {
+            let t = pm.trim()
+            if t.len() > 0u64 && seen.insert(t.clone()) {
+                out.push(t)
+            }
+        }
+        return out
     }
     default_qualified_models(bucket)
 }

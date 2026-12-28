@@ -1126,10 +1126,14 @@ pub fn run_quota_instances(
     }
 
     let tags_by_inst: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    let label_by_inst: Map<str, str> = Map.new<str, str>()
     let files: Vec<FileEntry> = Vec.new<FileEntry>()
     for inst in instances {
         if !inst.enabled || inst.dir.len() == 0u64 { continue }
         tags_by_inst.insert(inst.id.clone(), inst.role_tags.clone())
+        if inst.provider_instance_id.len() > 0u64 {
+            label_by_inst.insert(inst.id.clone(), inst.provider_instance_id.clone())
+        }
         collect_jsonl_files_instance(inst.dir, inst.id, parse_provider(inst.provider), file_cutoff_ns, mut files)
     }
 
@@ -1179,7 +1183,11 @@ pub fn run_quota_instances(
                 superseded_filtered.push(r.model.clone())
             }
         } else {
-            entries.push(compute_quota_entry(r))
+            let entry = compute_quota_entry(r)
+            if label_by_inst.lookup(entry.instance_id) is .Some(lbl) {
+                entry.provider_instance_id = lbl
+            }
+            entries.push(move entry)
         }
     })
 
@@ -1215,6 +1223,7 @@ pub fn quota_snapshot_from_report(rep: QuotaReport) -> QuotaSnapshot {
     for e in rep.entries {
         entries.push(QuotaEntry {
             instance_id: e.instance_id.clone(),
+            provider_instance_id: e.provider_instance_id.clone(),
             model: e.model.clone(),
             provider: e.provider.clone(),
             role_tags: e.role_tags.clone(),
@@ -1275,7 +1284,18 @@ pub fn format_quota_table(rep: QuotaReport) -> str {
         return bytes_to_str(out)
     }
 
+    let has_t3_labels: bool = for e in rep.entries {
+        if e.provider_instance_id.len() > 0u64 {
+            break true
+        }
+    } else {
+        false
+    }
+
     out.push_str(pad_right("INSTANCE", 18u64))
+    if has_t3_labels {
+        out.push_str(pad_right("T3_INSTANCE", 24u64))
+    }
     out.push_str(pad_right("PROVIDER", 14u64))
     out.push_str(pad_right("MODEL", 24u64))
     out.push_str(pad_left("HEADROOM", 9u64))
@@ -1290,6 +1310,10 @@ pub fn format_quota_table(rep: QuotaReport) -> str {
     for e in rep.entries {
         let inst_disp: str = if e.instance_id.len() > 0u64 { e.instance_id.clone() } else { e.provider.clone() }
         out.push_str(pad_right(inst_disp, 18u64))
+        if has_t3_labels {
+            let lbl_disp: str = if e.provider_instance_id.len() > 0u64 { e.provider_instance_id.clone() } else { "-" }
+            out.push_str(pad_right(lbl_disp, 24u64))
+        }
         out.push_str(pad_right(e.provider, 14u64))
         out.push_str(pad_right(e.model, 24u64))
         out.push_str(pad_left("${fmt_fixed1(e.headroom_pct)}%", 9u64))

@@ -13,11 +13,11 @@ priv fn usage_text() -> str {
     let ver = version()
     b.push_str("broute ${ver} — Blood multi-account fleet router, quota estimator & spin watcher\n\n")
     b.push_str("Usage:\n")
-    b.push_str("  broute learn [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--days N] [--limit N] [--out PATH] [--json]\n")
-    b.push_str("  broute spin-check [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--hours N] [--session PATH] [--json]\n")
-    b.push_str("  broute pick [--stats PATH] --task \"...\" [--files f1,f2] [--tag TAG] [--quota-json PATH] [--live-quota] [--instance ID:PROV:PATH]... [--instances PATH] [--policy PATH] [--json]\n")
-    b.push_str("  broute quota [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--window-hours 5] [--weekly-days 7] [--out PATH] [--json]\n")
-    b.push_str("  broute watch [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--alerts-dir PATH] [--interval-ms 1000] [--once] [--max-cycles N] [--json]\n")
+    b.push_str("  broute learn [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--allow-model ID]... [--no-supersede] [--days N] [--limit N] [--out PATH] [--json]\n")
+    b.push_str("  broute spin-check [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--allow-model ID]... [--no-supersede] [--hours N] [--session PATH] [--json]\n")
+    b.push_str("  broute pick [--stats PATH] --task \"...\" [--files f1,f2] [--tag TAG] [--quota-json PATH] [--live-quota] [--instance ID:PROV:PATH]... [--instances PATH] [--instance-map PATH] [--policy PATH] [--pin-model ID]... [--allow-model ID]... [--no-supersede] [--json]\n")
+    b.push_str("  broute quota [--instance ID:PROV:PATH]... [--instances PATH] [--instance-map PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--allow-model ID]... [--no-supersede] [--window-hours 5] [--weekly-days 7] [--out PATH] [--json]\n")
+    b.push_str("  broute watch [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--allow-model ID]... [--no-supersede] [--alerts-dir PATH] [--interval-ms 1000] [--once] [--max-cycles N] [--json]\n")
     b.push_str("  broute mcp [--stats PATH] [--alerts-dir PATH] [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH]\n")
     b.push_str("  broute --version | --help\n")
     bytes_to_str(b)
@@ -95,6 +95,7 @@ priv fn resolve_cli_instances(
                     dir: inst.dir.clone(),
                     role_tags: inst.role_tags.clone(),
                     enabled: inst.enabled,
+                    provider_instance_id: inst.provider_instance_id.clone(),
                 })
             }
         }
@@ -139,6 +140,20 @@ priv fn load_opt_policy(cmd_name: str, policy_path: str) -> Option<Option<Policy
     }
 }
 
+priv fn load_opt_instance_map(cmd_name: str, map_path: str) -> Option<Option<Map<str, str>>> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if map_path.len() == 0u64 {
+        return .Some(.None)
+    }
+    try {
+        .Some(.Some(load_instance_label_map(map_path)?))
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+            write_stderr("broute ${cmd_name}: failed to load --instance-map from ${map_path}")
+            .None
+        }
+    }
+}
+
 priv fn cmd_learn(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let claude_dir: str = ""
     let codex_dir: str = ""
@@ -146,6 +161,9 @@ priv fn cmd_learn(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
     let explicit_specs: Vec<str> = Vec.new<str>()
     let has_explicit_sources: bool = false
     let policy_path: str = ""
+    let pin_models: Vec<str> = Vec.new<str>()
+    let allow_models: Vec<str> = Vec.new<str>()
+    let no_supersede: bool = false
     let days: u64 = 14u64
     let limit: u64 = 0u64
     let out_path: str = ""
@@ -158,6 +176,12 @@ priv fn cmd_learn(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
             return write_stdout(usage_text())
         } else if a == "--json" {
             as_json = true
+        } else if a == "--no-supersede" {
+            no_supersede = true
+        } else if take_opt_val(args, mut i, "--pin-model") is .Some(v) {
+            pin_models.push(v)
+        } else if take_opt_val(args, mut i, "--allow-model") is .Some(v) {
+            allow_models.push(v)
         } else if take_opt_val(args, mut i, "--instance") is .Some(v) {
             explicit_specs.push(v)
             has_explicit_sources = true
@@ -207,7 +231,7 @@ priv fn cmd_learn(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         .None => return 1u8,
     }
     let policy_opt: Option<PolicyConfig> = match load_opt_policy("learn", policy_path) {
-        .Some(p) => p,
+        .Some(p) => apply_cli_policy_overrides(p, pin_models, allow_models, no_supersede),
         .None => return 1u8,
     }
 
@@ -249,6 +273,9 @@ priv fn cmd_spin_check(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
     let explicit_specs: Vec<str> = Vec.new<str>()
     let has_explicit_sources: bool = false
     let policy_path: str = ""
+    let pin_models: Vec<str> = Vec.new<str>()
+    let allow_models: Vec<str> = Vec.new<str>()
+    let no_supersede: bool = false
     let hours: u64 = 48u64
     let session_path: str = ""
     let as_json: bool = false
@@ -260,6 +287,12 @@ priv fn cmd_spin_check(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
             return write_stdout(usage_text())
         } else if a == "--json" {
             as_json = true
+        } else if a == "--no-supersede" {
+            no_supersede = true
+        } else if take_opt_val(args, mut i, "--pin-model") is .Some(v) {
+            pin_models.push(v)
+        } else if take_opt_val(args, mut i, "--allow-model") is .Some(v) {
+            allow_models.push(v)
         } else if take_opt_val(args, mut i, "--instance") is .Some(v) {
             explicit_specs.push(v)
             has_explicit_sources = true
@@ -306,7 +339,7 @@ priv fn cmd_spin_check(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
         }
     }
     let policy_opt: Option<PolicyConfig> = match load_opt_policy("spin-check", policy_path) {
-        .Some(p) => p,
+        .Some(p) => apply_cli_policy_overrides(p, pin_models, allow_models, no_supersede),
         .None => return 1u8,
     }
 
@@ -328,11 +361,15 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     let claude_dir: str = ""
     let codex_dir: str = ""
     let instances_file: str = ""
+    let instance_map_path: str = ""
     let explicit_specs: Vec<str> = Vec.new<str>()
     let has_explicit_sources: bool = false
     let window_hours: u64 = 5u64
     let weekly_days: u64 = 7u64
     let policy_path: str = ""
+    let pin_models: Vec<str> = Vec.new<str>()
+    let allow_models: Vec<str> = Vec.new<str>()
+    let no_supersede: bool = false
     let as_json: bool = false
 
     let i: u64 = 1u64
@@ -344,6 +381,14 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             as_json = true
         } else if a == "--live-quota" {
             live_quota = true
+        } else if a == "--no-supersede" {
+            no_supersede = true
+        } else if take_opt_val(args, mut i, "--pin-model") is .Some(v) {
+            pin_models.push(v)
+        } else if take_opt_val(args, mut i, "--allow-model") is .Some(v) {
+            allow_models.push(v)
+        } else if take_opt_val(args, mut i, "--instance-map") is .Some(v) {
+            instance_map_path = v
         } else if take_opt_val(args, mut i, "--stats") is .Some(v) {
             stats_path = v
         } else if take_opt_val(args, mut i, "--task") is .Some(v) {
@@ -417,7 +462,11 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     }
 
     let policy_opt: Option<PolicyConfig> = match load_opt_policy("pick", policy_path) {
-        .Some(p) => p,
+        .Some(p) => apply_cli_policy_overrides(p, pin_models, allow_models, no_supersede),
+        .None => return 1u8,
+    }
+    let inst_map_opt: Option<Map<str, str>> = match load_opt_instance_map("pick", instance_map_path) {
+        .Some(m) => m,
         .None => return 1u8,
     }
 
@@ -430,7 +479,7 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             codex_dir,
             has_explicit_sources,
         ) {
-            .Some(v) => v,
+            .Some(v) => annotate_instance_labels(v, inst_map_opt, true),
             .None => return 1u8,
         }
     } else {
@@ -471,9 +520,13 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
     let claude_dir: str = ""
     let codex_dir: str = ""
     let instances_file: str = ""
+    let instance_map_path: str = ""
     let explicit_specs: Vec<str> = Vec.new<str>()
     let has_explicit_sources: bool = false
     let policy_path: str = ""
+    let pin_models: Vec<str> = Vec.new<str>()
+    let allow_models: Vec<str> = Vec.new<str>()
+    let no_supersede: bool = false
     let window_hours: u64 = 5u64
     let weekly_days: u64 = 7u64
     let out_path: str = ""
@@ -486,6 +539,14 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
             return write_stdout(usage_text())
         } else if a == "--json" {
             as_json = true
+        } else if a == "--no-supersede" {
+            no_supersede = true
+        } else if take_opt_val(args, mut i, "--pin-model") is .Some(v) {
+            pin_models.push(v)
+        } else if take_opt_val(args, mut i, "--allow-model") is .Some(v) {
+            allow_models.push(v)
+        } else if take_opt_val(args, mut i, "--instance-map") is .Some(v) {
+            instance_map_path = v
         } else if take_opt_val(args, mut i, "--instance") is .Some(v) {
             explicit_specs.push(v)
             has_explicit_sources = true
@@ -523,6 +584,10 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         i = i + 1u64
     }
 
+    let inst_map_opt: Option<Map<str, str>> = match load_opt_instance_map("quota", instance_map_path) {
+        .Some(m) => m,
+        .None => return 1u8,
+    }
     let insts: Vec<InstanceConfig> = match resolve_cli_instances(
         "quota",
         instances_file,
@@ -531,11 +596,11 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         codex_dir,
         has_explicit_sources,
     ) {
-        .Some(v) => v,
+        .Some(v) => annotate_instance_labels(v, inst_map_opt, true),
         .None => return 1u8,
     }
     let policy_opt: Option<PolicyConfig> = match load_opt_policy("quota", policy_path) {
-        .Some(p) => p,
+        .Some(p) => apply_cli_policy_overrides(p, pin_models, allow_models, no_supersede),
         .None => return 1u8,
     }
 
@@ -577,6 +642,9 @@ priv fn cmd_watch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
     let explicit_specs: Vec<str> = Vec.new<str>()
     let has_explicit_sources: bool = false
     let policy_path: str = ""
+    let pin_models: Vec<str> = Vec.new<str>()
+    let allow_models: Vec<str> = Vec.new<str>()
+    let no_supersede: bool = false
     let alerts_dir: str = ""
     let interval_ms: u64 = 1000u64
     let once: bool = false
@@ -592,6 +660,12 @@ priv fn cmd_watch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
             once = true
         } else if a == "--json" {
             as_json = true
+        } else if a == "--no-supersede" {
+            no_supersede = true
+        } else if take_opt_val(args, mut i, "--pin-model") is .Some(v) {
+            pin_models.push(v)
+        } else if take_opt_val(args, mut i, "--allow-model") is .Some(v) {
+            allow_models.push(v)
         } else if take_opt_val(args, mut i, "--instance") is .Some(v) {
             explicit_specs.push(v)
             has_explicit_sources = true
@@ -641,7 +715,7 @@ priv fn cmd_watch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         .None => return 1u8,
     }
     let policy_opt: Option<PolicyConfig> = match load_opt_policy("watch", policy_path) {
-        .Some(p) => p,
+        .Some(p) => apply_cli_policy_overrides(p, pin_models, allow_models, no_supersede),
         .None => return 1u8,
     }
 

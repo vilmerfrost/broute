@@ -16,14 +16,18 @@ pub struct ModelFamilyVer {
 pub struct SupersessionIndex {
     pub superseded_by: Map<str, str>,
     pub allowed_models: Set<str>,
+    pub pinned_models: Set<str>,
     pub has_allowlist: bool,
+    pub no_supersede: bool,
 }
 
 pub fn empty_supersession_index() -> SupersessionIndex {
     SupersessionIndex {
         superseded_by: Map.new<str, str>(),
         allowed_models: Set.new<str>(),
+        pinned_models: Set.new<str>(),
         has_allowlist: false,
+        no_supersede: false,
     }
 }
 
@@ -245,13 +249,17 @@ priv struct FamilyBest {
 }
 
 // Build a complete SupersessionIndex from built-in latest catalog + policy + observed models.
+// Pinned models (`pinned_models`, `fallback_order`) and `--no-supersede` are NEVER auto-filtered
+// by version supersession, preserving explicit user fallback chains.
 pub fn build_supersession_index(
     policy: Option<PolicyConfig>,
     extra_models: Vec<str>,
 ) -> SupersessionIndex {
     let explicit_dep: Map<str, str> = Map.new<str, str>()
     let allowed: Set<str> = Set.new<str>()
+    let pinned: Set<str> = Set.new<str>()
     let has_allowlist: bool = false
+    let no_supersede: bool = false
     let all_models: Vec<str> = Vec.new<str>()
     let seen: Set<str> = Set.new<str>()
 
@@ -262,6 +270,7 @@ pub fn build_supersession_index(
     }
 
     if policy is .Some(p) {
+        no_supersede = p.no_supersede
         for r in p.rules {
             for qm in r.qualified_models {
                 if qm.len() > 0u64 && seen.insert(qm.clone()) {
@@ -275,6 +284,26 @@ pub fn build_supersession_index(
                 has_allowlist = true
                 allowed.insert(trimmed.clone())
                 allowed.insert(base_model_name(trimmed))
+                if seen.insert(trimmed.clone()) {
+                    all_models.push(trimmed)
+                }
+            }
+        }
+        for pm in p.pinned_models {
+            let trimmed = pm.trim()
+            if trimmed.len() > 0u64 {
+                pinned.insert(trimmed.clone())
+                pinned.insert(base_model_name(trimmed))
+                if seen.insert(trimmed.clone()) {
+                    all_models.push(trimmed)
+                }
+            }
+        }
+        for fm in p.fallback_order {
+            let trimmed = fm.trim()
+            if trimmed.len() > 0u64 {
+                pinned.insert(trimmed.clone())
+                pinned.insert(base_model_name(trimmed))
                 if seen.insert(trimmed.clone()) {
                     all_models.push(trimmed)
                 }
@@ -304,54 +333,60 @@ pub fn build_supersession_index(
         }
     }
 
-    // Track highest semver per family among non-explicitly-deprecated models.
-    let best_by_family: Map<str, FamilyBest> = Map.new<str, FamilyBest>()
-    for m in all_models {
-        let base = base_model_name(m)
-        if explicit_dep.contains(m) || explicit_dep.contains(base) {
-            continue
-        }
-        let fv = parse_model_family_version(m)
-        if !fv.valid { continue }
-        let fam_key = fv.family.clone()
-        let replace: bool = match best_by_family.lookup(fam_key) {
-            .Some(prev) => {
-                if ver_gt(fv, prev.ver) {
-                    true
-                } else if ver_eq(fv, prev.ver) {
-                    // Prefer canonical base name (without effort/date suffix) as canonical representative.
-                    base == ascii_lower_str(m) && base_model_name(prev.model) != ascii_lower_str(prev.model)
-                } else {
-                    false
-                }
-            },
-            .None => true,
-        }
-        if replace {
-            let canon = base_model_name(m)
-            best_by_family.insert(move fam_key, FamilyBest { model: canon, ver: fv })
-        }
-    }
-
     let superseded_map: Map<str, str> = Map.new<str, str>()
     explicit_dep.for_each(|k: str, v: str| {
-        superseded_map.insert(k.clone(), v.clone())
+        if !pinned.contains(k) && !pinned.contains(base_model_name(k)) {
+            superseded_map.insert(k.clone(), v.clone())
+        }
     })
 
-    for m in all_models {
-        if superseded_map.contains(m) { continue }
-        let base = base_model_name(m)
-        if superseded_map.lookup(base) is .Some(rep) {
-            superseded_map.insert(m.clone(), rep)
-            continue
+    if !no_supersede {
+        // Track highest semver per family among non-explicitly-deprecated models.
+        let best_by_family: Map<str, FamilyBest> = Map.new<str, FamilyBest>()
+        for m in all_models {
+            let base = base_model_name(m)
+            if explicit_dep.contains(m) || explicit_dep.contains(base) {
+                continue
+            }
+            let fv = parse_model_family_version(m)
+            if !fv.valid { continue }
+            let fam_key = fv.family.clone()
+            let replace: bool = match best_by_family.lookup(fam_key) {
+                .Some(prev) => {
+                    if ver_gt(fv, prev.ver) {
+                        true
+                    } else if ver_eq(fv, prev.ver) {
+                        // Prefer canonical base name (without effort/date suffix) as canonical representative.
+                        base == ascii_lower_str(m) && base_model_name(prev.model) != ascii_lower_str(prev.model)
+                    } else {
+                        false
+                    }
+                },
+                .None => true,
+            }
+            if replace {
+                let canon = base_model_name(m)
+                best_by_family.insert(move fam_key, FamilyBest { model: canon, ver: fv })
+            }
         }
-        let fv = parse_model_family_version(m)
-        if !fv.valid { continue }
-        if best_by_family.lookup(fv.family) is .Some(best) {
-            if ver_gt(best.ver, fv) {
-                superseded_map.insert(m.clone(), best.model.clone())
-                if base != m {
-                    superseded_map.insert(base, best.model.clone())
+
+        for m in all_models {
+            if superseded_map.contains(m) { continue }
+            let base = base_model_name(m)
+            // Pinned & fallback_order models are NEVER auto-superseded!
+            if pinned.contains(m) || pinned.contains(base) { continue }
+            if superseded_map.lookup(base) is .Some(rep) {
+                superseded_map.insert(m.clone(), rep)
+                continue
+            }
+            let fv = parse_model_family_version(m)
+            if !fv.valid { continue }
+            if best_by_family.lookup(fv.family) is .Some(best) {
+                if ver_gt(best.ver, fv) {
+                    superseded_map.insert(m.clone(), best.model.clone())
+                    if base != m {
+                        superseded_map.insert(base, best.model.clone())
+                    }
                 }
             }
         }
@@ -360,20 +395,28 @@ pub fn build_supersession_index(
     SupersessionIndex {
         superseded_by: superseded_map,
         allowed_models: allowed,
+        pinned_models: pinned,
         has_allowlist: has_allowlist,
+        no_supersede: no_supersede,
     }
 }
 
 pub fn superseded_by_of(idx: SupersessionIndex, model: str) -> Option<str> {
     if model.len() == 0u64 { return .None }
+    let base = base_model_name(model)
+    if idx.pinned_models.contains(model) || idx.pinned_models.contains(base) {
+        return .None
+    }
     if idx.superseded_by.lookup(model) is .Some(rep) {
         return .Some(rep)
     }
-    let base = base_model_name(model)
     if base != model {
         if idx.superseded_by.lookup(base) is .Some(rep2) {
             return .Some(rep2)
         }
+    }
+    if idx.no_supersede {
+        return .None
     }
     // Dynamic check against built-in latest catalog in case model wasn't in extra_models!
     let fv = parse_model_family_version(model)
@@ -398,9 +441,42 @@ pub fn is_model_eligible(idx: SupersessionIndex, model: str) -> bool {
     }
     if idx.has_allowlist {
         let base = base_model_name(model)
-        return idx.allowed_models.contains(model) || idx.allowed_models.contains(base)
+        return idx.allowed_models.contains(model)
+            || idx.allowed_models.contains(base)
+            || idx.pinned_models.contains(model)
+            || idx.pinned_models.contains(base)
     }
     true
+}
+
+pub fn apply_cli_policy_overrides(
+    policy_opt: Option<PolicyConfig>,
+    pin_models: Vec<str>,
+    allow_models: Vec<str>,
+    no_supersede: bool,
+) -> Option<PolicyConfig> {
+    if pin_models.len() == 0u64 && allow_models.len() == 0u64 && !no_supersede {
+        return policy_opt.clone()
+    }
+    let pol = match policy_opt {
+        .Some(p) => p.clone(),
+        .None => PolicyConfig {},
+    }
+    for pm in pin_models {
+        let t = pm.trim()
+        if t.len() > 0u64 { pol.pinned_models.push(t) }
+    }
+    for am in allow_models {
+        let t = am.trim()
+        if t.len() > 0u64 {
+            pol.allowed_models.push(t.clone())
+            pol.pinned_models.push(t)
+        }
+    }
+    if no_supersede {
+        pol.no_supersede = true
+    }
+    .Some(pol)
 }
 
 // --- Lightweight TOML helpers (shared by policy.toml and instances.toml) ---
@@ -505,8 +581,11 @@ pub fn parse_policy_toml(text: str) -> PolicyConfig {
     let rules: Vec<PolicyRule> = Vec.new<PolicyRule>()
     let deprecated: Vec<DeprecatedRule> = Vec.new<DeprecatedRule>()
     let allowed: Vec<str> = Vec.new<str>()
+    let pinned: Vec<str> = Vec.new<str>()
+    let fallback_order: Vec<str> = Vec.new<str>()
+    let no_supersede: bool = false
 
-    // Section state: 0=root, 1=rules, 2=deprecated, 3=allowed_models
+    // Section state: 0=root, 1=rules, 2=deprecated, 3=allowed_models, 4=pinned_models, 5=fallback_order
     let section: u64 = 0u64
     let cur_bucket: str = ""
     let cur_qual: Vec<str> = Vec.new<str>()
@@ -543,6 +622,10 @@ pub fn parse_policy_toml(text: str) -> PolicyConfig {
                 section = 2u64
             } else if hdr == "allowed_models" || hdr == "allowed_model" {
                 section = 3u64
+            } else if hdr == "pinned_models" || hdr == "pinned_model" {
+                section = 4u64
+            } else if hdr == "fallback_order" || hdr == "fallbacks" {
+                section = 5u64
             } else {
                 section = 0u64
             }
@@ -553,6 +636,13 @@ pub fn parse_policy_toml(text: str) -> PolicyConfig {
             if section == 0u64 {
                 if k == "allowed_models" {
                     for m in parse_toml_string_array(v) { allowed.push(m.clone()) }
+                } else if k == "pinned_models" {
+                    for m in parse_toml_string_array(v) { pinned.push(m.clone()) }
+                } else if k == "fallback_order" {
+                    for m in parse_toml_string_array(v) { fallback_order.push(m.clone()) }
+                } else if k == "no_supersede" {
+                    let lv = ascii_lower_str(unquote_toml_str(v))
+                    no_supersede = lv == "true" || lv == "1" || lv == "yes"
                 } else if k == "deprecated" {
                     for dm in parse_toml_string_array(v) {
                         deprecated.push(DeprecatedRule { model: dm.clone(), superseded_by: "", reason: "" })
@@ -579,6 +669,20 @@ pub fn parse_policy_toml(text: str) -> PolicyConfig {
                 } else if k == "models" {
                     for m in parse_toml_string_array(v) { allowed.push(m.clone()) }
                 }
+            } else if section == 4u64 {
+                if k == "model" {
+                    let pm = unquote_toml_str(v)
+                    if pm.len() > 0u64 { pinned.push(pm) }
+                } else if k == "models" {
+                    for m in parse_toml_string_array(v) { pinned.push(m.clone()) }
+                }
+            } else if section == 5u64 {
+                if k == "model" {
+                    let fm = unquote_toml_str(v)
+                    if fm.len() > 0u64 { fallback_order.push(fm) }
+                } else if k == "models" {
+                    for m in parse_toml_string_array(v) { fallback_order.push(m.clone()) }
+                }
             }
         }
     }
@@ -598,6 +702,9 @@ pub fn parse_policy_toml(text: str) -> PolicyConfig {
         rules: rules,
         deprecated: deprecated,
         allowed_models: allowed,
+        pinned_models: pinned,
+        fallback_order: fallback_order,
+        no_supersede: no_supersede,
     }
 }
 
