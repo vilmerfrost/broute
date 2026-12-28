@@ -4,6 +4,35 @@ namespace broute
 // Detects REPEATED_TOOL_ERROR, ZERO_EDIT_BURN, and TEST_THRASH without leaking private text
 // and never recommends superseded models as fallbacks.
 
+// Fold unquoted horizontal whitespace but preserve quoted arguments and digits.
+@overflow(wrap)
+pub fn command_signature(name: [u8], args: [u8]) -> u64 {
+    if args.len() == 0u64 { return 0u64 }
+    let hash = fnv1a_bytes(name)
+    let quote = 0u8
+    let gap = false
+    let started = false
+    for ch in args {
+        if quote == 0u8 && (ch == 32u8 || ch == 9u8) {
+            gap = started
+            continue
+        }
+        if gap { hash = (hash ^ 32u64) * 1099511628211u64 }
+        gap = false
+        started = true
+        if ch == 34u8 || ch == 39u8 {
+            if quote == ch { quote = 0u8 } else if quote == 0u8 { quote = ch }
+        }
+        hash = (hash ^ ch.to_u64()) * 1099511628211u64
+    }
+    hash
+}
+
+pub fn spin_action(kind: SpinKind, metric: u64) -> str {
+    if kind is SpinKind.ZeroEditBurn || metric >= 5u64 { return "reroute" }
+    "pivot_diagnostic"
+}
+
 pub fn build_spin_diagnosis(
     kind: SpinKind,
     tool: str,
@@ -12,13 +41,14 @@ pub fn build_spin_diagnosis(
     bucket: str,
     fallback: str,
 ) -> str {
+    let advice = if spin_action(kind, metric) == "reroute" { "reroute to ${fallback}" } else { "pivot_diagnostic" }
     match kind {
         SpinKind.RepeatedToolError =>
-            "[REPEATED_TOOL_ERROR] ${tool} failed ${metric}x consecutively with no file edit (model=${model}, bucket=${bucket}) -> switch to ${fallback}",
+            "[REPEATED_TOOL_ERROR] ${tool} failed ${metric}x consecutively with no file edit (model=${model}, bucket=${bucket}) -> ${advice}",
         SpinKind.ZeroEditBurn =>
-            "[ZERO_EDIT_BURN] burned ${metric} tokens with 0 file edits on ${bucket} (model=${model}) -> switch to ${fallback}",
+            "[ZERO_EDIT_BURN] burned ${metric} tokens with 0 file edits on ${bucket} (model=${model}) -> ${advice}",
         SpinKind.TestThrash =>
-            "[TEST_THRASH] ${tool} failed ${metric}x consecutively with unchanged error signature (model=${model}, bucket=${bucket}) -> switch to ${fallback}",
+            "[TEST_THRASH] ${tool} failed ${metric}x consecutively with unchanged error signature (model=${model}, bucket=${bucket}) -> ${advice}",
     }
 }
 
@@ -45,6 +75,7 @@ priv fn append_session_alerts(
             session_tag: tag.clone(),
             metric: hit.metric,
             tool: hit.tool.clone(),
+            action: spin_action(hit.kind, hit.metric),
             diagnosis: diag,
             suggested_fallback: fallback.clone(),
         })

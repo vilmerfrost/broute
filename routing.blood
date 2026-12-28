@@ -1,0 +1,75 @@
+namespace broute
+
+pub struct RouteRequest {
+    pub role: str = "",
+    pub language: str = "",
+    pub effort: str = "",
+    pub session: str = "",
+    pub active_model: str = "",
+    pub failures: u64 = 0u64,
+}
+
+pub fn infer_language(task: str, files: Vec<str>) -> str {
+    let source = ascii_lower_str(" ${task} ${std.text.join(files, " ")} ")
+    let words = source.replace(".", " ").replace(",", " ").replace("/", " ").replace("-", " ").replace(":", " ")
+    for lang in ["blood", "python", "ts", "vue", "sql", "shell", "bicep", "c", "docs"] {
+        if words.contains(" ${lang} ") { return lang.clone() }
+    }
+    if words.contains(" py ") { return "python" }
+    if words.contains(" typescript ") || words.contains(" tsx ") { return "ts" }
+    if words.contains(" bash ") || words.contains(" sh ") || words.contains(" zsh ") { return "shell" }
+    if words.contains(" readme ") || words.contains(" md ") || words.contains(" markdown ") { return "docs" }
+    "general"
+}
+
+pub fn infer_role(task: str, bucket: TaskBucket) -> str {
+    if bytes_contains_ci(task, "audit") { return "audit" }
+    if bucket is TaskBucket.ReviewAudit || bytes_contains_ci(task, "review") { return "reviewer" }
+    if bytes_contains_ci(task, "parent") || bytes_contains_ci(task, "orchestrate") { return "parent" }
+    if bucket is TaskBucket.OpsDebug || bytes_contains_ci(task, "debug") { return "debug" }
+    if bucket is TaskBucket.DocsLint { return "docs" }
+    "worker"
+}
+
+pub fn restricted_review(role: str, task: str, lang: str, q: QualityPolicy) -> bool {
+    if !review_role(role) { return false }
+    for domain in q.avoid_sole_reviewer {
+        if domain != "" && (bytes_contains_ci(task, domain) || lang == domain) { return true }
+    }
+    false
+}
+
+pub fn choose_effort(role: str, task: str, override_effort: str, q: QualityPolicy) -> str {
+    if override_effort != "" { return override_effort.clone() }
+    if review_role(role) && (bytes_contains_ci(task, "security") || bytes_contains_ci(task, "access control")
+        || bytes_contains_ci(task, "access-control") || bytes_contains_ci(task, "deep audit")
+        || bytes_contains_ci(task, "deep-audit")) { return q.audit_effort.clone() }
+    q.worker_effort.clone()
+}
+
+pub fn load_active_streak(mut req: RouteRequest) -> bool needs { std.sys.Fs } {
+    if req.session == "" { return true }
+    let buf = std.bytes.Bytes.with_capacity(STREAM_BUF_CAP)
+    try {
+        let s = analyze_transcript_file_instance(req.session, "", Provider.Unknown, mut buf)?
+        req.active_model = if s.active_model != "" { s.active_model } else { s.model }
+        req.failures = s.active_failures
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+// Availability is a hard constraint. Within the same model only, prefer
+// the healthiest account. No quota field participates in the quality score.
+pub fn compare_routes(a: PickCandidate, b: PickCandidate) -> std.Ordering {
+    if a.blocked != b.blocked { return if a.blocked { .Greater } else { .Less } }
+    if a.cooldown_active != b.cooldown_active { return if a.cooldown_active { .Greater } else { .Less } }
+    if a.score > b.score { return .Less }
+    if a.score < b.score { return .Greater }
+    if a.tier < b.tier { return .Less }
+    if a.tier > b.tier { return .Greater }
+    if a.quota_headroom_pct > b.quota_headroom_pct { return .Less }
+    if a.quota_headroom_pct < b.quota_headroom_pct { return .Greater }
+    if a.recent_429 < b.recent_429 { return .Less }
+    if a.recent_429 > b.recent_429 { return .Greater }
+    std.bytes.cmp(a.instance_id, b.instance_id)
+}

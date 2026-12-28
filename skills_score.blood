@@ -1,0 +1,242 @@
+namespace broute
+
+@derive(std.Eq, std.Json)
+pub struct QualityPolicy {
+    pub true_done_rate: f64 = 0.30,
+    pub gate_first_pass_rate: f64 = 0.20,
+    pub no_rework: f64 = 0.15,
+    pub context_health: f64 = 0.15,
+    pub no_retry: f64 = 0.10,
+    pub speed_efficiency: f64 = 0.10,
+    pub half_life_days: f64 = 14.0,
+    pub min_samples: u64 = 15u64,
+    pub worker_effort: str = "high",
+    pub audit_effort: str = "xhigh",
+    pub avoid_sole_reviewer: Vec<str> = ["security", "access control", "access-control"],
+}
+
+pub fn set_quality_number(mut q: QualityPolicy, key: str, raw: str) {
+    if key == "min_samples" {
+        let n = try { std.num.parse_u64(raw)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+        if n > 0u64 { q.min_samples = n }
+        return
+    }
+    let v = try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => return }
+    if !(v >= 0.0 && v <= 1000000.0) { return }
+    if key == "half_life_days" && v > 0.0 { q.half_life_days = v }
+    if key == "true_done_rate" { q.true_done_rate = v }
+    if key == "gate_first_pass_rate" { q.gate_first_pass_rate = v }
+    if key == "no_rework" { q.no_rework = v }
+    if key == "context_health" { q.context_health = v }
+    if key == "no_retry" { q.no_retry = v }
+    if key == "speed_efficiency" { q.speed_efficiency = v }
+}
+
+pub fn quality_policy(p: Option<PolicyConfig>) -> QualityPolicy {
+    if p is .Some(cfg) { return cfg.quality.clone() }
+    QualityPolicy {}
+}
+
+@derive(std.Eq, std.Json)
+pub struct Outcome {
+    pub model: str,
+    pub role: str,
+    pub language: str,
+    pub effort: str = "",
+    pub host: str = "",
+    pub true_done: bool,
+    pub stop_reason: str = "",
+    pub times_compacted: u64 = 0u64,
+    pub handoffs: u64 = 0u64,
+    pub rework: bool = false,
+    pub gate_passed: bool = false,
+    pub p0_p1_findings: u64 = 0u64,
+    pub retry_loops: u64 = 0u64,
+    pub declines: u64 = 0u64,
+    pub review_text: str = "",
+    pub duration_s: f64 = 0.0,
+    pub recorded_at: str,
+}
+
+@derive(std.Eq, std.Json)
+pub struct EffortStats {
+    pub effort: str,
+    pub outcomes: u64 = 0u64,
+    pub completed: u64 = 0u64,
+    pub failed: u64 = 0u64,
+    pub cancelled: u64 = 0u64,
+    pub duration_s: f64 = 0.0,
+}
+
+pub fn effort_index(mut r: SkillRow, effort: str) -> u64 {
+    let i = 0u64
+    while i < r.by_effort.len() {
+        if r.by_effort[i].effort == effort { return i }
+        i = i + 1u64
+    }
+    r.by_effort.push(EffortStats { effort: effort.clone() })
+    i
+}
+
+// Keep independent weighted sums so a new policy can reweight cached evidence offline.
+@derive(std.Eq, std.Json)
+pub struct SkillRow {
+    pub role: str,
+    pub language: str,
+    pub model: str,
+    pub sample_n: u64 = 0u64,
+    pub mass: f64 = 0.0,
+    pub done: f64 = 0.0,
+    pub gate: f64 = 0.0,
+    pub clean: f64 = 0.0,
+    pub context_loss: f64 = 0.0,
+    pub steady: f64 = 0.0,
+    pub speed: f64 = 0.0,
+    pub code_done: f64 = 0.0,
+    pub declines: u64 = 0u64,
+    pub efforts: Vec<str> = Vec.new<str>(),
+    pub by_effort: Vec<EffortStats> = Vec.new<EffortStats>(),
+    pub runs: u64 = 0u64,
+    pub completed: u64 = 0u64,
+    pub failed: u64 = 0u64,
+    pub cancelled: u64 = 0u64,
+    pub duration_s: f64 = 0.0,
+    pub run_mass: f64 = 0.0,
+    pub run_success: f64 = 0.0,
+    pub run_speed: f64 = 0.0,
+}
+
+@derive(std.Eq, std.Json)
+pub struct SkillMatrix {
+    pub rows: Vec<SkillRow> = Vec.new<SkillRow>(),
+    pub outcomes: u64 = 0u64,
+    pub t3_runs: u64 = 0u64,
+    pub workers: u64 = 0u64,
+    pub native_excluded: u64 = 0u64,
+}
+
+pub fn review_role(role: str) -> bool {
+    role == "reviewer" || role == "review" || role == "review_audit" || role == "audit"
+}
+
+pub fn canonical_role(role: str) -> str {
+    if role == "review" || role == "review_audit" { return "reviewer" }
+    role.clone()
+}
+
+pub fn soft_decline(body: str) -> bool {
+    for phrase in ["did not assess", "skipped security", "declined to review",
+        "outside my scope to check bypass", "cannot evaluate access control"] {
+        if bytes_contains_ci(body, phrase) { return true }
+    }
+    false
+}
+
+pub fn evidence_weight(now: i64, at: i64, days: f64) -> f64 {
+    let age = std.num.max(0.0, now.to_f64() - at.to_f64())
+    std.f64.pow(0.5, age / (86400000000000.0 * std.num.max(0.001, days)))
+}
+
+pub fn row_index(mut m: SkillMatrix, role: str, lang: str, identity: (str, str)) -> u64 {
+    let (model, effort) = identity
+    let i = 0u64
+    while i < m.rows.len() {
+        let row = m.rows[i]
+        if row.role == role && row.language == lang && row.model == model { break }
+        i = i + 1u64
+    }
+    if i == m.rows.len() {
+        m.rows.push(SkillRow { role: role.clone(), language: lang.clone(), model: model.clone() })
+    }
+    if effort != "" && !m.rows[i].efforts.contains(effort) { m.rows[i].efforts.push(effort.clone()) }
+    i
+}
+
+pub fn speed_value(seconds: f64) -> f64 {
+    if seconds <= 0.0 { return 0.5 }
+    900.0 / (900.0 + seconds)
+}
+
+pub fn add_outcome(mut m: SkillMatrix, o: Outcome, weight: f64) {
+    let i = row_index(mut m, canonical_role(o.role), ascii_lower_str(o.language), (o.model.clone(), o.effort.clone()))
+    let stop = ascii_lower_str(o.stop_reason)
+    let row = m.rows[i].clone()
+    let e = effort_index(mut row, o.effort)
+    row.by_effort[e].outcomes = row.by_effort[e].outcomes + 1u64
+    row.sample_n = row.sample_n + 1u64
+    row.mass = row.mass + weight
+    if o.true_done { row.done = row.done + weight }
+    if o.gate_passed { row.gate = row.gate + weight }
+    if !o.rework && o.p0_p1_findings == 0u64 { row.clean = row.clean + weight }
+    if o.times_compacted > 0u64 { row.context_loss = row.context_loss + weight }
+    if stop == "context_limit" { row.context_loss = row.context_loss + weight }
+    if o.handoffs > 0u64 { row.context_loss = row.context_loss + weight }
+    if o.retry_loops == 0u64 && stop != "spin" && stop != "reroute" { row.steady = row.steady + weight }
+    if stop == "code_done" { row.code_done = row.code_done + weight }
+    if o.declines > 0u64 || soft_decline(o.review_text) { row.declines = row.declines + 1u64 }
+    row.speed = row.speed + weight * speed_value(o.duration_s)
+    m.rows[i] = move row
+    m.outcomes = m.outcomes + 1u64
+}
+
+pub fn composite(r: SkillRow, q: QualityPolicy) -> f64 {
+    let total = q.true_done_rate + q.gate_first_pass_rate + q.no_rework + q.context_health + q.no_retry + q.speed_efficiency
+    if total <= 0.0 || r.mass <= 0.0 { return 0.0 }
+    let sum = q.true_done_rate * r.done + q.gate_first_pass_rate * r.gate + q.no_rework * r.clean
+        + q.context_health * std.num.max(0.0, r.mass - r.context_loss) + q.no_retry * r.steady + q.speed_efficiency * r.speed
+    std.num.clamp(sum / r.mass / total, 0.0, 1.0)
+}
+
+@derive(Copy)
+pub struct SkillEstimate {
+    pub score: f64,
+    pub done_rate: f64 = 0.0,
+    pub n: u64 = 0u64,
+    pub verify: bool = false,
+    pub declined: bool = false,
+}
+
+// Leave the target bucket out of its global prior. A completed T3 turn is only
+// weak evidence of reliability and speed, never a verified outcome or gate pass.
+pub fn estimate_skill(m: SkillMatrix, role: str, lang: str, model: str, tier: u64, q: QualityPolicy) -> SkillEstimate {
+    let base = 0.78 - std.num.min(0.60, 0.06 * tier.to_f64())
+    let prior_n = std.num.max(1u64, q.min_samples).to_f64()
+    let global = base * prior_n
+    let total = prior_n
+    let local = 0.0
+    let mass = 0.0
+    let est = SkillEstimate { score: base }
+    for r in m.rows {
+        if r.model != model { continue }
+        if review_role(r.role) && r.declines > 0u64 { est.declined = true }
+        let same = r.role == role && r.language == lang
+        if same {
+            local = composite(r, q)
+            mass = r.mass
+            if r.mass > 0.0 { est.done_rate = r.done / r.mass }
+            est.n = r.sample_n
+            est.verify = r.mass > 0.0 && r.code_done >= r.mass * 0.2
+        } else {
+            global = global + composite(r, q) * r.mass
+            total = total + r.mass
+        }
+        if r.run_mass > 0.0 && (same || (r.role == role && r.language == "general")) {
+            let proxy = (0.75 * r.run_success + 0.25 * r.run_speed) / r.run_mass
+            let strength = std.num.min(prior_n, r.run_mass * 0.1)
+            global = global + proxy * strength
+            total = total + strength
+        }
+    }
+    let prior = 0.5 * (base + global / total)
+    est.score = (local * mass + prior * prior_n) / (mass + prior_n)
+    // Keep sparse buckets inside disjoint policy bands until they have support.
+    if est.n < q.min_samples { est.score = std.num.clamp(est.score, base - 0.025, base + 0.025) }
+    est
+}
+
+pub fn confidence_name(n: u64, minimum: u64) -> str {
+    if n == 0u64 { return "prior" }
+    if n < minimum { return "low" }
+    if n / 2u64 < minimum { return "medium" }
+    "high"
+}

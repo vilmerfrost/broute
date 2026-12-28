@@ -1,0 +1,107 @@
+namespace broute
+
+// Read only the projections needed for routing. Never return paths, prompts,
+// project identifiers or provider account details from the SQLite process.
+priv fn t3_query() -> str {
+    r#"SELECT count(DISTINCT child_thread_id)
+FROM orchestration_v2_projection_subagents WHERE origin='provider_native';
+WITH children AS (
+    SELECT child_thread_id, max(origin='provider_native') AS helper,
+           max(origin='app_owned') AS worker
+    FROM orchestration_v2_projection_subagents
+    WHERE child_thread_id IS NOT NULL GROUP BY child_thread_id
+)
+SELECT json_object(
+    'model', coalesce(json_extract(r.payload_json,'$.modelSelection.model'),
+                      json_extract(r.payload_json,'$.model'),''),
+    'effort', coalesce((SELECT json_extract(o.value,'$.value')
+               FROM json_each(r.payload_json,'$.modelSelection.options') o
+               WHERE o.type='object' AND json_extract(o.value,'$.id') IN ('reasoningEffort','effort','thought_level')
+               LIMIT 1), json_extract(r.payload_json,'$.modelSelection.options.reasoningEffort'),
+               json_extract(r.payload_json,'$.modelSelection.options.effort'),
+               json_extract(r.payload_json,'$.effort'),''),
+    'role', CASE WHEN c.helper THEN 'native' WHEN c.worker THEN 'worker' ELSE 'parent' END,
+    'language', coalesce(json_extract(r.payload_json,'$.language'),
+        CASE WHEN lower(p.workspace_root) LIKE '%/blood/%' THEN 'blood'
+             WHEN lower(p.workspace_root) LIKE '%python%' THEN 'python'
+             WHEN lower(p.workspace_root) LIKE '%typescript%' THEN 'ts'
+             WHEN lower(p.workspace_root) LIKE '%vue%' THEN 'vue'
+             ELSE 'general' END),
+    'status',r.status, 'recorded_at',coalesce(r.completed_at,r.requested_at,''),
+    'duration_s',max(0.0,coalesce((julianday(r.completed_at) -
+        julianday(coalesce(json_extract(r.payload_json,'$.startedAt'),r.requested_at)))*86400.0,0.0))
+)
+FROM orchestration_v2_projection_runs r
+LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id
+LEFT JOIN projection_projects p ON p.project_id=t.project_id
+LEFT JOIN children c ON c.child_thread_id=r.thread_id
+WHERE r.status IN ('completed','failed','cancelled','canceled','interrupted')
+AND json_valid(r.payload_json);"#
+}
+
+@derive(std.Json)
+priv struct ProjectionRun {
+    model: str,
+    effort: str,
+    role: str,
+    language: str,
+    status: str,
+    recorded_at: str,
+    duration_s: f64,
+}
+
+pub fn default_t3_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if home != "" { return std.path.join(home, ".t3/userdata/statev2.sqlite") }
+    }
+    ""
+}
+
+pub fn ingest_t3(mut m: SkillMatrix, path: str, now: i64, q: QualityPolicy)
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
+    if path == "" || !std.sys.Fs.exists(path)? { return }
+    // URI metacharacters in a filename cannot override read-only options.
+    let encoded = path.replace("%", "%25").replace("?", "%3F").replace("#", "%23")
+    let cmd = std.sys.command("sqlite3")
+    cmd.args = ["-batch", "-bail", "-readonly", "-init", "/dev/null",
+        "file:${encoded}?mode=ro&immutable=1", t3_query()]
+    let result = std.sys.Process.run(cmd)?
+    let first = true
+    for line in result.stdout.lines() {
+        if first {
+            m.native_excluded = try { std.num.parse_u64(line)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => 0u64
+            }
+            first = false
+            continue
+        }
+        if line == "" { continue }
+        let r = std.json.decode<ProjectionRun>(line)?
+        if r.role == "native" { continue }
+        if r.model == "" { continue }
+        let .Some(at) = parse_rfc3339_ns_bytes(r.recorded_at) else { continue }
+        let w = evidence_weight(now, at, q.half_life_days)
+        let i = row_index(mut m, r.role, ascii_lower_str(r.language), (r.model, r.effort.clone()))
+        let e = effort_index(mut m.rows[i], r.effort)
+        let split = m.rows[i].by_effort[e].clone()
+        split.duration_s = split.duration_s + r.duration_s
+        m.t3_runs = m.t3_runs + 1u64
+        if r.role == "worker" { m.workers = m.workers + 1u64 }
+        m.rows[i].runs = m.rows[i].runs + 1u64
+        m.rows[i].duration_s = m.rows[i].duration_s + r.duration_s
+        m.rows[i].run_mass = m.rows[i].run_mass + w
+        if r.status == "completed" {
+            split.completed = split.completed + 1u64
+            m.rows[i].completed = m.rows[i].completed + 1u64
+            m.rows[i].run_success = m.rows[i].run_success + w
+            m.rows[i].run_speed = m.rows[i].run_speed + w * speed_value(r.duration_s)
+        } else if r.status == "failed" {
+            split.failed = split.failed + 1u64
+            m.rows[i].failed = m.rows[i].failed + 1u64
+        } else {
+            split.cancelled = split.cancelled + 1u64
+            m.rows[i].cancelled = m.rows[i].cancelled + 1u64
+        }
+        m.rows[i].by_effort[e] = move split
+    }
+}

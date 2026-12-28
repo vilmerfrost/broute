@@ -2,11 +2,11 @@ namespace broute
 
 // Shared types, constants, formatting helpers, and zero-copy byte utilities for broute.
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "1.1.0"
 pub const STREAM_BUF_CAP: u64 = 262144u64
 pub const MAX_LINE_BYTES: u64 = 4194304u64
 pub const ZERO_EDIT_BURN_THRESHOLD: u64 = 40000u64
-pub const REPEATED_ERROR_THRESHOLD: u64 = 4u64
+pub const REPEATED_ERROR_THRESHOLD: u64 = 3u64
 pub const TEST_THRASH_THRESHOLD: u64 = 3u64
 pub const COOLDOWN_WINDOW_SECS: i64 = 900i64
 
@@ -149,6 +149,7 @@ pub struct SpinAlert {
     pub session_tag: str,
     pub metric: u64,
     pub tool: str,
+    pub action: str = "",
     pub diagnosis: str,
     pub suggested_fallback: str,
 }
@@ -173,6 +174,7 @@ pub struct QuotaEntry {
     pub role_tags: Vec<str> = Vec.new<str>(),
     pub headroom_pct: f64,
     pub recent_429: u64 = 0u64,
+    pub rate_limited: bool = false,
     pub cooldown_active: bool = false,
     pub tokens_5h: u64 = 0u64,
     pub tokens_7d: u64 = 0u64,
@@ -224,6 +226,7 @@ pub struct WatchAlert {
     pub session_tag: str,
     pub metric: u64,
     pub tool: str,
+    pub action: str = "",
     pub diagnosis: str,
     pub suggested_fallback: str,
 }
@@ -263,6 +266,7 @@ pub struct PolicyRule {
 
 @derive(std.Eq, std.Json)
 pub struct PolicyConfig {
+    pub quality: QualityPolicy = QualityPolicy {},
     pub rules: Vec<PolicyRule> = Vec.new<PolicyRule>(),
     pub deprecated: Vec<DeprecatedRule> = Vec.new<DeprecatedRule>(),
     pub allowed_models: Vec<str> = Vec.new<str>(),
@@ -273,6 +277,8 @@ pub struct PolicyConfig {
 
 @derive(std.Eq, std.Json)
 pub struct PickCandidate {
+    pub tier: u64 = 0u64,
+    pub blocked: bool = false,
     pub instance_id: str = "",
     pub provider: str = "",
     pub model: str,
@@ -286,6 +292,16 @@ pub struct PickCandidate {
 
 @derive(std.Eq, std.Json)
 pub struct PickResult {
+    pub role: str = "",
+    pub language: str = "",
+    pub recommended_effort: str = "",
+    pub account_instance: str = "",
+    pub fallback_model: str = "",
+    pub confidence: str = "prior",
+    pub sample_n: u64 = 0u64,
+    pub quality_score: f64 = 0.0,
+    pub guardrails: Vec<str> = Vec.new<str>(),
+    pub elapsed_ms: f64 = 0.0,
     pub disabled: bool,
     pub bucket: str,
     pub instance_id: str = "",
@@ -305,6 +321,8 @@ pub struct SpinHit {
 }
 
 pub struct SessionSummary {
+    pub active_model: str = "",
+    pub active_failures: u64 = 0u64,
     pub instance_id: str,
     pub provider: Provider,
     pub model: str,

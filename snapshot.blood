@@ -1,0 +1,155 @@
+namespace broute
+
+pub struct SyncOptions {
+    pub matrix: str = "",
+    pub snapshot: str = "",
+    pub outcomes: str = "",
+    pub database: str = "",
+    pub skip_t3: bool = false,
+    pub report: str = "",
+}
+
+pub fn cache_file(name: str) -> str needs { std.sys.Env } {
+    let cache = default_quota_cache_path()
+    if cache == "" { return "" }
+    try { std.path.join(std.path.parent(cache)?, name) } catch { std.NotFound { .. } => "." }
+}
+
+pub fn matrix_file(path: str) -> str needs { std.sys.Env } {
+    if path != "" { return path.clone() }
+    cache_file("skill-matrix.json")
+}
+
+pub fn read_matrix(path: str) -> SkillMatrix needs { std.sys.Env, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let source = matrix_file(path)
+    if source == "" || (path == "" && !std.sys.Fs.exists(source)?) { return SkillMatrix {} }
+    std.json.decode<SkillMatrix>(std.sys.Fs.read_text(source)?)?
+}
+
+// Also catch aliases through a different directory spelling or a hard link.
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if a == "" || b == "" || a == "-" || b == "-" { return false }
+    if a == b { return true }
+    if !std.sys.Fs.exists(a)? || !std.sys.Fs.exists(b)? { return false }
+    let id = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a))?.file_id()
+    id.is_some() && id == std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b))?.file_id()
+}
+
+priv fn save_private(path: str, data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
+    if dir != "" { std.sys.Fs.make_dir_all(dir)? }
+    write_private_atomic(path, data)?
+}
+
+priv fn load_outcomes(mut matrix: SkillMatrix, data: str, now: i64, q: QualityPolicy) -> str
+    fails { std.Malformed, std.json.Bad } {
+    let snapshot = ""
+    for line in data.lines() {
+        if line.trim() == "" { continue }
+        let o = std.json.decode<Outcome>(line)?
+        if o.model.trim() == "" || o.role.trim() == "" || o.language.trim() == "" || o.duration_s < 0.0 {
+            fail std.Malformed { at: 0u64 }
+        }
+        let .Some(at) = parse_rfc3339_ns_bytes(o.recorded_at) else { fail std.Malformed { at: 0u64 } }
+        if soft_decline(o.review_text) && o.declines == 0u64 { o.declines = 1u64 }
+        o.review_text = ""
+        add_outcome(mut matrix, o, evidence_weight(now, at, q.half_life_days))
+        snapshot.push(std.json.encode(o))
+        snapshot.push("\n")
+    }
+    snapshot
+}
+
+// Rebuild from source on every sync. A cached export is a replacement snapshot,
+// never an append log. Do not publish partial input after a parse or SQL error.
+pub fn sync_skills(opts: SyncOptions, q: QualityPolicy) -> SkillMatrix
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std.json.Bad } {
+    let now = std.time.wall_ns()
+    let db = if opts.database == "" { default_t3_path() } else { opts.database.clone() }
+    let dest = matrix_file(opts.matrix)
+    let cache = if opts.snapshot == "" { cache_file("outcomes-snapshot.jsonl") } else { opts.snapshot.clone() }
+    if dest == "" || cache == "" || same_file(dest, cache)? || same_file(opts.report, dest)? || same_file(opts.report, cache)? {
+        fail std.Malformed { at: 0u64 }
+    }
+    for output in [dest.clone(), cache.clone(), opts.report.clone()] {
+        if same_file(output, db)? || same_file(output, default_t3_path())? || same_file(output, opts.outcomes)? {
+            fail std.Malformed { at: 0u64 }
+        }
+    }
+    let data = if opts.outcomes == "-" {
+        std.sys.Stdio.read_all_bytes(268435456u64)?.to_str()?
+    } else if opts.outcomes != "" {
+        std.sys.Fs.read_text(opts.outcomes)?
+    } else if std.sys.Fs.exists(cache)? {
+        std.sys.Fs.read_text(cache)?
+    } else { "" }
+    let matrix = SkillMatrix {}
+    let normalized = load_outcomes(mut matrix, data, now, q)?
+    if !opts.skip_t3 { ingest_t3(mut matrix, db, now, q)? }
+    if opts.outcomes != "" { save_private(cache, normalized)? }
+    save_private(dest, std.json.encode(matrix))?
+    matrix
+}
+
+@derive(std.Json)
+pub struct ScoreLine {
+    pub role: str,
+    pub language: str,
+    pub model: str,
+    pub quality_score: f64,
+    pub sample_n: u64,
+    pub confidence: str,
+    pub declines: u64,
+    pub efforts: Vec<str>,
+    pub by_effort: Vec<EffortStats>,
+    pub completion_rate: f64,
+    pub failure_rate: f64,
+    pub cancellation_rate: f64,
+    pub runs: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub cancelled: u64,
+    pub duration_s: f64,
+}
+
+pub fn scoreboard(matrix: SkillMatrix, policy: Option<PolicyConfig>, json: bool) -> str {
+    let q = quality_policy(policy)
+    let scores = Vec.new<ScoreLine>()
+    for r in matrix.rows {
+        let bucket = if review_role(r.role) { TaskBucket.ReviewAudit }
+            else if r.role == "debug" { TaskBucket.OpsDebug }
+            else if r.role == "docs" { TaskBucket.DocsLint }
+            else if r.language == "blood" { TaskBucket.BloodPkg }
+            else { TaskBucket.TightFix }
+        let models = raw_qualified_for_bucket(bucket, policy)
+        let tier = 0u64
+        while tier < models.len() && models[tier] != r.model { tier = tier + 1u64 }
+        let est = estimate_skill(matrix, r.role, r.language, r.model, tier, q)
+        let runs = std.num.max(1u64, r.runs).to_f64()
+        scores.push(ScoreLine {
+            by_effort: r.by_effort.clone(),
+            completion_rate: round3(r.completed.to_f64() / runs),
+            failure_rate: round3(r.failed.to_f64() / runs),
+            cancellation_rate: round3(r.cancelled.to_f64() / runs),
+            role: r.role.clone(), language: r.language.clone(), model: r.model.clone(),
+            sample_n: est.n, quality_score: round3(est.score), confidence: confidence_name(est.n, q.min_samples),
+            declines: r.declines, efforts: r.efforts.clone(), runs: r.runs, completed: r.completed,
+            failed: r.failed, cancelled: r.cancelled, duration_s: round2(r.duration_s),
+        })
+    }
+    scores.sort_by(|a: ScoreLine, b: ScoreLine| -> std.Ordering {
+        if a.role != b.role { return std.bytes.cmp(a.role, b.role) }
+        if a.language != b.language { return std.bytes.cmp(a.language, b.language) }
+        if a.quality_score > b.quality_score { return .Less }
+        if a.quality_score < b.quality_score { return .Greater }
+        std.bytes.cmp(a.model, b.model)
+    })
+    if json { return "${std.json.encode(scores)}\n" }
+    let result = "ROLE\tLANGUAGE\tMODEL\tQUALITY\tN\tCONFIDENCE\tT3 RUNS\n"
+    for r in scores {
+        result.push("${r.role}\t${r.language}\t${r.model}\t${r.quality_score}\t${r.sample_n}\t${r.confidence}\t${r.runs}\n")
+    }
+    result
+}

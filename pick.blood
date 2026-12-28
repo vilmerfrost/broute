@@ -207,7 +207,7 @@ pub fn classify_task(task: str, files: Vec<str>) -> TaskBucket {
     TaskBucket.TightFix
 }
 
-priv fn raw_qualified_for_bucket(bucket: TaskBucket, policy: Option<PolicyConfig>) -> Vec<str> {
+pub fn raw_qualified_for_bucket(bucket: TaskBucket, policy: Option<PolicyConfig>) -> Vec<str> {
     let bname = bucket_name(bucket)
     let out: Vec<str> = Vec.new<str>()
     let seen: Set<str> = Set.new<str>()
@@ -245,45 +245,10 @@ priv fn raw_qualified_for_bucket(bucket: TaskBucket, policy: Option<PolicyConfig
 }
 
 priv fn find_bucket_stat(rep: LearnReport, bname: str, model: str) -> Option<BucketModelStat> {
-    let target_base = base_model_name(model)
     for s in rep.stats {
-        if s.bucket == bname && (s.model == model || base_model_name(s.model) == target_base) {
-            return .Some(BucketModelStat {
-                bucket: s.bucket.clone(),
-                model: s.model.clone(),
-                sessions: s.sessions,
-                clean_sessions: s.clean_sessions,
-                clean_rate: s.clean_rate,
-                avg_turns: s.avg_turns,
-                avg_input_tokens: s.avg_input_tokens,
-                avg_output_tokens: s.avg_output_tokens,
-                avg_tokens: s.avg_tokens,
-                avg_files_edited: s.avg_files_edited,
-                compaction_sessions: s.compaction_sessions,
-                compaction_rate: s.compaction_rate,
-                rate_limit_hits: s.rate_limit_hits,
-                spin_sessions: s.spin_sessions,
-                spin_count: s.spin_count,
-                superseded: s.superseded,
-                superseded_by: s.superseded_by.clone(),
-            })
-        }
+        if s.bucket == bname && s.model == model { return .Some(s.clone()) }
     }
     .None
-}
-
-priv fn model_global_prior(rep: LearnReport, model: str) -> f64 {
-    let target_base = base_model_name(model)
-    let sess: u64 = 0u64
-    let clean: u64 = 0u64
-    for s in rep.stats {
-        if s.model == model || base_model_name(s.model) == target_base {
-            sess = sess + s.sessions
-            clean = clean + s.clean_sessions
-        }
-    }
-    if sess == 0u64 { return 0.72 }
-    (clean.to_f64() + 1.44) / (sess.to_f64() + 2.0)
 }
 
 priv fn lookup_quota_for_instance(
@@ -306,7 +271,7 @@ priv fn lookup_quota_for_instance(
                     let pct = std.num.clamp(e.headroom_pct, 0.0, 100.0)
                     if pct < worst_pct { worst_pct = pct }
                     sum_429 = sum_429 + e.recent_429
-                    if e.cooldown_active { any_cd = true }
+                    if e.cooldown_active || e.rate_limited { any_cd = true }
                 }
             }
             if matched {
@@ -319,7 +284,7 @@ priv fn lookup_quota_for_instance(
         for e in snap.entries {
             if e.model == model || base_model_name(e.model) == target_base {
                 let pct: f64 = std.num.clamp(e.headroom_pct, 0.0, 100.0)
-                return (pct, e.recent_429, e.cooldown_active, true)
+                return (pct, e.recent_429, e.cooldown_active || e.rate_limited, true)
             }
         }
     }
@@ -407,6 +372,14 @@ pub fn pick_model_fleet(
     instances: Vec<InstanceConfig>,
     required_tag: str,
 ) -> PickResult needs { std.sys.Env, std.sys.Clock } {
+    route_fleet(report, task, files, quota, policy, instances, required_tag, SkillMatrix {}, RouteRequest {})
+}
+
+pub fn route_fleet(
+    report: Option<LearnReport>, task: str, files: Vec<str>, quota: Option<QuotaSnapshot>,
+    policy: Option<PolicyConfig>, instances: Vec<InstanceConfig>, required_tag: str,
+    matrix: SkillMatrix, request: RouteRequest,
+) -> PickResult needs { std.sys.Env, std.sys.Clock } {
     let timer = std.time.Timer.start()
 
     if is_broute_off() {
@@ -425,7 +398,17 @@ pub fn pick_model_fleet(
         }
     }
 
+    let q = quality_policy(policy)
     let bucket = classify_task(task, files)
+    let role = if request.role == "" { infer_role(task, bucket) } else { canonical_role(request.role) }
+    if review_role(role) { bucket = TaskBucket.ReviewAudit }
+    let lang = if request.language == "" { infer_language(task, files) } else { ascii_lower_str(request.language) }
+    let protected_review = restricted_review(role, task, lang, q)
+    let effort = choose_effort(role, task, request.effort, q)
+    let guards = Vec.new<str>()
+    if role == "worker" && effort == "high" && request.effort == "" { guards.push("effort_capped_high") }
+    if request.failures >= 5u64 { guards.push("reroute") }
+    else if request.failures >= 3u64 { guards.push("pivot_diagnostic") }
     let bname = bucket_name(bucket)
     let raw_qualified = raw_qualified_for_bucket(bucket, policy)
 
@@ -439,6 +422,7 @@ pub fn pick_model_fleet(
         for e in snap.entries { all_known.push(e.model.clone()) }
         for sf in snap.superseded_filtered { all_known.push(sf.clone()) }
     }
+    for r in matrix.rows { all_known.push(r.model.clone()) }
     let sup_idx = build_supersession_index(policy, all_known)
 
     // Filter superseded & disallowed models strictly (100% guarantee).
@@ -474,7 +458,7 @@ pub fn pick_model_fleet(
     }
 
     let eff_instances = build_effective_instances(instances, quota, required_tag)
-    let use_fleet: bool = eff_instances.len() > 0u64 || required_tag.len() > 0u64
+    let use_fleet: bool = instances.len() > 0u64 || eff_instances.len() > 0u64 || required_tag.len() > 0u64
 
     let candidates: Vec<PickCandidate> = Vec.new<PickCandidate>()
     let tier_idx: u64 = 0u64
@@ -482,171 +466,95 @@ pub fn pick_model_fleet(
         let model = qualified[tier_idx]
         let m_prov = model_provider(model)
 
-        // Compute model-level historical stats once.
-        let prior: f64 = 0.72
-        let win_rate: f64 = 0.72
-        let compaction_rate: f64 = 0.0
-        let spin_rate: f64 = 0.0
-        let efficiency: f64 = 0.65
-        let hist_429_rate: f64 = 0.0
-        let sessions: u64 = 0u64
-
-        if report is .Some(rep) {
-            prior = model_global_prior(rep, model)
-            if find_bucket_stat(rep, bname, model) is .Some(st) {
-                sessions = st.sessions
-                let denom: f64 = st.sessions.to_f64() + 2.0
-                win_rate = (st.clean_sessions.to_f64() + 2.0 * prior) / denom
-                compaction_rate = st.compaction_rate
-                spin_rate = if st.sessions > 0u64 {
-                    st.spin_sessions.to_f64() / st.sessions.to_f64()
-                } else {
-                    0.0
+        let est = estimate_skill(matrix, role, lang, model, tier_idx, q)
+        let declined = protected_review && est.declined
+        if declined && !guards.contains("no_sole_security_review") { guards.push("no_sole_security_review") }
+        let blocked = declined || (request.failures >= 5u64 && request.active_model == model)
+        // Older transcript reports lack verified gates. Use clean completion
+        // only as a smoothed fallback when the outcome bucket is empty.
+        if est.n == 0u64 {
+            if report is .Some(rep) {
+                if find_bucket_stat(rep, bname, model) is .Some(st) {
+                    let prior = std.num.max(1u64, q.min_samples).to_f64()
+                    let observed = (st.clean_sessions.to_f64() + prior * est.score) / (st.sessions.to_f64() + prior)
+                    if st.sessions >= q.min_samples { est.score = observed }
+                    else { est.score = std.num.clamp(observed, est.score - 0.02, est.score + 0.02) }
+                    est.done_rate = st.clean_rate
+                    est.n = st.sessions
                 }
-                efficiency = 1.0 / (1.0 + st.avg_turns / 20.0 + st.avg_tokens.to_f64() / 200000.0)
-                hist_429_rate = if st.sessions > 0u64 {
-                    st.rate_limit_hits.to_f64() / st.sessions.to_f64()
-                } else {
-                    0.0
-                }
-            } else {
-                win_rate = prior
             }
         }
-        let reliability: f64 = std.num.clamp(win_rate - 0.15 * compaction_rate - 0.25 * spin_rate, 0.0, 1.0)
-        let tier_bonus: f64 = if tier_idx < 10u64 {
-            1.0 - tier_idx.to_f64() * 0.10
-        } else {
-            0.0
-        }
-
-        if use_fleet {
-            for inst in eff_instances {
-                let iprov = parse_provider(inst.provider)
-                let serves_model: bool = (!(m_prov is Provider.Unknown) && iprov == m_prov)
-                    || instance_has_quota_for_model(quota, inst.id, model)
-                if !serves_model { continue }
-
-                let (headroom_pct, q_429, cooldown_active, _found) =
-                    lookup_quota_for_instance(quota, inst.id, model, 100.0)
-                let headroom_norm: f64 = headroom_pct / 100.0
-                let cd_pen: f64 = if cooldown_active { 0.30 } else { 0.0 }
-                let penalty_raw: f64 = q_429.to_f64() * 0.10 + hist_429_rate * 0.15 + cd_pen
-                let penalty: f64 = if penalty_raw > 0.65 { 0.65 } else { penalty_raw }
-
-                // Same-Flagship Account-Shift First: a healthy sibling account running the
-                // bucket's top flagship model (tier 0) stays preferred over cross-provider fallback.
-                let flagship_bonus: f64 = if tier_idx == 0u64 && !cooldown_active && headroom_pct >= 40.0 {
-                    0.10
-                } else {
-                    0.0
-                }
-
-                let raw_score: f64 = 0.45 * reliability
-                    + 0.15 * efficiency
-                    + 0.30 * headroom_norm
-                    + 0.10 * tier_bonus
-                    + flagship_bonus
-                    - penalty
-                let score: f64 = round3(if raw_score < 0.0 { 0.0 } else { raw_score })
-
-                candidates.push(PickCandidate {
-                    instance_id: inst.id.clone(),
-                    provider: inst.provider.clone(),
-                    model: model.clone(),
-                    score: score,
-                    win_rate: round3(win_rate),
-                    quota_headroom_pct: round2(headroom_pct),
-                    recent_429: q_429,
-                    cooldown_active: cooldown_active,
-                    sessions: sessions,
-                })
-            }
-        } else {
-            let (headroom_pct, q_429, cooldown_active, _found) =
-                lookup_quota_for_instance(quota, "", model, 80.0)
-            let headroom_norm: f64 = headroom_pct / 100.0
-            let cd_pen: f64 = if cooldown_active { 0.30 } else { 0.0 }
-            let penalty_raw: f64 = q_429.to_f64() * 0.10 + hist_429_rate * 0.15 + cd_pen
-            let penalty: f64 = if penalty_raw > 0.65 { 0.65 } else { penalty_raw }
-
-            let raw_score: f64 = 0.45 * reliability
-                + 0.15 * efficiency
-                + 0.30 * headroom_norm
-                + 0.10 * tier_bonus
-                - penalty
-            let score: f64 = round3(if raw_score < 0.0 { 0.0 } else { raw_score })
-
+        let slots = if use_fleet { eff_instances.len() } else { 1u64 }
+        let j = 0u64
+        while j < slots {
+            let id = ""
+            let provider = provider_name(m_prov)
+            if use_fleet {
+                let inst = eff_instances[j]
+                j = j + 1u64
+                if (m_prov is Provider.Unknown || parse_provider(inst.provider) != m_prov)
+                    && !instance_has_quota_for_model(quota, inst.id, model) { continue }
+                id = inst.id.clone()
+                provider = inst.provider.clone()
+            } else { j = j + 1u64 }
+            let (pct, hits, cooldown, _found) = lookup_quota_for_instance(quota, id, model, 100.0)
             candidates.push(PickCandidate {
-                instance_id: "",
-                provider: provider_name(m_prov),
-                model: model.clone(),
-                score: score,
-                win_rate: round3(win_rate),
-                quota_headroom_pct: round2(headroom_pct),
-                recent_429: q_429,
-                cooldown_active: cooldown_active,
-                sessions: sessions,
+                instance_id: id, provider: provider, model: model.clone(), tier: tier_idx,
+                score: round3(est.score), win_rate: round3(est.done_rate), blocked: blocked,
+                quota_headroom_pct: round2(pct), recent_429: hits, cooldown_active: cooldown, sessions: est.n,
             })
         }
-
         tier_idx = tier_idx + 1u64
     }
 
-    // Sort highest score first; deterministic tie-breaks.
-    candidates.sort_by(|a: PickCandidate, b: PickCandidate| -> std.Ordering {
-        if a.score > b.score { return std.Ordering.Less }
-        if a.score < b.score { return std.Ordering.Greater }
-        if a.win_rate > b.win_rate { return std.Ordering.Less }
-        if a.win_rate < b.win_rate { return std.Ordering.Greater }
-        if a.quota_headroom_pct > b.quota_headroom_pct { return std.Ordering.Less }
-        if a.quota_headroom_pct < b.quota_headroom_pct { return std.Ordering.Greater }
-        let mc = std.bytes.cmp(a.model, b.model)
-        if !(mc is std.Ordering.Equal) { return mc }
-        std.bytes.cmp(a.instance_id, b.instance_id)
-    })
-
-    let top_instance: str = if candidates.len() > 0u64 { candidates[0u64].instance_id.clone() } else { "" }
-    let top_provider: str = if candidates.len() > 0u64 { candidates[0u64].provider.clone() } else { "" }
-    let top_model: str = if candidates.len() > 0u64 {
-        candidates[0u64].model.clone()
-    } else if required_tag.len() > 0u64 {
-        ""
-    } else {
-        "claude-opus-5-6"
+    candidates.sort_by(compare_routes)
+    let available = candidates.len() > 0u64 && !candidates[0u64].blocked && !candidates[0u64].cooldown_active
+    let top_instance = if available { candidates[0u64].instance_id.clone() } else { "" }
+    let top_provider = if available { candidates[0u64].provider.clone() } else { "" }
+    let top_model = if available { candidates[0u64].model.clone() } else { "" }
+    let n = if available { candidates[0u64].sessions } else { 0u64 }
+    let score = if available { candidates[0u64].score } else { 0.0 }
+    if available && estimate_skill(matrix, role, lang, top_model, candidates[0u64].tier, q).verify {
+        guards.push("require_final_verification")
     }
+    if !available && guards.contains("no_sole_security_review") { guards.push("require_dual_review") }
 
     let fallbacks: Vec<str> = Vec.new<str>()
     let fb_seen: Set<str> = Set.new<str>()
     let fi: u64 = 1u64
     while fi < candidates.len() {
         let c = candidates[fi]
-        if c.model != top_model && fb_seen.insert(c.model.clone()) {
+        if !c.blocked && !c.cooldown_active && c.model != top_model && fb_seen.insert(c.model.clone()) {
             fallbacks.push(c.model.clone())
         }
         fi = fi + 1u64
     }
 
-    let reason: str = if candidates.len() > 0u64 {
+    let reason: str = if available {
         let top = candidates[0u64]
-        let win_pct = fmt_fixed1(top.win_rate * 100.0)
+        let quality_pct = fmt_fixed1(top.score * 100.0)
         let q_pct = fmt_fixed1(top.quota_headroom_pct)
         let inst_part: str = if top.instance_id.len() > 0u64 { "instance=${top.instance_id}, " } else { "" }
         let tag_part: str = if required_tag.len() > 0u64 { "tag=${required_tag}, " } else { "" }
         if top.cooldown_active || top.quota_headroom_pct < 10.0 {
-            "qualified for ${bname} (${inst_part}${tag_part}win=${win_pct}%, n=${top.sessions}, quota=${q_pct}%, cooldown=${top.cooldown_active} — qualified-only; quota tight)"
+            "qualified for ${bname} (${inst_part}${tag_part}quality=${quality_pct}%, n=${top.sessions}, quota=${q_pct}%, cooldown=${top.cooldown_active} — qualified-only; quota tight)"
         } else {
-            "qualified for ${bname} (${inst_part}${tag_part}win=${win_pct}%, n=${top.sessions}, quota=${q_pct}%, 429=${top.recent_429})"
+            "qualified for ${bname} (${inst_part}${tag_part}quality=${quality_pct}%, n=${top.sessions}, quota=${q_pct}%, 429=${top.recent_429})"
         }
     } else if required_tag.len() > 0u64 {
         "no enabled qualified instance matched tag '${required_tag}' for ${bname}"
     } else {
-        "default qualified pick for ${bname}"
+        "qualified-only: no available account or eligible sole reviewer for ${bname}"
     }
 
     let latency_us: u64 = timer.elapsed_ns() / 1000u64
     PickResult {
         disabled: false,
+        role: role, language: lang, recommended_effort: effort,
+        account_instance: top_instance.clone(),
+        fallback_model: if fallbacks.len() > 0u64 { fallbacks[0u64].clone() } else { "" },
+        confidence: confidence_name(n, q.min_samples), sample_n: n, quality_score: score,
+        guardrails: guards, elapsed_ms: latency_us.to_f64() / 1000.0,
         bucket: bname,
         instance_id: top_instance,
         provider: top_provider,
@@ -691,6 +599,7 @@ pub fn format_pick_result(res: PickResult) -> str {
         out.push_str(" / ")
     }
     out.push_str(res.model)
+    out.push_str(" | effort: ${res.recommended_effort} | ${res.role}/${res.language}")
     out.push_str(" | bucket: ")
     out.push_str(res.bucket)
     out.push_str(" | latency: ")
@@ -717,6 +626,7 @@ pub fn format_pick_result(res: PickResult) -> str {
         out.push_byte(10u8)
     }
 
+    if res.guardrails.len() > 0u64 { out.push_str("guardrails: ${std.text.join(res.guardrails, ", ")}\n") }
     out.push_str("reason: ")
     out.push_str(res.reason)
     out.push_byte(10u8)

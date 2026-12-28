@@ -9,7 +9,7 @@ namespace broute
 // 5. End-to-end broute mcp returning instance_id + model + superseded_filtered, honoring tag, explicit_model, and BROUTE_OFF=1
 
 test "supersession_never_picks_or_suggests_older_versions_even_at_100pct_vs_1pct" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         let now_ns: i64 = std.time.wall_ns()
         let t_10m = ts_ago(now_ns, 600i64)
 
@@ -126,7 +126,7 @@ test "supersession_never_picks_or_suggests_older_versions_even_at_100pct_vs_1pct
 }
 
 test "multi_account_same_flagship_account_shift_first" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         let now_ns: i64 = std.time.wall_ns()
         let t_3m = ts_ago(now_ns, 180i64)
         let t_1h = ts_ago(now_ns, 3600i64)
@@ -202,7 +202,7 @@ test "multi_account_same_flagship_account_shift_first" {
 }
 
 test "custom_instances_antigravity_fenced_factory_droid_muse_and_incremental_watch" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         let now_ns: i64 = std.time.wall_ns()
         let t_5m = ts_ago(now_ns, 300i64)
         let now_us: i64 = now_ns / 1000i64
@@ -324,14 +324,14 @@ test "custom_instances_antigravity_fenced_factory_droid_muse_and_incremental_wat
 
 test "zero_config_auto_discovery_anonymizes_multi_account_dirs" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
-        std.sys.Env.Test.set("HOME", "/home/testuser")
-        std.sys.Fs.make_dir_all("/home/testuser/.claude/projects")?
-        std.sys.Fs.make_dir_all("/home/testuser/.claude-private-acct/projects")?
-        std.sys.Fs.make_dir_all("/home/testuser/.codex/sessions")?
-        std.sys.Fs.make_dir_all("/home/testuser/.codex-secondary-secret/sessions")?
-        std.sys.Fs.make_dir_all("/home/testuser/.t3/userdata/providers/antigravity/deadbeef1234/antigravity-acp/brain")?
-        std.sys.Fs.make_dir_all("/home/testuser/.factory/sessions")?
-        std.sys.Fs.make_dir_all("/home/testuser/.local/share/muse/sessions")?
+        std.sys.Env.Test.set("HOME", "/fixtures/testuser")
+        std.sys.Fs.make_dir_all("/fixtures/testuser/.claude/projects")?
+        std.sys.Fs.make_dir_all("/fixtures/testuser/.claude-private-acct/projects")?
+        std.sys.Fs.make_dir_all("/fixtures/testuser/.codex/sessions")?
+        std.sys.Fs.make_dir_all("/fixtures/testuser/.codex-secondary-secret/sessions")?
+        std.sys.Fs.make_dir_all("/fixtures/testuser/.t3/userdata/providers/antigravity/deadbeef1234/antigravity-acp/brain")?
+        std.sys.Fs.make_dir_all("/fixtures/testuser/.factory/sessions")?
+        std.sys.Fs.make_dir_all("/fixtures/testuser/.local/share/muse/sessions")?
 
         let disc = discover_local_instances()
         assert disc.len() == 7u64
@@ -356,7 +356,7 @@ test "zero_config_auto_discovery_anonymizes_multi_account_dirs" {
 }
 
 test "mcp_slice2_instance_id_supersession_tag_explicit_and_broute_off" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         let now_ns: i64 = std.time.wall_ns()
         let t_2m = ts_ago(now_ns, 120i64)
 
@@ -438,7 +438,7 @@ test "mcp_slice2_instance_id_supersession_tag_explicit_and_broute_off" {
 }
 
 test "pinned_fallback_model_never_superseded_by_newer_minor_in_logs" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         let now_ns: i64 = std.time.wall_ns()
         let t_5m = ts_ago(now_ns, 300i64)
 
@@ -530,22 +530,22 @@ test "antigravity_call_mcp_tool_spin_grouping_by_server_and_tool" {
 }
 
 test "quota_instance_label_mapping_explicit_and_t3_settings" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         let now_ns: i64 = std.time.wall_ns()
         let t_4m = ts_ago(now_ns, 240i64)
 
-        std.sys.Env.Test.set("HOME", "/home/demo")
-        std.sys.Fs.make_dir_all("/home/demo/.codex/sessions")?
-        std.sys.Fs.make_dir_all("/home/demo/.codex-plan100/sessions")?
-        std.sys.Fs.make_dir_all("/home/demo/.t3/userdata")?
+        std.sys.Env.Test.set("HOME", "/fixtures/demo")
+        std.sys.Fs.make_dir_all("/fixtures/demo/.codex/sessions")?
+        std.sys.Fs.make_dir_all("/fixtures/demo/.codex-plan100/sessions")?
+        std.sys.Fs.make_dir_all("/fixtures/demo/.t3/userdata")?
 
         // Minimal T3 settings.json with providerInstances (no secrets!)
-        let t3_cfg = "{\"providerInstances\":{\"codex\":{\"driver\":\"codex\"},\"codex_codex_100_plan\":{\"driver\":\"codex\",\"config\":{\"homePath\":\"/home/demo/.codex-plan100\"}}}}"
-        write_fixture("/home/demo/.t3/userdata/settings.json", t3_cfg)?
+        let t3_cfg = "{\"providerInstances\":{\"codex\":{\"driver\":\"codex\"},\"codex_codex_100_plan\":{\"driver\":\"codex\",\"config\":{\"homePath\":\"/fixtures/demo/.codex-plan100\"}}}}"
+        write_fixture("/fixtures/demo/.t3/userdata/settings.json", t3_cfg)?
 
         let log_a = "{\"timestamp\":\"${t_4m}\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.3-astra\"}}\n{\"timestamp\":\"${t_4m}\",\"type\":\"token_usage_record\",\"payload\":{\"model\":\"gpt-6.3-astra\",\"usage\":{\"input_tokens\":8000,\"output_tokens\":900}}}\n"
-        write_fixture("/home/demo/.codex/sessions/a.jsonl", log_a)?
-        write_fixture("/home/demo/.codex-plan100/sessions/b.jsonl", log_a)?
+        write_fixture("/fixtures/demo/.codex/sessions/a.jsonl", log_a)?
+        write_fixture("/fixtures/demo/.codex-plan100/sessions/b.jsonl", log_a)?
 
         // 1. Auto-read T3 metadata read-only during `broute quota`
         let rc_auto = dispatch_cli(["quota", "--json"])
@@ -564,9 +564,9 @@ test "quota_instance_label_mapping_explicit_and_t3_settings" {
         assert tbl.contains("codex_codex_100_plan")
 
         // 2. Explicit --instance-map overrides labels cleanly
-        write_fixture("/home/demo/map.json", "{\"codex-1\":\"custom_primary\",\"/home/demo/.codex-plan100/sessions\":\"custom_secondary\"}")?
+        write_fixture("/fixtures/demo/map.json", "{\"codex-1\":\"custom_primary\",\"/fixtures/demo/.codex-plan100/sessions\":\"custom_secondary\"}")?
         std.sys.Stdio.Capture.clear_stdout()
-        let rc_map = dispatch_cli(["quota", "--instance-map", "/home/demo/map.json", "--json"])
+        let rc_map = dispatch_cli(["quota", "--instance-map", "/fixtures/demo/map.json", "--json"])
         assert rc_map == 0u8
         let rep_map = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
         let saw_c1: bool = false

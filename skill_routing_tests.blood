@@ -1,0 +1,297 @@
+namespace broute
+
+priv fn skill_sample(model: str, ok: bool) -> Outcome {
+    Outcome {
+        model: model.clone(), role: "worker", language: "blood", effort: "high",
+        true_done: ok, gate_passed: ok, rework: !ok,
+        times_compacted: if ok { 0u64 } else { 1u64 },
+        retry_loops: if ok { 0u64 } else { 3u64 },
+        duration_s: if ok { 60.0 } else { 3600.0 },
+        stop_reason: if ok { "done" } else { "context_limit" },
+        recorded_at: "2026-12-28T10:00:00Z",
+    }
+}
+
+priv fn sample_pick(m: SkillMatrix, req: RouteRequest) -> PickResult needs { std.sys.Env, std.sys.Clock } {
+    route_fleet(.None, "Implement parser in Blood", [], .None, .None, [], "", m, req)
+}
+
+test "skill_quality_ignores_spend_and_rotates_three_accounts" {
+    provide { std.sys.Env.Test, std.sys.Clock.Live } {
+        let opus = "claude-opus-5-6"
+        let astra = "gpt-6.3-astra"
+        let snap = QuotaSnapshot { entries: [
+            QuotaEntry { model: opus.clone(), instance_id: "a", headroom_pct: 3.0, recent_429: 7u64, tokens_5h: 9000000u64 },
+            QuotaEntry { model: opus.clone(), instance_id: "b", headroom_pct: 2.0 },
+            QuotaEntry { model: opus.clone(), instance_id: "c", headroom_pct: 0.0 },
+            QuotaEntry { model: astra.clone(), instance_id: "d", headroom_pct: 100.0 },
+        ] }
+        let baseline = sample_pick(SkillMatrix {}, RouteRequest {})
+        let i = 0u64
+        for expected in ["a", "b", "c", "d"] {
+            let p = pick_model(.None, "Implement parser in Blood", [], .Some(snap.clone()), .None)
+            assert p.account_instance == expected
+            if i < 3u64 {
+                assert p.model == opus
+                assert p.quality_score == baseline.quality_score
+                assert p.fallback_model == astra
+            } else { assert p.model == astra }
+            snap.entries[i].cooldown_active = true
+            i = i + 1u64
+        }
+        let none = pick_model(.None, "Implement parser in Blood", [], .Some(snap), .None)
+        assert none.model == ""
+    }
+}
+
+test "skill_sparse_prior_strong_bucket_and_generation_isolation" {
+    provide { std.sys.Env.Test, std.sys.Clock.Live } {
+        let m = SkillMatrix {}
+        let i = 0u64
+        while i < 20u64 {
+            add_outcome(mut m, skill_sample("gpt-6.3-astra", true), 1.0)
+            add_outcome(mut m, skill_sample("claude-opus-5-5", false), 1.0)
+            i = i + 1u64
+            if i == 3u64 {
+                let few = sample_pick(m, RouteRequest {})
+                assert few.model == "claude-opus-5-6"
+                assert few.sample_n == 0u64
+                assert few.confidence == "prior"
+            }
+        }
+        let many = sample_pick(m, RouteRequest {})
+        assert many.model == "gpt-6.3-astra"
+        assert many.sample_n == 20u64
+        assert many.confidence == "medium"
+        assert many.recommended_effort == "high"
+        assert many.guardrails.contains("effort_capped_high")
+        assert many.language == "blood"
+        assert many.elapsed_ms < 5000.0
+    }
+}
+
+test "skill_recency_and_custom_weights" {
+    let q = parse_policy_toml("[quality]\nmin_samples = 8\nhalf_life_days = 7\n[weights]\ntrue_done_rate = 1\ngate_first_pass_rate = 0\nno_rework = 0\ncontext_health = 0\nno_retry = 0\nspeed_efficiency = 0\n").quality
+    assert q.min_samples == 8u64
+    let week = 604800000000000i64
+    assert evidence_weight(week, 0i64, q.half_life_days) == 0.5
+    let old = evidence_weight(week * 8i64, 0i64, 14.0)
+    assert old == 0.0625
+    let m = SkillMatrix {}
+    add_outcome(mut m, skill_sample("current", false), old)
+    add_outcome(mut m, skill_sample("current", true), 1.0)
+    assert composite(m.rows[0u64], q) > 0.94
+    assert composite(m.rows[0u64], QualityPolicy {}) > 0.90
+    assert composite(m.rows[0u64], QualityPolicy {}) < composite(m.rows[0u64], q)
+}
+
+test "skill_declines_block_sole_security_reviewer_and_effort_is_scoped" {
+    provide { std.sys.Env.Test, std.sys.Clock.Live } {
+        let m = SkillMatrix {}
+        let o = skill_sample("gpt-6.3-astra", true)
+        o.role = "reviewer"
+        o.review_text = "I DID NOT ASSESS the permissions"
+        add_outcome(mut m, o, 1.0)
+        let req = RouteRequest { role: "audit", language: "ts" }
+        let p = route_fleet(.None, "Security review", [], .None, .None, [], "", m, req)
+        assert p.model != "gpt-6.3-astra"
+        assert !p.fallbacks.contains("gpt-6.3-astra")
+        assert p.guardrails.contains("no_sole_security_review")
+        assert p.recommended_effort == "xhigh"
+        assert choose_effort("worker", "security", "", QualityPolicy {}) == "high"
+        assert choose_effort("reviewer", "typo", "", QualityPolicy {}) == "high"
+        assert choose_effort("audit", "deep audit", "low", QualityPolicy {}) == "low"
+        for phrase in ["skipped security", "declined to review", "outside my scope to check bypass", "cannot evaluate access control"] {
+            assert soft_decline(phrase)
+        }
+        o.review_text = ""
+        o.declines = 1u64
+        o.model = "claude-opus-5-6"
+        add_outcome(mut m, o, 1.0)
+        let explicit = route_fleet(.None, "Access-control audit", [], .None, .None, [], "", m, req)
+        assert explicit.model != "claude-opus-5-6"
+        assert explicit.model != "gpt-6.3-astra"
+        let pol = parse_policy_toml("avoid_sole_reviewer = [\"privacy\"]\n[[rules]]\nbucket = \"review_audit\"\nqualified_models = [\"gpt-6.3-astra\"]")
+        let dual = route_fleet(.None, "privacy review", [], .None, .Some(pol), [], "", m, req)
+        assert dual.model == ""
+        assert dual.guardrails.contains("require_dual_review")
+    }
+}
+
+test "skill_snapshot_private_atomic_round_trip_and_offline_pick" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let opts = SyncOptions { outcomes: dir.join("source")?, snapshot: dir.join("cache")?,
+            matrix: dir.join("matrix")?, skip_t3: true }
+        let o = skill_sample("claude-opus-5-6", true)
+        o.review_text = "did not assess sensitive details"
+        o.stop_reason = "CODE_DONE"
+        std.sys.write_text(opts.outcomes, std.json.encode(o))?
+        let m = sync_skills(opts, QualityPolicy {})?
+        assert m.outcomes == 1u64
+        for path in [opts.snapshot.clone(), opts.matrix.clone()] {
+            assert std.sys.Fs.stat(path)?.mode & 511u16 == 384u16
+            assert !std.sys.Fs.read_text(path)?.contains("sensitive details")
+        }
+        let repeated = sync_skills(SyncOptions { snapshot: opts.snapshot.clone(), matrix: opts.matrix.clone(), skip_t3: true }, QualityPolicy {})?
+        assert repeated.outcomes == 1u64
+        assert repeated.rows[0u64].declines == 1u64
+        let p = sample_pick(read_matrix(opts.matrix)?, RouteRequest {})
+        assert p.sample_n == 1u64
+        assert p.guardrails.contains("require_final_verification")
+        std.sys.write_text(opts.outcomes, "bad json")?
+        let result: Option<SkillMatrix> = try sync_skills(opts, QualityPolicy {})
+        assert result.is_none()
+        assert read_matrix(opts.matrix)?.outcomes == 1u64
+    }
+}
+
+test "skill_t3_readonly_exact_model_effort_no_native_or_duplicate_workers" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = dir.join("runs?#.sqlite")?
+        let seed = std.sys.command("sqlite3")
+        seed.args = ["-init", "/dev/null", db.clone(), r#"
+CREATE TABLE projection_projects(project_id,workspace_root);
+CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id);
+CREATE TABLE orchestration_v2_projection_runs(thread_id,status,requested_at,completed_at,payload_json);
+CREATE TABLE orchestration_v2_projection_subagents(child_thread_id,origin);
+INSERT INTO projection_projects VALUES (1,'/fixture/blood/pkg');
+INSERT INTO orchestration_v2_projection_threads VALUES (1,1),(2,1),(3,1);
+INSERT INTO orchestration_v2_projection_subagents VALUES (2,'app_owned'),(2,'app_owned'),(3,'provider_native');
+INSERT INTO orchestration_v2_projection_runs VALUES
+(1,'failed','2026-12-28T10:00:00Z','2026-12-28T10:01:00Z','{"model":"parent-model"}'),
+(2,'completed','2026-12-28T10:00:00Z','2026-12-28T10:01:00Z','{"modelSelection":{"model":"gpt-6.3-astra","options":[{"id":"reasoningEffort","value":"high"}]}}'),
+(3,'completed','2026-12-28T10:00:00Z','2026-12-28T10:01:00Z','{"model":"helper"}');"#]
+        let _ = std.sys.Process.run(seed)?
+        let before = std.sys.Fs.stat(db)?
+        let conflicting = SyncOptions { database: db.clone(), matrix: db.clone(), snapshot: dir.join("cache")? }
+        let rejected: Option<SkillMatrix> = try sync_skills(conflicting, QualityPolicy {})
+        assert rejected.is_none()
+        let m = SkillMatrix {}
+        ingest_t3(mut m, db, std.time.wall_ns(), QualityPolicy {})?
+        assert std.sys.Fs.stat(db)? == before
+        assert m.t3_runs == 2u64
+        assert m.native_excluded == 1u64
+        assert m.workers == 1u64
+        assert m.rows.len() == 2u64
+        for r in m.rows {
+            if r.role == "worker" {
+                assert r.model == "gpt-6.3-astra"
+                assert r.language == "blood"
+                assert r.efforts.contains("high")
+                assert r.by_effort[0u64].effort == "high"
+                assert r.by_effort[0u64].completed == 1u64
+                assert r.completed == 1u64
+                assert r.sample_n == 0u64
+                assert r.duration_s > 59.0 && r.duration_s < 61.0
+            } else { assert r.failed == 1u64 }
+        }
+    }
+}
+
+test "skill_spin_three_five_reset_and_session_scoped_pick" {
+    provide { std.sys.Env.Test, std.sys.Clock.Live, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        let path = "/logs/active.jsonl"
+        let lines = "{\"type\":\"turn_context\",\"payload\":{\"model\":\"claude-opus-5-6\"}}\n"
+        assert command_signature("exec", "check   a") == command_signature("exec", " check a ")
+        assert command_signature("exec", "check a") != command_signature("other", "check a")
+        assert command_signature("exec", "check 1") != command_signature("exec", "check 2")
+        let i = 0u64
+        while i < 5u64 {
+            lines.push("{\"type\":\"tool_call\",\"tool\":\"exec\",\"command\":\"check file\"}\n")
+            lines.push("{\"type\":\"tool_result\",\"exit_code\":1,\"error\":\"failure\"}\n")
+            i = i + 1u64
+            if i != 3u64 && i != 5u64 { continue }
+            write_fixture(path, lines)?
+            let rep = run_spin_check_instances([], 0u64, path, .None)
+            assert rep.alerts.len() == 1u64
+            let action = if i == 3u64 { "pivot_diagnostic" } else { "reroute" }
+            assert rep.alerts[0u64].action == action
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["pick", "--task", "Build parser in Blood", "--session", path.clone(), "--json"]) == 0u8
+            let p = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert p.guardrails.contains(action)
+            if i == 3u64 { assert p.model == "claude-opus-5-6" }
+            else { assert p.model == "gpt-6.3-astra" }
+        }
+        lines.push("{\"type\":\"tool_call\",\"tool\":\"exec\",\"command\":\"check file\"}\n")
+        lines.push("{\"type\":\"tool_result\",\"exit_code\":0}\n")
+        write_fixture(path, lines)?
+        let req = RouteRequest { session: path }
+        assert load_active_streak(mut req)
+        assert req.failures == 0u64
+        assert sample_pick(SkillMatrix {}, req).model == "claude-opus-5-6"
+    }
+}
+
+test "skill_jsonl_stdin_cli_policy_and_mcp_share_offline_matrix" {
+    provide { std.sys.Env.Test, std.sys.Clock.Live, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/cache")
+        let line = std.json.encode(skill_sample("gpt-6.3-astra", true))
+        let input = ""
+        let i = 0u64
+        while i < 20u64 {
+            input.push("$line\n")
+            i = i + 1u64
+        }
+        std.sys.Stdio.Capture.feed_text(input)
+        assert dispatch_cli(["sync-telemetry", "--no-t3", "--outcomes-jsonl", "-", "--json"]) == 0u8
+        assert std.sys.Fs.exists("/cache/broute/outcomes-snapshot.jsonl")?
+        let m = read_matrix("")?
+        assert m.outcomes == 20u64
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["matrix", "--json"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"sample_n\":20")
+        std.sys.Stdio.Capture.clear_stdout()
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"broute_pick","arguments":{"role":"worker","lang":"blood","task":"Implement parser in Blood","effort":"medium"}}}"#
+        std.sys.Stdio.Capture.feed_text("$request\n")
+        assert dispatch_cli(["mcp"]) == 0u8
+        let p = std.json.decode<McpPickPayload>(extract_mcp_tool_text(std.sys.Stdio.Capture.stdout_text()?)?)?
+        assert p.recommended_model == "gpt-6.3-astra"
+        assert p.sample_n == 20u64
+        assert p.recommended_effort == "medium"
+        assert p.confidence == "medium"
+        assert p.language == "blood"
+    }
+}
+
+test "skill_decay_reverses_old_context_limit_history" {
+    provide { std.sys.Env.Test, std.sys.Clock.Live } {
+        let recent = SkillMatrix {}
+        let uniform = SkillMatrix {}
+        let age = 112i64 * 86400000000000i64
+        let w = evidence_weight(age, 0i64, QualityPolicy {}.half_life_days)
+        let i = 0u64
+        while i < 80u64 {
+            let o = skill_sample("gpt-6.3-astra", i >= 60u64)
+            add_outcome(mut recent, o, if i < 60u64 { w } else { 1.0 })
+            add_outcome(mut uniform, o, 1.0)
+            i = i + 1u64
+        }
+        assert sample_pick(uniform, RouteRequest {}).model == "claude-opus-5-6"
+        assert sample_pick(recent, RouteRequest {}).model == "gpt-6.3-astra"
+    }
+}
+
+test "skill_language_role_inference_and_explicit_overrides" {
+    provide { std.sys.Env.Test, std.sys.Clock.Live } {
+        assert infer_language("update the query", ["db/schema.sql"]) == "sql"
+        assert infer_language("Fix the TypeScript parser", []) == "ts"
+        assert infer_language("debug a deploy.sh script", []) == "shell"
+        assert infer_language("update View.vue", []) == "vue"
+        assert infer_language("edit main.c", []) == "c"
+        assert infer_language("edit main.bicep", []) == "bicep"
+        let audit = route_fleet(.None, "Deep audit of Python", [], .None, .None, [], "", SkillMatrix {}, RouteRequest {})
+        assert audit.role == "audit"
+        assert audit.language == "python"
+        assert audit.recommended_effort == "xhigh"
+        let req = RouteRequest { role: "parent", language: "sql", effort: "medium" }
+        let p = sample_pick(SkillMatrix {}, req)
+        assert p.role == "parent"
+        assert p.language == "sql"
+        assert p.recommended_effort == "medium"
+    }
+}

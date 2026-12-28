@@ -24,8 +24,13 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - `bloodtools doctor` to verify toolchain and installed suite health
 
 ## Repo-Specific Notes (`broute`)
+
+- Run `blood show broute.route_fleet` and `blood map --hotspots` before editing the picker. Use Blood 0.0.25 and SQLite with JSON functions for tests.
+- Rank exact models by role and language. Never use cost, token spend, remaining quota or historical 429 counts in quality scores. Prefer healthy sibling accounts and change models only after active blocks exhaust the qualified model's fleet.
+- Keep T3 projection reads in `t3_ingest.blood` read-only and immutable. Exclude native helper threads. Keep verified outcomes separate from run status. Only sync and learn may update the private outcome snapshot and matrix. Use temporary paths for live verification.
+- Test pivots at three and reroutes at five identical failures. Include a reset case and an incremental watch escalation. Measure the 2 ms offline routing target separately from process startup. Timing assertions must allow at least 5000 ms.
 - Preserve multi-provider account-shift-first routing (`--live-quota`), zero superseded-model selection, incremental `pread` spin detection, and `BROUTE_OFF=1` scoping (`pick` and MCP only; does NOT stop `spin-check`/`quota`).
 - The quota cache lists local transcript paths: keep it and its staging file at mode `0600` (`write_private_atomic`), never `std.sys.Fs.write_atomic` (always `0644`). `--merge-quota` counts byte-identical snapshots once.
 - Keep `package.blood` `version` equal to `VERSION` in `types.blood`.
-- Keep unit tests in `route_tests.blood`, `slice2_tests.blood`, and `watch_quota_tests.blood` passing with `0` lint findings.
+- Keep unit tests in `route_tests.blood`, `slice2_tests.blood`, `watch_quota_tests.blood` and `skill_routing_tests.blood` passing with `0` lint findings.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, account IDs, client names, or secrets.

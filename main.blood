@@ -13,12 +13,14 @@ priv fn usage_text() -> str {
     let ver = version()
     b.push_str("broute ${ver} — Blood multi-account fleet router, quota estimator & spin watcher\n\n")
     b.push_str("Usage:\n")
-    b.push_str("  broute learn [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--allow-model ID]... [--no-supersede] [--days N] [--limit N] [--out PATH] [--json]\n")
+    b.push_str("  broute sync-telemetry [--t3-db PATH | --no-t3] [--outcomes-jsonl PATH|-] [--cache PATH] [--matrix PATH] [--policy PATH] [--json]\n")
+    b.push_str("  broute matrix [--matrix PATH] [--policy PATH] [--json]\n")
+    b.push_str("  broute learn [--t3-db PATH | --no-t3] [--outcomes-jsonl PATH|-] [--cache PATH] [--matrix PATH] [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--allow-model ID]... [--no-supersede] [--days N] [--limit N] [--out PATH] [--json]\n")
     b.push_str("  broute spin-check [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--allow-model ID]... [--no-supersede] [--hours N] [--session PATH] [--json]\n")
-    b.push_str("  broute pick [--stats PATH] --task \"...\" [--files f1,f2] [--tag TAG] [--quota-json PATH] [--live-quota] [--instance ID:PROV:PATH]... [--instances PATH] [--instance-map PATH] [--policy PATH] [--pin-model ID]... [--allow-model ID]... [--no-supersede] [--json]\n")
+    b.push_str("  broute pick [--role ROLE] [--lang LANG] [--effort LEVEL] [--session PATH] [--matrix PATH] [--stats PATH] --task \"...\" [--files f1,f2] [--tag TAG] [--quota-json PATH] [--live-quota] [--instance ID:PROV:PATH]... [--instances PATH] [--instance-map PATH] [--policy PATH] [--pin-model ID]... [--allow-model ID]... [--no-supersede] [--json]\n")
     b.push_str("  broute quota [--instance ID:PROV:PATH]... [--instances PATH] [--instance-map PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--allow-model ID]... [--no-supersede] [--window-hours 5] [--weekly-days 7] [--cache PATH] [--no-cache] [--merge-quota FILE1,FILE2...] [--out PATH] [--json]\n")
     b.push_str("  broute watch [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH] [--pin-model ID]... [--allow-model ID]... [--no-supersede] [--alerts-dir PATH] [--interval-ms 1000] [--once] [--max-cycles N] [--json]\n")
-    b.push_str("  broute mcp [--stats PATH] [--alerts-dir PATH] [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH]\n")
+    b.push_str("  broute mcp [--matrix PATH] [--stats PATH] [--alerts-dir PATH] [--instance ID:PROV:PATH]... [--instances PATH] [--claude-dir PATH] [--codex-dir PATH] [--policy PATH]\n")
     b.push_str("  broute --version | --help\n")
     bytes_to_str(b)
 }
@@ -154,7 +156,9 @@ priv fn load_opt_instance_map(cmd_name: str, map_path: str) -> Option<Option<Map
     }
 }
 
-priv fn cmd_learn(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn cmd_learn(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let opts = SyncOptions {}
+    let sync_only = args[0u64] == "sync-telemetry"
     let claude_dir: str = ""
     let codex_dir: str = ""
     let instances_file: str = ""
@@ -176,6 +180,16 @@ priv fn cmd_learn(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
             return write_stdout(usage_text())
         } else if a == "--json" {
             as_json = true
+        } else if a == "--no-t3" {
+            opts.skip_t3 = true
+        } else if take_opt_val(args, mut i, "--t3-db") is .Some(v) {
+            opts.database = v
+        } else if take_opt_val(args, mut i, "--outcomes-jsonl") is .Some(v) {
+            opts.outcomes = v
+        } else if take_opt_val(args, mut i, "--cache") is .Some(v) {
+            opts.snapshot = v
+        } else if take_opt_val(args, mut i, "--matrix") is .Some(v) {
+            opts.matrix = v
         } else if a == "--no-supersede" {
             no_supersede = true
         } else if take_opt_val(args, mut i, "--pin-model") is .Some(v) {
@@ -219,6 +233,43 @@ priv fn cmd_learn(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         i = i + 1u64
     }
 
+    let policy_opt: Option<PolicyConfig> = match load_opt_policy("learn", policy_path) {
+        .Some(p) => apply_cli_policy_overrides(p, pin_models, allow_models, no_supersede),
+        .None => return 1u8,
+    }
+
+    if opts.skip_t3 && opts.database != "" {
+        write_stderr("broute: choose either --t3-db or --no-t3")
+        return 2u8
+    }
+    if sync_only && (out_path != "" || has_explicit_sources) {
+        write_stderr("broute: use learn for transcript sources and --out")
+        return 2u8
+    }
+    opts.report = out_path.clone()
+    if sync_only || opts.outcomes != "" || opts.database != "" || opts.matrix != "" || matrix_file("") != "" {
+        let matrix = try {
+            sync_skills(opts, quality_policy(policy_opt))?
+        } catch {
+            std.sys.Nonzero { .. } => {
+                write_stderr("broute: SQLite projection query failed")
+                return 1u8
+            },
+            std.sys.IoError { .. } => {
+                write_stderr("broute: cannot read telemetry, run sqlite3 or publish cache")
+                return 1u8
+            },
+            std.Malformed { .. } | std.json.Bad { .. } => {
+                write_stderr("broute: invalid telemetry record or conflicting cache paths")
+                return 2u8
+            },
+        }
+        if sync_only {
+            if as_json { return write_stdout("${std.json.encode(matrix)}\n") }
+            return write_stdout("Synced ${matrix.outcomes} outcomes and ${matrix.t3_runs} T3 runs into ${matrix.rows.len()} rows.\n")
+        }
+    }
+
     let insts: Vec<InstanceConfig> = match resolve_cli_instances(
         "learn",
         instances_file,
@@ -230,11 +281,6 @@ priv fn cmd_learn(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         .Some(v) => v,
         .None => return 1u8,
     }
-    let policy_opt: Option<PolicyConfig> = match load_opt_policy("learn", policy_path) {
-        .Some(p) => apply_cli_policy_overrides(p, pin_models, allow_models, no_supersede),
-        .None => return 1u8,
-    }
-
     let rep = run_learn_instances(insts, days, limit, policy_opt)
     let pretty: str = pretty_json(std.json.encode(rep))
 
@@ -352,6 +398,9 @@ priv fn cmd_spin_check(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
 }
 
 priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let timer = std.time.Timer.start()
+    let req = RouteRequest {}
+    let matrix_path = ""
     let stats_path: str = ""
     let task: str = ""
     let files_csv: str = ""
@@ -379,6 +428,16 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             return write_stdout(usage_text())
         } else if a == "--json" {
             as_json = true
+        } else if take_opt_val(args, mut i, "--role") is .Some(v) {
+            req.role = v
+        } else if take_opt_val(args, mut i, "--lang") is .Some(v) {
+            req.language = v
+        } else if take_opt_val(args, mut i, "--effort") is .Some(v) {
+            req.effort = v
+        } else if take_opt_val(args, mut i, "--session") is .Some(v) {
+            req.session = v
+        } else if take_opt_val(args, mut i, "--matrix") is .Some(v) {
+            matrix_path = v
         } else if a == "--live-quota" {
             live_quota = true
         } else if a == "--no-supersede" {
@@ -515,7 +574,18 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         Vec.new<str>()
     }
 
-    let res = pick_model_fleet(report_opt, task, files, quota_opt, policy_opt, insts, tag)
+    let matrix = try { read_matrix(matrix_path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+            write_stderr("broute pick: cannot load skill matrix")
+            return 1u8
+        }
+    }
+    if !load_active_streak(mut req) {
+        write_stderr("broute pick: cannot read --session")
+        return 1u8
+    }
+    let res = route_fleet(report_opt, task, files, quota_opt, policy_opt, insts, tag, matrix, req)
+    res.elapsed_ms = timer.elapsed_ns().to_f64() / 1000000.0
     if as_json {
         let pretty: str = pretty_json(std.json.encode(res))
         return write_stdout("${pretty}\n")
@@ -777,6 +847,7 @@ priv fn cmd_watch(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
 }
 
 priv fn cmd_mcp(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let matrix_path = ""
     let stats_path: str = ""
     let alerts_dir: str = ""
     let claude_dir: str = ""
@@ -791,6 +862,8 @@ priv fn cmd_mcp(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.C
         let a = args[i]
         if a == "--help" || a == "-h" {
             return write_stdout(usage_text())
+        } else if take_opt_val(args, mut i, "--matrix") is .Some(v) {
+            matrix_path = v
         } else if take_opt_val(args, mut i, "--stats") is .Some(v) {
             stats_path = v
         } else if take_opt_val(args, mut i, "--alerts-dir") is .Some(v) {
@@ -829,6 +902,7 @@ priv fn cmd_mcp(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.C
     }
 
     let cfg = McpConfig {
+        matrix_path: matrix_path,
         stats_path: stats_path,
         alerts_dir: alerts_dir,
         instances: insts,
@@ -837,7 +911,29 @@ priv fn cmd_mcp(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.C
     run_mcp_server(cfg)
 }
 
-pub fn dispatch_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn cmd_matrix(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let path = ""
+    let policy = ""
+    let json = false
+    let i = 1u64
+    while i < args.len() {
+        if args[i] == "--json" { json = true }
+        else if args[i] == "--help" { return write_stdout(usage_text()) }
+        else if take_opt_val(args, mut i, "--matrix") is .Some(v) { path = v }
+        else if take_opt_val(args, mut i, "--policy") is .Some(v) { policy = v }
+        else { return 2u8 }
+        i = i + 1u64
+    }
+    let .Some(cfg) = load_opt_policy("matrix", policy) else { return 1u8 }
+    try { write_stdout(scoreboard(read_matrix(path)?, cfg, json)) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+            write_stderr("broute matrix: cannot load skill matrix")
+            1u8
+        }
+    }
+}
+
+pub fn dispatch_cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if args.len() == 0u64 {
         return write_stdout(usage_text())
     }
@@ -849,7 +945,8 @@ pub fn dispatch_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
     if cmd == "--help" || cmd == "-h" || cmd == "help" {
         return write_stdout(usage_text())
     }
-    if cmd == "learn" {
+    if cmd == "matrix" { return cmd_matrix(args) }
+    if cmd == "learn" || cmd == "sync-telemetry" {
         return cmd_learn(args)
     }
     if cmd == "spin-check" {
@@ -879,5 +976,5 @@ pub fn main() -> u8 {
 }
 
 test "version_nonempty" {
-    assert(version() == "0.2.0")
+    assert(version() == "1.1.0")
 }

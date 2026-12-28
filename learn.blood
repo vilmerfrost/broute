@@ -16,6 +16,7 @@ pub struct SessionState {
     pub provider: Provider,
     pub model_counts: Map<str, u64>,
     pub primary_model: str,
+    pub active_model: str = "",
     pub seen_msg_ids: Set<u64>,
     pub turns: u64,
     pub input_tokens: u64,
@@ -44,12 +45,15 @@ pub struct SessionState {
     pub pending_tools: Map<u64, PendingTool>,
     pub fifo_pending_tools: Vec<PendingTool>,
     pub fifo_head: u64,
-    // Spin signature 1: REPEATED_TOOL_ERROR (>= 4 consecutive failures of same tool/cmd with no intervening file edit)
+    // Spin signature 1: REPEATED_TOOL_ERROR (>= 3 consecutive failures of same tool/cmd with no intervening file edit)
     pub last_err_tool_sig: u64,
     pub consec_tool_errors: u64,
     pub max_consec_tool_errors: u64,
     pub repeat_err_tool_label: str,
     pub repeat_err_fired: bool,
+    pub streak_event: u64 = 0u64,
+    pub streak_metric: u64 = 0u64,
+    pub streak_label: str = "",
     // Spin signature 2: ZERO_EDIT_BURN (>= 40,000 output/tool tokens on impl session with 0 edits)
     pub tool_result_bytes_before_edit: u64,
     pub zero_edit_fired: bool,
@@ -160,6 +164,7 @@ priv fn record_file_edit(mut st: SessionState, path_raw: [u8]) {
     }
     // Any intervening file edit resets consecutive REPEATED_TOOL_ERROR streak.
     st.consec_tool_errors = 0u64
+    st.consec_test_thrash = 0u64
     st.last_err_tool_sig = 0u64
 }
 
@@ -167,6 +172,11 @@ priv fn record_model(mut st: SessionState, raw: [u8]) {
     if raw.len() == 0u64 { return }
     if bytes_eq(raw, "<synthetic>") { return }
     let name: str = std.text.from_utf8_lossy(raw)
+    if st.active_model != name {
+        st.active_model = name.clone()
+        st.consec_tool_errors = 0u64
+        st.consec_test_thrash = 0u64
+    }
     let prev: u64 = match st.model_counts.lookup(name) {
         .Some(v) => v,
         .None => 0u64,
@@ -366,9 +376,10 @@ priv fn apply_tool_outcome_resolved(
     }
     st.last_tool_errored = is_error
 
+    if !is_test { st.consec_test_thrash = 0u64 }
     if is_error {
         // Signature 1: REPEATED_TOOL_ERROR
-        let eff_sig: u64 = if tool_sig != 0u64 { tool_sig } else { 1u64 }
+        let eff_sig = if tool_sig != 0u64 { tool_sig } else { fnv1a_bytes(tool_label) ^ fnv1a_error_sig(err_body) }
         if eff_sig == st.last_err_tool_sig {
             st.consec_tool_errors = st.consec_tool_errors + 1u64
         } else {
@@ -379,6 +390,11 @@ priv fn apply_tool_outcome_resolved(
             st.max_consec_tool_errors = st.consec_tool_errors
             st.repeat_err_tool_label = tool_label.clone()
         }
+        if st.consec_tool_errors == REPEATED_ERROR_THRESHOLD || st.consec_tool_errors == 5u64 {
+            st.streak_event = st.streak_event + 1u64
+            st.streak_label = tool_label.clone()
+        }
+        if st.consec_tool_errors >= REPEATED_ERROR_THRESHOLD { st.streak_metric = st.consec_tool_errors }
         if st.consec_tool_errors >= REPEATED_ERROR_THRESHOLD && !st.repeat_err_fired {
             st.repeat_err_fired = true
             st.spin_count = st.spin_count + 1u64
@@ -476,12 +492,8 @@ priv fn register_tool_call(mut st: SessionState, call_id_raw: [u8], name_raw: [u
     if is_test {
         st.test_cmds = st.test_cmds + 1u64
     }
-    let sig_base: u64 = if cmd_raw.len() > 0u64 {
-        fnv1a_bytes(cmd_raw)
-    } else {
-        fnv1a_bytes(name_raw)
-    }
-    let t_sig: u64 = if is_test { fnv1a_bytes(cmd_raw) } else { 0u64 }
+    let sig_base = command_signature(name_raw, cmd_raw)
+    let t_sig = if is_test { sig_base } else { 0u64 }
     let label = sanitized_tool_label(name_raw, cmd_raw)
     let pt = PendingTool {
         tool_sig: sig_base,
@@ -688,6 +700,9 @@ priv fn parse_claude_tool_use(mut st: SessionState, item: std.json.Cursor) fails
         }
     }
 
+    if cmd_raw.len() == 0u64 {
+        if item.opt_field("input")? is .Some(inp) { cmd_raw = inp.raw()? }
+    }
     register_tool_call(mut st, tool_id, tool_name, cmd_raw)
 }
 
@@ -1369,6 +1384,10 @@ priv fn parse_generic_provider_line(mut st: SessionState, top_type: [u8], cur: s
         } else if bytes_eq(tname, "read_file") || bytes_eq(tname, "Read") || bytes_eq(tname, "Grep") {
             st.read_ops = st.read_ops + 1u64
         }
+        if cmd.len() == 0u64 {
+            if cur.opt_field("args")? is .Some(args) { cmd = args.raw()? }
+            else if cur.opt_field("arguments")? is .Some(args) { cmd = args.raw()? }
+        }
         register_tool_call(mut st, cid, tname, cmd)
         return
     }
@@ -1623,7 +1642,7 @@ priv fn finalize_session(move st: SessionState) -> SessionSummary {
     }
 
     // Collect crisp SpinHit records for spin-check.
-    if st.repeat_err_fired {
+    if st.repeat_err_fired && (!st.test_thrash_fired || st.max_consec_tool_errors > st.max_consec_test_thrash) {
         st.spins.push(SpinHit {
             kind: SpinKind.RepeatedToolError,
             metric: st.max_consec_tool_errors,
@@ -1649,7 +1668,8 @@ priv fn finalize_session(move st: SessionState) -> SessionSummary {
     let model = if st.primary_model.len() > 0u64 { st.primary_model.clone() } else { "unknown" }
 
     SessionSummary {
-        instance_id: st.instance_id,
+        active_model: st.active_model,
+        active_failures: st.consec_tool_errors,        instance_id: st.instance_id,
         provider: st.provider,
         model: model,
         bucket: bucket,

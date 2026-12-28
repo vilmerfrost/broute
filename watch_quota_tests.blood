@@ -1,9 +1,9 @@
 namespace broute
 
 // Comprehensive unit & integration tests for Slice 1:
-// 1. 5h/7d quota pressure + recent-429 pre-emptive shifting to qualified fallback (`broute quota` + `pick --live-quota`)
+// 1. 5h/7d quota pressure + active 429 failover to qualified fallback (`broute quota` + `pick --live-quota`)
 // 2. Qualification-before-quota invariant even when primary model is in 429 cooldown
-// 3. Incremental byte-offset `broute watch` detecting a newly appended 4x tool-error spin in <10 ms without re-reading earlier bytes
+// 3. Incremental byte-offset `broute watch` detecting a newly appended 4x tool-error spin without re-reading earlier bytes
 // 4. Clean active sessions -> 0 false spin alerts
 // 5. End-to-end `broute mcp` stdio JSON-RPC 2.0 round-trip + explicit user model preservation + BROUTE_OFF=1
 
@@ -33,8 +33,8 @@ priv fn extract_mcp_tool_text(resp_line: str) -> str fails { std.json.Bad } {
     first.field("text")?.as_str()?
 }
 
-test "quota_5h_7d_pressure_and_429_preemptive_shift_to_qualified_fallback" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+test "quota_5h_7d_pressure_and_429_cooldown_shift_to_qualified_fallback" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         let now_ns: i64 = std.time.wall_ns()
         let t_5m = ts_ago(now_ns, 300i64)
         let t_2h = ts_ago(now_ns, 7200i64)
@@ -108,7 +108,7 @@ test "quota_5h_7d_pressure_and_429_preemptive_shift_to_qualified_fallback" {
         assert found_opus
         assert found_astra
 
-        // 2. Run `broute pick --live-quota` -> MUST pre-emptively shift from claude-opus-5-6 (cooldown) to gpt-6.3-astra!
+        // 2. Run `broute pick --live-quota` -> MUST shift from claude-opus-5-6 (cooldown) to gpt-6.3-astra!
         std.sys.Stdio.Capture.clear_stdout()
         let rc_p = dispatch_cli([
             "pick",
@@ -133,7 +133,7 @@ test "quota_5h_7d_pressure_and_429_preemptive_shift_to_qualified_fallback" {
 }
 
 test "quota_qualification_before_quota_even_when_primary_in_429_cooldown" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         let now_ns: i64 = std.time.wall_ns()
         let t_2m = ts_ago(now_ns, 120i64)
 
@@ -220,7 +220,7 @@ test "watch_incremental_byte_offset_detects_appended_4x_tool_error_fast" {
         let delta_len: u64 = delta_text.len()
         append_fixture(session_path, delta_text)?
 
-        // Cycle 3: MUST read ONLY delta_len bytes (NOT init_len + delta_len!), detect spin in <10 ms!
+        // Cycle 3: MUST read ONLY delta_len bytes (NOT init_len + delta_len!), detect spin!
         let c3 = run_watch_cycle(mut watcher)
         assert c3.files_updated == 1u64
         assert c3.bytes_read == delta_len
@@ -231,6 +231,7 @@ test "watch_incremental_byte_offset_detects_appended_4x_tool_error_fast" {
         let alert = c3.alerts[0u64]
         assert alert.kind == "REPEATED_TOOL_ERROR"
         assert alert.metric == 4u64
+        assert alert.action == "pivot_diagnostic"
         assert alert.model == "claude-opus-5-6"
         assert alert.suggested_fallback != "claude-opus-5-6"
         // Privacy check: private prompt text must NEVER appear in alert!
@@ -254,11 +255,19 @@ test "watch_incremental_byte_offset_detects_appended_4x_tool_error_fast" {
         let c4 = run_watch_cycle(mut watcher)
         assert c4.bytes_read == 0u64
         assert c4.alerts.len() == 0u64
+
+        // The next failure must escalate even though the pivot was already emitted.
+        append_fixture(session_path, delta_text.lines()[0u64])?
+        append_fixture(session_path, "\n${delta_text.lines()[1u64]}\n")?
+        let c5 = run_watch_cycle(mut watcher)
+        assert c5.alerts.len() == 1u64
+        assert c5.alerts[0u64].action == "reroute"
+        assert c5.alerts[0u64].metric == 5u64
     }
 }
 
 test "watch_clean_active_sessions_zero_false_alerts" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         seed_six_bucket_fixtures()?
         let rc = dispatch_cli([
             "watch",
@@ -281,7 +290,7 @@ test "watch_clean_active_sessions_zero_false_alerts" {
 }
 
 test "mcp_jsonrpc_round_trip_explicit_choice_and_broute_off" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         seed_six_bucket_fixtures()?
 
         // Build stats file via learn.
@@ -363,6 +372,9 @@ test "mcp_jsonrpc_round_trip_explicit_choice_and_broute_off" {
         assert !pick_dec.overridden
         assert pick_dec.bucket == "tight_fix"
         assert pick_dec.model.len() > 0u64
+        assert pick_dec.recommended_effort == "high"
+        assert pick_dec.account_instance == pick_dec.instance_id
+        assert pick_dec.quality_score > 0.0
 
         // Response 4 (id="explicit-5"): NEVER overrides explicit user model choice!
         assert lines[4u64].contains("\"id\":\"explicit-5\"")
@@ -429,7 +441,7 @@ test "mcp_jsonrpc_round_trip_explicit_choice_and_broute_off" {
 }
 
 test "quota_incremental_cache_cold_warm_append_rotate_and_prune" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         let now_ns: i64 = std.time.wall_ns()
         let t_10m = ts_ago(now_ns, 600i64)
         let t_2m = ts_ago(now_ns, 120i64)
@@ -623,7 +635,7 @@ test "quota_cache_is_owner_only_and_tightens_old_0644_cache" {
 }
 
 test "quota_merge_multi_host_snapshots_json_and_table" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         let mac_rep = QuotaReport {
             version: VERSION,
             host: "workstation-mac",

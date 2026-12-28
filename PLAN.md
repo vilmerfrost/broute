@@ -15,7 +15,7 @@
 
 ---
 
-## Slice 0 — Transcript Win-Rate Miner (`broute learn`) & Spin-Loop Detector (`broute spin-check`) (NEXT)
+## Slice 0 — Transcript Win-Rate Miner (`broute learn`) & Spin-Loop Detector (`broute spin-check`)
 **Goal:** Build a streaming pure-Blood analyzer (`broute learn`) that mines real local Claude (`~/.claude/projects/**/*.jsonl`) and Codex (`~/.codex/sessions/**/*.jsonl`) sessions to build a real `(task_category × model)` win-rate/efficiency scorecard, plus `broute spin-check` to detect stuck/spinning sessions with zero false alarms.
 
 ### 0.1 Streaming Session Outcome & Task Classifier (`learn.blood`)
@@ -36,14 +36,14 @@
 ### 0.2 Spin-Loop Detector (`spin.blood`)
 - `broute spin-check [--claude-dir PATH] [--codex-dir PATH] [--hours N] [--session PATH] [--json]`:
   - Detects 3 high-signal spin signatures:
-    1. **`REPEATED_TOOL_ERROR`:** Same command/tool failing `>= 4` consecutive times with no intervening file edit.
+    1. **`REPEATED_TOOL_ERROR`:** Pivot at three identical failures and reroute at five. A success or edit resets the streak.
     2. **`ZERO_EDIT_BURN`:** `>= 40,000` new output/tool tokens burned on an implementation session with `0` file edits.
     3. **`TEST_THRASH`:** Running the exact same failing test command `>= 3` times consecutively with identical error signature.
   - Emits crisp 1-line diagnosis + suggested qualified fallback model (never printing private prompts or secrets).
 
 ### 0.3 `<2 ms` Qualified Model Picker (`pick.blood`)
 - `broute pick --stats PATH --task "..." [--files f1,f2] [--quota-json PATH] [--policy PATH] [--json]`:
-  - Classifies task category in `<1 ms`, filters strictly to **qualified models** for that category, scores `(win_rate, efficiency, quota_headroom, recent_429_penalty)`, and prints top pick + fallback chain + 1-line reason in `<2 ms`.
+  - Classifies task category in `<1 ms`, filters strictly to **qualified models** for that category, scores verified quality with a model prior and chooses the healthiest available account, and prints top pick + fallback chain + 1-line reason in `<2 ms`.
 
 ### 0.4 Verification & Live Run
 - Thorough unit tests (`route_tests.blood`) with synthetic Claude + Codex transcripts covering all 6 task buckets, all 3 spin signatures (plus clean sessions -> 0 false spin alerts!), qualification-before-quota enforcement (proves a hard task NEVER routes to an unqualified model even at 0% quota!), `BROUTE_OFF=1`, and `--json` round-trips.
@@ -53,8 +53,8 @@
 
 ---
 
-## Slice 1 — Live Provider Quota Readers & Anti-429 Pre-Emptive Shifting
-- Ingest live quota/window snapshots across all configured providers/accounts to shift traffic *before* hitting 429 rate-limit walls.
+## Slice 1 — Live Provider Quota Readers & Account Failover
+- Ingest live quota/window snapshots across all configured providers/accounts to rank sibling accounts and skip active cooldowns.
 
 ---
 

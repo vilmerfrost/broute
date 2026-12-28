@@ -1,7 +1,13 @@
 # broute Status
 
 - **Toolchain:** Blood `0.0.25`
-- **Status:** **Slice 0 + Slice 1 + Slice 2 complete** (`broute learn`, `broute spin-check`, `broute pick --live-quota`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, strict latest-model supersession, and Antigravity [P0] / Factory Droid / Muse support)
+- **Status:** **1.1.0** (`broute learn`, `broute spin-check`, `broute pick --live-quota`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, strict latest-model supersession, and Antigravity [P0] / Factory Droid / Muse support)
+
+## 1.1.0
+
+- `snapshot.blood`, `t3_ingest.blood` and `skills_score.blood` implement offline skill learning, read-only SQLite projections, private outcome snapshots and the role/language scoreboard.
+- `routing.blood` and `pick.blood` share role, language, effort, review protections, active streak handling and account failover between the CLI and MCP.
+- `skill_routing_tests.blood` covers the quality prior, decay, three accounts, decline detection, effort, cache permissions, read-only SQLite and CLI/MCP parity.
 
 ## Milestones
 
@@ -9,22 +15,22 @@
 |---|---|---|
 | Repo bootstrap & architecture | Done | Standalone Blood package + `DESIGN.md` / `PLAN.md` |
 | **Slice 0:** `broute learn` (transcript win-rate miner) + `broute spin-check` (stuck-agent detector) + `broute pick` (`<2 ms` qualified router) | Done | Pure-Blood streaming 256 KB buffer + zero-copy `std.json.Cursor` (`>500 MB/s`, `~11 MB` RSS), all 6 task buckets, 3 spin signatures with 0 false alarms, strict qualification-before-quota invariant, `BROUTE_OFF=1` |
-| **Slice 1:** Live local quota estimator (`broute quota`), pre-emptive anti-429 shifting (`broute pick --live-quota`), incremental spin watcher (`broute watch`), and thin advisory stdio MCP server (`broute mcp`) | Done | Read-only 5h/7d quota & 429 cooldown scanner (`>800 MB/s`, `~9.6 MB` peak RSS), incremental `pread` byte-offset watcher (`<10 ms` delta detection, atomic 1-line alert JSON + JSONL events), stdio JSON-RPC 2.0 MCP server honoring `BROUTE_OFF=1` & explicit user model choices |
-| **Slice 2:** Multi-Account & Custom Provider Instances, Strict Latest-Model Supersession, and Antigravity [P0] / Factory Droid / Muse Support | Done | Fleet-wide `(instance_id, provider, model)` routing, Same-Flagship Account-Shift First (`claude-1` 1% -> `claude-2` `claude-opus-5-6`), strict latest-version supersession (`0` superseded models ever picked/recommended/suggested), `--instance` / `instances.toml` / anonymized zero-config auto-discovery, `--tag` fence routing, Antigravity + Factory Droid + Muse streaming, **21/21 passing tests**, `0` lint findings |
+| **Slice 1:** Live local quota estimator (`broute quota`), active cooldown failover (`broute pick --live-quota`), incremental spin watcher (`broute watch`), and thin advisory stdio MCP server (`broute mcp`) | Done | Read-only 5h/7d quota & 429 cooldown scanner (`>800 MB/s`, `~9.6 MB` peak RSS), incremental `pread` byte-offset watcher (`<10 ms` delta detection, atomic 1-line alert JSON + JSONL events), stdio JSON-RPC 2.0 MCP server honoring `BROUTE_OFF=1` & explicit user model choices |
+| **Slice 2:** Multi-Account & Custom Provider Instances, Strict Latest-Model Supersession, and Antigravity [P0] / Factory Droid / Muse Support | Done | Fleet-wide `(instance_id, provider, model)` routing, Same-Flagship Account-Shift First (`claude-1` 1% -> `claude-2` `claude-opus-5-6`), strict latest-version supersession (`0` superseded models ever picked/recommended/suggested), `--instance` / `instances.toml` / anonymized zero-config auto-discovery, `--tag` fence routing, Antigravity + Factory Droid + Muse streaming, `0` lint findings |
 
 ## Slice 0 Deliverables
 - `types.blood`: Shared types, task buckets, spin kinds, JSON schemas, FNV-1a hashing, zero-alloc RFC 3339 & Unix timestamp parsers, and zero-copy byte helpers.
 - `learn.blood`: Read-only streaming multi-provider JSONL win-rate miner (`broute learn`) with 256 KB reusable buffer, zero-copy `std.json.Cursor`, Claude multi-block `message.id` usage deduplication, 6-bucket auto-classification, compaction/429/spin aggregation, `[SUPERSEDED]` historical visibility tagging, and atomic JSON stats export.
 - `spin.blood`: Real-time spin-loop detector (`broute spin-check`) catching `REPEATED_TOOL_ERROR`, `ZERO_EDIT_BURN`, and `TEST_THRASH` with anonymized session tags, `instance_id` attribution, and strictly non-superseded qualified fallback recommendations.
-- `pick.blood`: Sub-millisecond (`<100 µs` measured) qualification-before-quota fleet picker (`broute pick`) honoring `BROUTE_OFF=1`, strict latest-model supersession, Same-Flagship Account-Shift First, `--tag` routing, `--policy` (`policy.toml`/JSON), `--quota-json`, and `--live-quota`.
-- `main.blood`: Unified CLI dispatcher (`learn`, `spin-check`, `pick`, `quota`, `watch`, `mcp`, `--version`, `--help`) with repeatable `--instance`, `--instances`, `--policy`, and `--tag`.
+- `pick.blood`: Quality-ranked fleet picker (`broute pick`) honoring `BROUTE_OFF=1`, strict latest-model supersession, Same-Flagship Account-Shift First, `--tag` routing, `--policy` (`policy.toml`/JSON), `--quota-json`, and `--live-quota`.
+- `main.blood`: Unified CLI dispatcher (`sync-telemetry`, `matrix`, `learn`, `spin-check`, `pick`, `quota`, `watch`, `mcp`, `--version`, `--help`) with repeatable `--instance`, `--instances`, `--policy`, and `--tag`.
 - `route_tests.blood`: Hermetic Slice 0 unit test suite covering all 6 task buckets, compaction/429/unclean completion, all 3 spin signatures + coordinator/review/clean zero-false-alarm checks, qualification-before-quota at 0% quota, `BROUTE_OFF=1`, and CLI `--json` round-trips.
 
 ## Slice 1 Deliverables
 - `quota.blood`: Read-only streaming 5h/7d fleet quota headroom & 429 cooldown estimator (`broute quota`) keyed by `(instance_id, provider, model)` across local Claude, Codex, Antigravity, Factory Droid, and Muse transcripts (zero network calls, zero secret reads), filtering 100% of superseded models from active entries.
 - `watch.blood`: Real-time incremental spin watcher (`broute watch`) using `std.sys.Fs.read_at` (`pread`) byte-offset tracking across all configured instances so each polling cycle reads only newly appended bytes and atomically writes compact 1-line alert JSON + `events.jsonl` under `--alerts-dir` without leaking private prompts or secrets.
 - `mcp.blood`: Thin advisory MCP server (`broute mcp`) over stdio JSON-RPC 2.0 exposing `broute_pick` (returning `instance_id`, `provider`, `model`, `superseded_filtered`, and supporting `tag`, `explicit_model`, `live_quota`), `broute_spin_check`, and `broute_quota`, honoring `BROUTE_OFF=1`.
-- `watch_quota_tests.blood`: Hermetic Slice 1 test suite covering 5h/7d quota pressure + 429 pre-emptive shifting, qualification-before-quota under full 429 cooldown, incremental byte-offset `broute watch` (`<10 ms` delta detection without re-reading earlier bytes), clean active sessions (`0` false alerts), and end-to-end `broute mcp` JSON-RPC 2.0 + `BROUTE_OFF=1` round-trips.
+- `watch_quota_tests.blood`: Hermetic Slice 1 test suite covering 5h/7d quota pressure + active 429 failover, qualification-before-quota under full 429 cooldown, incremental byte-offset `broute watch` (`<10 ms` delta detection without re-reading earlier bytes), clean active sessions (`0` false alerts), and end-to-end `broute mcp` JSON-RPC 2.0 + `BROUTE_OFF=1` round-trips.
 
 ## Slice 2 Deliverables
 - `policy.blood`: Strict latest-model supersession engine (`SupersessionIndex`, automatic same-family semver supersession preserving distinct tiers like `gpt-6.3-astra` vs `gpt-6.1-sol`) plus native `policy.toml` / JSON parser supporting `[[deprecated]]`, `[[allowed_models]]`, and `[[rules]]`.
@@ -32,7 +38,7 @@
 - Multi-provider transcript streaming (`learn.blood`, `quota.blood`, `watch.blood`): Added read-only streaming parsers for Antigravity (`PLANNER_RESPONSE`, `USER_INPUT`, `GENERIC`, `CHECKPOINT`, `ERROR_MESSAGE`, skipping `transcript_full.jsonl`), Factory Droid (`session_start`, `message`, sibling `.settings.json` hydration), and Muse (`payload_type` envelope + generic JSONL).
 - `slice2_tests.blood`: Hermetic unit & adversarial test suite proving strict supersession (older versions NEVER picked or suggested even at 100% vs 1% headroom), Same-Flagship Account-Shift First (`claude-1` -> `claude-2`), custom instances (`antigravity-fenced`, `factory-droid-1`, `muse-1`) + `--tag fenced` routing + incremental `pread` watch, anonymized zero-config auto-discovery, and Slice 2 `broute mcp` contract.
 
-## Live Multi-Instance Read-Only Benchmark (Anonymized)
+## Historical Multi-Instance Read-Only Benchmark (Anonymized)
 - **Fleet scanned:** 5,932 files (`5,611.2 MB`) across anonymized multi-account local instances (`claude-1`, `claude-2`, `claude-3`, `codex-1`, `codex-2`, `codex-3`, `antigravity-1`, `antigravity-2`, `muse-1`).
 - **Latency & memory:** `15.4 s` cold / `8.7 s` warm (`~644 MB/s` warm), `11.4–11.8 MB` peak memory footprint (`13.1–13.6 MB` max RSS — `<15 MB` budget).
 - **Routing decision (`broute pick --live-quota`):** `56 µs` decision latency; shifted from pressured `claude-1` (`claude-opus-5-6`, `1.0%` headroom) -> `claude-2` (`claude-opus-5-6`, `65.9%` headroom) before switching providers; `2` superseded models (`claude-opus-5-5`, `gpt-6.1-sol`) automatically filtered (`0` superseded models recommended).

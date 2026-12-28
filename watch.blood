@@ -16,7 +16,7 @@ pub struct WatchedFile {
     pub partial_line: std.bytes.Bytes,
     pub skipping_oversized: bool,
     pub state: SessionState,
-    pub emitted_repeat_err: bool,
+    pub emitted_repeat_err: u64,
     pub emitted_zero_edit: bool,
     pub emitted_test_thrash: bool,
 }
@@ -57,7 +57,7 @@ priv fn new_watched_file(path: str, instance_id: str, provider: Provider) -> Wat
         partial_line: std.bytes.Bytes.new(),
         skipping_oversized: false,
         state: new_session_state_with_instance(instance_id, provider),
-        emitted_repeat_err: false,
+        emitted_repeat_err: 0u64,
         emitted_zero_edit: false,
         emitted_test_thrash: false,
     }
@@ -114,7 +114,7 @@ priv fn make_watch_alert(
     let bucket = classify_session_bucket(st)
     let bname = bucket_name(bucket)
     let pname = provider_name(st.provider)
-    let model = if st.primary_model.len() > 0u64 { st.primary_model.clone() } else { "unknown" }
+    let model = if st.active_model != "" { st.active_model.clone() } else { "unknown" }
     let fallback = suggest_qualified_fallback_with_policy(bucket, model, policy_opt)
     let tag = hex_tag(fnv1a_bytes(path))
     let diag = build_spin_diagnosis(kind, tool, metric, model, bname, fallback)
@@ -129,6 +129,7 @@ priv fn make_watch_alert(
         session_tag: tag,
         metric: metric,
         tool: tool.clone(),
+        action: spin_action(kind, metric),
         diagnosis: diag,
         suggested_fallback: fallback,
     }
@@ -148,7 +149,7 @@ priv fn read_file_delta(
         wf.partial_line.clear()
         wf.skipping_oversized = false
         wf.state = new_session_state_with_instance(wf.instance_id, wf.provider)
-        wf.emitted_repeat_err = false
+        wf.emitted_repeat_err = 0u64
         wf.emitted_zero_edit = false
         wf.emitted_test_thrash = false
     }
@@ -227,10 +228,10 @@ priv fn check_and_emit_spins(
     mut alerts: Vec<WatchAlert>,
 ) needs { std.sys.Fs } {
     // 1. REPEATED_TOOL_ERROR
-    if wf.state.repeat_err_fired && !wf.emitted_repeat_err {
-        wf.emitted_repeat_err = true
-        let tool = if wf.state.repeat_err_tool_label.len() > 0u64 {
-            wf.state.repeat_err_tool_label.clone()
+    if wf.state.streak_event > wf.emitted_repeat_err {
+        wf.emitted_repeat_err = wf.state.streak_event
+        let tool = if wf.state.streak_label.len() > 0u64 {
+            wf.state.streak_label.clone()
         } else {
             "tool"
         }
@@ -240,7 +241,7 @@ priv fn check_and_emit_spins(
             wf.state,
             policy_opt,
             SpinKind.RepeatedToolError,
-            wf.state.max_consec_tool_errors,
+            wf.state.streak_metric,
             tool,
             now_ns,
         )
@@ -391,6 +392,7 @@ pub fn run_watch_instances(
                 session_tag: a.session_tag.clone(),
                 metric: a.metric,
                 tool: a.tool.clone(),
+                action: a.action.clone(),
                 diagnosis: a.diagnosis.clone(),
                 suggested_fallback: a.suggested_fallback.clone(),
             })

@@ -167,11 +167,11 @@ test "spin_repeated_tool_error_triggers_and_resets_on_edit" {
         assert !a.diagnosis.contains("/private/workspace")
         assert !a.session_tag.contains("repeat.jsonl")
 
-        // 3 failures -> intervening Edit -> 2 failures -> 0 alerts!
+        // 2 failures -> intervening Edit -> 1 failure -> 0 alerts!
         let clean_log = std.bytes.Bytes.with_capacity(2048u64)
         clean_log.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Fix build\"}}\n")
         let j: u64 = 1u64
-        while j <= 3u64 {
+        while j <= 2u64 {
             clean_log.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"mc_${j}\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":500,\"output_tokens\":100},\"content\":[{\"type\":\"tool_use\",\"id\":\"tc_${j}\",\"name\":\"Bash\",\"input\":{\"command\":\"cargo build\"}}]}}\n")
             clean_log.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tc_${j}\",\"is_error\":true,\"content\":\"error\"}]}}\n")
             j = j + 1u64
@@ -350,7 +350,7 @@ test "pick_qualification_before_quota_invariant" {
     }
 }
 
-test "pick_shifts_among_qualified_on_quota_and_429" {
+test "pick_ignores_historical_429_without_active_cooldown" {
     provide { std.sys.Env.Test, std.sys.Clock.Live } {
         let quota = QuotaSnapshot {
             entries: [
@@ -362,7 +362,7 @@ test "pick_shifts_among_qualified_on_quota_and_429" {
         }
         let res = pick_model(.None, "Build streaming parser in learn.blood", ["learn.blood"], .Some(quota), .None)
         assert res.bucket == "blood_pkg"
-        assert res.model == "gpt-6.3-astra"
+        assert res.model == "claude-opus-5-6"
         assert res.fallbacks.len() >= 1u64
         assert res.latency_us < 5_000_000u64
     }
@@ -378,7 +378,7 @@ test "classify_all_six_task_buckets" {
 }
 
 test "broute_off_kill_switch" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         std.sys.Env.Test.set("BROUTE_OFF", "1")
         let rc = dispatch_cli(["pick", "--task", "Implement auth", "--json"])
         assert rc == 0u8
@@ -391,7 +391,7 @@ test "broute_off_kill_switch" {
 }
 
 test "cli_json_round_trips_learn_spin_pick" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         seed_six_bucket_fixtures()?
 
         // 1. broute learn --out /tmp/stats.json --json

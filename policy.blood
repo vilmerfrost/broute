@@ -43,7 +43,7 @@ pub fn default_latest_catalog() -> Vec<str> {
     ]
 }
 
-priv fn ascii_lower_str(s: str) -> str {
+pub fn ascii_lower_str(s: str) -> str {
     let raw: [u8] = s
     let out = std.bytes.Bytes.with_capacity(raw.len())
     let i: u64 = 0u64
@@ -582,6 +582,7 @@ pub fn parse_policy_toml(text: str) -> PolicyConfig {
     let deprecated: Vec<DeprecatedRule> = Vec.new<DeprecatedRule>()
     let allowed: Vec<str> = Vec.new<str>()
     let pinned: Vec<str> = Vec.new<str>()
+    let quality = QualityPolicy {}
     let fallback_order: Vec<str> = Vec.new<str>()
     let no_supersede: bool = false
 
@@ -597,7 +598,7 @@ pub fn parse_policy_toml(text: str) -> PolicyConfig {
         let line = strip_toml_comment(raw_line)
         if line.len() == 0u64 { continue }
 
-        if line.starts_with("[[") && line.ends_with("]]") {
+        if (line.starts_with("[[") && line.ends_with("]]")) || line == "[quality]" || line == "[weights]" {
             // Flush prior section item.
             if section == 1u64 && cur_bucket.len() > 0u64 && cur_qual.len() > 0u64 {
                 rules.push(PolicyRule { bucket: cur_bucket.clone(), qualified_models: cur_qual })
@@ -634,7 +635,13 @@ pub fn parse_policy_toml(text: str) -> PolicyConfig {
 
         if split_toml_kv(line) is .Some((k, v)) {
             if section == 0u64 {
-                if k == "allowed_models" {
+                if k == "avoid_sole_reviewer" {
+                    quality.avoid_sole_reviewer = parse_toml_string_array(v)
+                } else if k == "worker_effort" {
+                    quality.worker_effort = unquote_toml_str(v)
+                } else if k == "audit_effort" {
+                    quality.audit_effort = unquote_toml_str(v)
+                } else if k == "allowed_models" {
                     for m in parse_toml_string_array(v) { allowed.push(m.clone()) }
                 } else if k == "pinned_models" {
                     for m in parse_toml_string_array(v) { pinned.push(m.clone()) }
@@ -647,6 +654,8 @@ pub fn parse_policy_toml(text: str) -> PolicyConfig {
                     for dm in parse_toml_string_array(v) {
                         deprecated.push(DeprecatedRule { model: dm.clone(), superseded_by: "", reason: "" })
                     }
+                } else {
+                    set_quality_number(mut quality, k, v)
                 }
             } else if section == 1u64 {
                 if k == "bucket" {
@@ -703,6 +712,7 @@ pub fn parse_policy_toml(text: str) -> PolicyConfig {
         deprecated: deprecated,
         allowed_models: allowed,
         pinned_models: pinned,
+        quality: quality,
         fallback_order: fallback_order,
         no_supersede: no_supersede,
     }

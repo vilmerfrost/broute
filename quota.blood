@@ -1275,12 +1275,12 @@ priv fn compute_quota_entry(r: ModelQuotaAgg) -> QuotaEntry {
         if prov_headroom < est {
             est = prov_headroom
         }
-        if r.provider_used_pct >= 98.0 {
+        if r.provider_used_pct >= 100.0 {
             prov_exhausted = true
         }
     }
 
-    let cooldown: bool = r.recent_429_cooldown > 0u64 || r.recent_429_5h >= 3u64 || prov_exhausted
+    let cooldown: bool = r.recent_429_cooldown > 0u64 || prov_exhausted
     if cooldown && est > 10.0 {
         est = 10.0
     }
@@ -1526,7 +1526,7 @@ pub fn quota_snapshot_from_report(rep: QuotaReport) -> QuotaSnapshot {
             role_tags: e.role_tags.clone(),
             headroom_pct: e.headroom_pct,
             recent_429: e.recent_429,
-            cooldown_active: e.cooldown_active,
+            cooldown_active: e.cooldown_active || e.rate_limited,
             tokens_5h: e.tokens_5h,
             tokens_7d: e.tokens_7d,
             active_sessions_5h: e.active_sessions_5h,
