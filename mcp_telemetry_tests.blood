@@ -1,0 +1,50 @@
+namespace broute
+
+// Isolate the CLI's actual JSONL writer from the user's log and settings.
+priv layer CallTestEnv(root: str, log: str, opt_out: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "HOME" { return .Some(root.clone()) }
+        if name == "BLOODTOOLS_TELEMETRY_FILE" { return .Some(log.clone()) }
+        if name == opt_out { return .Some(if name == "BLOODTOOLS_TELEMETRY" { "0" } else { "1" }) }
+        .None
+    }
+    ..
+}
+
+test "MCP telemetry records two framed tool replies without a session row" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btelemetry.TelemetrySys } {
+        let tmp = std.r#test.TempDir.with_prefix("broute-calls-")?
+        defer tmp.close()?
+        let root = tmp.path()
+
+        let ping = r#"{"jsonrpc":"2.0","id":0,"method":"ping"}"#
+        let first = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{"from_alerts_dir":true}}}"#
+        let last = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"broute_pick","arguments":{}}}"#
+        let input = "$ping\n$first\n$last"
+        for off in ["", "BLOODTOOLS_TELEMETRY", "BLOODTOOLS_NO_TELEMETRY"] {
+            let log = "$root/calls$off.jsonl"
+            provide { CallTestEnv(root, log, off), std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.feed_text(input)
+                assert run_measured(["mcp", "--alerts-dir", root.clone(), "--codex-dir", root.clone()]) == 0
+                let wire = std.sys.Stdio.Capture.stdout_text()?
+                let frames = wire.lines()
+                assert frames.len() == 3
+                assert wire.ends_with("\n")
+                if off != "" {
+                    assert !std.sys.Fs.exists(log)?
+                    continue
+                }
+                let rows = std.sys.Fs.read_text(log)?.trim().lines()
+                assert rows.len() == 2
+                let a = std.json.decode<btelemetry.TelemetryEvent>(rows[0])?
+                let b = std.json.decode<btelemetry.TelemetryEvent>(rows[1])?
+                assert a.tool == "broute" && b.tool == "broute"
+                assert a.cmd == "mcp-spin-check" && a.exit == 0
+                assert b.cmd == "mcp-pick" && b.exit == 1
+                assert a.us > 0 && a.us < 5_000_000 && b.us < 5_000_000
+                assert a.out_bytes == frames[1].len() + 1
+                assert b.out_bytes == frames[2].len() + 1
+            }
+        }
+    }
+}

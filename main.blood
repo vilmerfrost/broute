@@ -977,7 +977,8 @@ priv fn cmd_watch(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Process, st
     write_stdout(format_watch_report(rep))
 }
 
-priv fn cmd_mcp(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+@inline
+priv fn cmd_mcp(args: Vec<str>, serve: McpConfig -> u8) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let matrix_path = ""
     let stats_path: str = ""
     let alerts_dir: str = ""
@@ -1039,7 +1040,7 @@ priv fn cmd_mcp(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.C
         instances: insts,
         policy_path: policy_path,
     }
-    run_mcp_server(cfg)
+    serve(cfg)
 }
 
 priv fn cmd_matrix(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
@@ -1068,34 +1069,40 @@ priv fn cmd_matrix(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
     }
 }
 
-pub fn dispatch_cli(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn cli_early_exit(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio } {
     if args.len() == 0u64 {
-        return write_stdout(usage_text())
+        return .Some(write_stdout(usage_text()))
     }
     let cmd = args[0u64]
     if args.len() > 1 && (cmd == "version" || cmd == "--version" || cmd == "-V") && args[1] != "--help" {
         write_stderr("unexpected version argument ${args[1]}")
-        return 2u8
+        return .Some(2u8)
     }
     let seen = Set.new<str>()
     for i in 1..args.len() {
         let a = args[i]
-        if a == "--help" || a == "-h" { return write_stdout(usage_text()) }
+        if a == "--help" || a == "-h" { return .Some(write_stdout(usage_text())) }
         if !a.starts_with("--") { continue }
         let k = if a.contains("=") { a.split("=")[0].clone() } else { a.clone() }
         if k != "--instance" && k != "--allow-model" && k != "--pin-model" && k != "--exclude-model"
             && k != "--remote" && k != "--merge-quota" && !seen.insert(k.clone()) {
             write_stderr("broute $cmd: repeated option $k")
-            return 2u8
+            return .Some(2u8)
         }
         if a == "${k}=" || (a == k && k != "--json" && k != "--verbose" && k != "--candidates"
             && k != "--live" && k != "--live-quota" && k != "--no-quota-cache" && k != "--no-auto-learn"
             && k != "--no-cache" && k != "--no-t3" && k != "--no-supersede" && k != "--include-excluded"
             && k != "--once" && (i + 1 >= args.len() || args[i+1].starts_with("--") || args[i+1].is_empty())) {
             write_stderr("broute $cmd: unknown flag or missing value for $k")
-            return 2u8
+            return .Some(2u8)
         }
     }
+    .None
+}
+
+pub fn dispatch_cli(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if cli_early_exit(args) is .Some(code) { return code }
+    let cmd = args[0]
     if cmd == "--version" || cmd == "-V" || cmd == "version" {
         let ver = version()
         return write_stdout("broute ${ver}\n")
@@ -1121,7 +1128,7 @@ pub fn dispatch_cli(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, 
         return cmd_watch(args)
     }
     if cmd == "mcp" {
-        return cmd_mcp(args)
+        return cmd_mcp(args, { cfg => run_mcp_server(cfg) })
     }
     write_stderr("broute: unknown subcommand '${cmd}'\n${usage_text()}")
     2u8
@@ -1165,16 +1172,27 @@ priv fn telemetry_cmd(args: Vec<str>) -> str {
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btelemetry.TelemetrySys } {
-        let args = std.os.args()
-        let span = btelemetry.begin("broute", telemetry_cmd(args))
-        let (code, out_bytes) = provide { StdoutBytes.Live, CountedStdio } {
-            let status = dispatch_cli(args)
-            (status, StdoutBytes.total())
-        }
-        if code == 2u8 { write_stderr("Try broute pick --task code --json") }
-        btelemetry.finish_with_bytes(span, out_bytes, code)
-        code
+        run_measured(std.os.args())
     }
+}
+
+priv fn run_measured(args: Vec<str>) -> u8
+    needs { std.sys.Net, std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, btelemetry.TelemetrySys }
+{
+    let span = btelemetry.begin("broute", telemetry_cmd(args))
+    let (code, out_bytes) = provide { StdoutBytes.Live, CountedStdio } {
+        let status = if span.cmd == "mcp" {
+            if cli_early_exit(args) is .Some(early) { early } else {
+                cmd_mcp(args, { cfg => run_measured_server(cfg) })
+            }
+        } else { dispatch_cli(args) }
+        (status, StdoutBytes.total())
+    }
+    if code == 2u8 { write_stderr("Try broute pick --task code --json") }
+    if span.cmd != "mcp" || args.contains("--help") || args.contains("-h") {
+        btelemetry.finish_with_bytes(span, out_bytes, code)
+    }
+    code
 }
 
 test "telemetry_labels_are_constant_and_stdout_bytes_exact" {

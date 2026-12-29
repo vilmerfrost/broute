@@ -107,6 +107,7 @@ priv fn handle_tool_pick(
     policy_opt: Option<PolicyConfig>,
     args_opt: Option<std.json.Cursor>,
     id_raw: [u8],
+    mut info: CallInfo,
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
     let timer = std.time.Timer.start()
     let req = RouteRequest {}
@@ -158,6 +159,7 @@ priv fn handle_tool_pick(
             latency_us: 0u64,
             candidates: Vec.new<PickCandidate>(),
         }
+        info.code = 0
         return mcp_tool_result(id_raw, std.json.encode(payload), false)
     }
 
@@ -224,6 +226,7 @@ priv fn handle_tool_pick(
         latency_us: picked.latency_us,
         candidates: picked.candidates,
     }
+    info.code = 0
     mcp_tool_result(id_raw, std.json.encode(payload), false)
 }
 
@@ -232,12 +235,14 @@ priv fn handle_tool_spin_check(
     policy_opt: Option<PolicyConfig>,
     args_opt: Option<std.json.Cursor>,
     id_raw: [u8],
+    mut info: CallInfo,
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
     if is_broute_off() {
         let payload = McpDisabledPayload {
             disabled: true,
             reason: "routing disabled via BROUTE_OFF=1",
         }
+        info.code = 0
         return mcp_tool_result(id_raw, std.json.encode(payload), false)
     }
 
@@ -261,10 +266,12 @@ priv fn handle_tool_spin_check(
             alerts_count: alerts.len(),
             alerts: alerts,
         }
+        info.code = 0
         return mcp_tool_result(id_raw, std.json.encode(payload), false)
     }
 
     let rep = run_spin_check_instances(clone_instances(cfg.instances), hours, session, policy_opt)
+    info.code = 0
     mcp_tool_result(id_raw, std.json.encode(rep), false)
 }
 
@@ -273,12 +280,14 @@ priv fn handle_tool_quota(
     policy_opt: Option<PolicyConfig>,
     args_opt: Option<std.json.Cursor>,
     id_raw: [u8],
+    mut info: CallInfo,
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
     if is_broute_off() {
         let payload = McpDisabledPayload {
             disabled: true,
             reason: "routing disabled via BROUTE_OFF=1",
         }
+        info.code = 0
         return mcp_tool_result(id_raw, std.json.encode(payload), false)
     }
 
@@ -293,6 +302,7 @@ priv fn handle_tool_quota(
 
     let rep = run_quota_instances(clone_instances(cfg.instances), window_hours, weekly_days, policy_opt)
     apply_report_usage(mut rep, load_usage_snapshot("", policy_opt), policy_opt, false)
+    info.code = 0
     mcp_tool_result(id_raw, quota_json(move rep), false)
 }
 
@@ -301,6 +311,21 @@ pub fn handle_mcp_request(
     report_opt: Option<LearnReport>,
     policy_opt: Option<PolicyConfig>,
     line: [u8],
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let info = CallInfo {}
+    handle_tracked(cfg, report_opt, policy_opt, line, mut info)
+}
+
+// An empty label means this frame is outside tools/call. Default to failure
+// so validation errors and early JSON-RPC error replies count too.
+priv struct CallInfo { cmd: str = "", code: u8 = 1 }
+
+priv fn handle_tracked(
+    cfg: McpConfig,
+    report_opt: Option<LearnReport>,
+    policy_opt: Option<PolicyConfig>,
+    line: [u8],
+    mut info: CallInfo,
 ) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     try {
         let cur = std.json.Cursor.new(line)
@@ -339,6 +364,7 @@ pub fn handle_mcp_request(
             return .Some(mcp_jsonrpc_ok(id_raw, mcp_tools_list_result()))
         }
         if bytes_eq(method, "tools/call") {
+            info.cmd = "mcp-unknown"
             let params_opt = cur.opt_field("params")?
             if params_opt is .Some(params) {
                 if !(params.kind()? is .Object) {
@@ -348,6 +374,9 @@ pub fn handle_mcp_request(
                     .Some(n) => n,
                     .None => "",
                 }
+                if bytes_eq(tname, "broute_pick") { info.cmd = "mcp-pick" }
+                if bytes_eq(tname, "broute_spin_check") { info.cmd = "mcp-spin-check" }
+                if bytes_eq(tname, "broute_quota") { info.cmd = "mcp-quota" }
                 let args_opt = params.opt_field("arguments")?
                 // Embedded callers can supply a policy. The stdio server passes
                 // None so even a newly created default file takes effect here.
@@ -358,13 +387,13 @@ pub fn handle_mcp_request(
                     }
                 }
                 if bytes_eq(tname, "broute_pick") {
-                    return .Some(handle_tool_pick(cfg, report_opt, policy, args_opt, id_raw)?)
+                    return .Some(handle_tool_pick(cfg, report_opt, policy, args_opt, id_raw, mut info)?)
                 }
                 if bytes_eq(tname, "broute_spin_check") {
-                    return .Some(handle_tool_spin_check(cfg, policy, args_opt, id_raw)?)
+                    return .Some(handle_tool_spin_check(cfg, policy, args_opt, id_raw, mut info)?)
                 }
                 if bytes_eq(tname, "broute_quota") {
-                    return .Some(handle_tool_quota(cfg, policy, args_opt, id_raw)?)
+                    return .Some(handle_tool_quota(cfg, policy, args_opt, id_raw, mut info)?)
                 }
                 return .Some(mcp_jsonrpc_err(id_raw, -32602i64, "Unknown tool"))
             }
@@ -377,7 +406,42 @@ pub fn handle_mcp_request(
     }
 }
 
+priv fn serve_line(cfg: McpConfig, report: Option<LearnReport>, line: [u8]) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, btelemetry.TelemetrySys }
+{
+    let info = CallInfo {}
+    let start = std.sys.Clock.now()
+    if handle_tracked(cfg, report, .None, line, mut info) is .Some(resp) {
+        let wire = "$resp\n"
+        let written = try std.sys.Stdio.write_out(wire)
+        if info.cmd != "" {
+            let us = std.sys.Clock.now().saturating_sub(start) / 1000
+            let ok = written is .Ok(_)
+            btelemetry.record_call("broute", info.cmd, us, if ok { wire.len() } else { 0 }, if ok { info.code } else { 1 })
+        }
+        if written is .Err(e) { return false }
+    }
+    true
+}
+
 pub fn run_mcp_server(cfg: McpConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    server_loop(cfg, { report, line =>
+        if handle_mcp_request(cfg, report, .None, line) is .Some(resp) {
+            (try std.sys.Stdio.write_out("$resp\n")) is .Ok(_)
+        } else { true }
+    })
+}
+
+fn run_measured_server(cfg: McpConfig) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, btelemetry.TelemetrySys }
+{
+    server_loop(cfg, { report, line => serve_line(cfg, report, line) })
+}
+
+@inline
+priv fn server_loop(cfg: McpConfig, respond: (Option<LearnReport>, [u8]) -> bool) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+{
     let report_opt: Option<LearnReport> = if cfg.stats_path.len() > 0u64 {
         try {
             .Some(load_learn_report(cfg.stats_path)?)
@@ -403,24 +467,15 @@ pub fn run_mcp_server(cfg: McpConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std
             std.sys.IoError { .. } => return 1u8
         }
 
+        // Drain an unterminated final request through the same response path.
+        if n == 0 && in_buf.len() > 0 { in_buf.push_byte(10u8) }
         let pos: u64 = 0u64
         let blen: u64 = in_buf.len()
         while pos < blen {
             let nl: u64 = std.bytes.find_byte(in_buf.view_of(), pos, blen, 10u8)
             if nl >= blen { break }
             let end: u64 = if nl > pos && in_buf.view_of()[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
-            if end > pos {
-                if handle_mcp_request(cfg, report_opt, .None, in_buf.view_of()[pos..end]) is .Some(resp) {
-                    let line_out = "${resp}\n"
-                    let ok: bool = try {
-                        std.sys.Stdio.write_out(line_out)?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false
-                    }
-                    if !ok { return 1u8 }
-                }
-            }
+            if end > pos && !respond(report_opt, in_buf.view_of()[pos..end]) { return 1u8 }
             pos = nl + 1u64
         }
 
@@ -428,23 +483,7 @@ pub fn run_mcp_server(cfg: McpConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std
             in_buf.consume(pos)
         }
 
-        if n == 0u64 {
-            if in_buf.len() > 0u64 {
-                let end: u64 = in_buf.len()
-                if end > 0u64 && in_buf.view_of()[end - 1u64] == 13u8 { end = end - 1u64 }
-                if end > 0u64 {
-                    if handle_mcp_request(cfg, report_opt, .None, in_buf.view_of()[0..end]) is .Some(resp) {
-                        let line_out = "${resp}\n"
-                        try {
-                            std.sys.Stdio.write_out(line_out)?
-                        } catch {
-                            std.sys.IoError { .. } => return 1u8
-                        }
-                    }
-                }
-            }
-            break
-        }
+        if n == 0u64 { break }
     }
 
     0u8

@@ -289,7 +289,11 @@ The picker reports `docs` for the legacy `docs_lint` policy and transcript bucke
 
 ## Local usage log
 
-Each finished call appends one JSON line to `~/.cache/bloodtools/telemetry.jsonl` through [btelemetry](https://github.com/vilmerfrost/btelemetry): the subcommand, the repository folder name, duration, peak memory, stdout bytes and exit code. It never records arguments, task text, paths or output, and nothing leaves the machine. `watch` and `mcp` add their line when they exit. Set `BLOODTOOLS_TELEMETRY=0` to turn it off, or `BLOODTOOLS_TELEMETRY_FILE=PATH` to move it. This log is separate from `sync-telemetry`, which reads agent run history.
+Each finished call appends one JSON line to `~/.cache/bloodtools/telemetry.jsonl` through [btelemetry](https://github.com/vilmerfrost/btelemetry): the subcommand, the repository folder name, duration, peak memory, stdout bytes and exit code. It never records arguments, task text, paths or output, and nothing leaves the machine. `watch` adds its line when it exits.
+
+MCP mode records one line per tool call. Each line uses a fixed label such as `mcp-pick` and counts the complete framed reply. Timing excludes idle time between requests. Handshakes, notifications and server shutdown add no lines.
+
+Set `BLOODTOOLS_TELEMETRY=0` or `BLOODTOOLS_NO_TELEMETRY=1` to turn it off, or `BLOODTOOLS_TELEMETRY_FILE=PATH` to move it. This log is separate from `sync-telemetry`, which reads agent run history.
 
 [Design](DESIGN.md) · [Plan](PLAN.md) · [Status](STATUS.md)
 
