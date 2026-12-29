@@ -296,11 +296,12 @@ pub struct AccountPool {
     pub billed7: u64 = 0u64,
     pub weighted: bool = false,
     pub had_429: bool = false,
-    pub provider: bool = false,
+    pub source: str = "",
+    pub reading_cooldown: bool = false,
     pub supplied: Option<f64> = .None,
-    pub provider_pct: f64 = 100.0,
+    pub reading_pct: f64 = 100.0,
     pub reading_ns: i64 = 0i64,
-    pub reset_ns: i64 = 0i64,
+    pub reset: Option<str> = .None,
     pub minutes: Option<i64> = .None,
     pub tokens5: u64 = 0u64,
     pub tokens7: u64 = 0u64,
@@ -342,12 +343,16 @@ pub fn collect_account_usage(mut pools: Map<str, AccountPool>, rows: Vec<QuotaEn
             p.supplied = .Some(std.num.min(p.supplied ?? 100.0, e.headroom_pct))
         }
         // The latest account reading wins over any model's soft cap or older exhaustion.
-        if e.quota_source == "provider" && (!p.provider || e.reading_ns > p.reading_ns
-            || (e.reading_ns == p.reading_ns && e.headroom_pct < p.provider_pct)) {
-            p.provider = true
-            p.provider_pct = e.headroom_pct
+        if (e.quota_source == "provider" || e.quota_source == "snapshot") &&
+            (p.source == "" || e.reading_ns > p.reading_ns || (e.reading_ns == p.reading_ns &&
+            ((e.quota_source == "snapshot" && p.source == "provider") ||
+             (e.quota_source == p.source && (e.headroom_pct < p.reading_pct ||
+              (e.headroom_pct == p.reading_pct && e.cooldown_active)))))) {
+            p.source = e.quota_source.clone()
+            p.reading_pct = e.headroom_pct
+            p.reading_cooldown = e.cooldown_active
             p.reading_ns = e.reading_ns
-            p.reset_ns = usage_time(e.resets_at)
+            p.reset = e.resets_at.clone()
             p.minutes = e.resets_in_min
         }
         p.had_429 = p.had_429 || e.recent_429 > 0u64
@@ -373,13 +378,17 @@ pub fn apply_account_usage(pools: Map<str, AccountPool>, mut rows: Vec<QuotaEntr
                     hr = std.num.max(hr, 1.0)
                 }
             }
-            if rows[i].quota_source == "snapshot" {
+            // A snapshot may carry different windows for sibling models.
+            let limited = false
+            if rows[i].quota_source == "snapshot" && rows[i].reading_ns >= p.reading_ns {
                 hr = rows[i].headroom_pct
-            } else if p.provider {
-                hr = p.provider_pct
-                rows[i].quota_source = "provider"
+                limited = rows[i].cooldown_active
+            } else if p.source != "" {
+                hr = p.reading_pct
+                limited = p.reading_cooldown
+                rows[i].quota_source = p.source.clone()
                 rows[i].reading_ns = p.reading_ns
-                rows[i].resets_at = if p.reset_ns > 0i64 { .Some(format_ns_rfc3339(p.reset_ns)) } else { .None }
+                rows[i].resets_at = p.reset.clone()
                 rows[i].resets_in_min = p.minutes
             } else if p.supplied is .Some(pct) {
                 rows[i].quota_source = "supplied"
@@ -392,7 +401,7 @@ pub fn apply_account_usage(pools: Map<str, AccountPool>, mut rows: Vec<QuotaEntr
             rows[i].cap_5h = p.cap5
             rows[i].cap_7d = p.cap7
             rows[i].rate_limited = p.cooldown
-            rows[i].cooldown_active = p.cooldown || (hr == 0.0 && (p.provider || rows[i].quota_source == "snapshot"))
+            rows[i].cooldown_active = p.cooldown || limited || (hr == 0.0 && p.source != "")
             rows[i].burn_tokens_per_min = p.burn
             // Raw burn is not a forecast of weighted billing units.
             rows[i].eta_to_5h_cap_min = if rows[i].quota_source != "estimate" || p.tokens5 != p.billed5 {
@@ -464,6 +473,16 @@ pub fn merge_quota_reports(
             let row = match by_key.remove(key) {
                 .Some(prev) => {
                     let r = prev
+                    if e.quota_source == "snapshot" && (r.quota_source != "snapshot" || e.reading_ns > r.reading_ns
+                        || (e.reading_ns == r.reading_ns && (e.headroom_pct < r.headroom_pct
+                            || (e.headroom_pct == r.headroom_pct && e.cooldown_active)))) {
+                        r.quota_source = "snapshot"
+                        r.headroom_pct = e.headroom_pct
+                        r.reading_ns = e.reading_ns
+                        r.resets_at = e.resets_at.clone()
+                        r.resets_in_min = e.resets_in_min
+                        r.cooldown_active = e.cooldown_active
+                    }
                     r.tokens_5h = r.tokens_5h + e.tokens_5h
                     r.tokens_7d = r.tokens_7d + e.tokens_7d
                     r.active_sessions_5h = r.active_sessions_5h + e.active_sessions_5h
@@ -567,6 +586,8 @@ pub fn merge_live_quota(local: QuotaReport, paths: Vec<str>, hosts: Vec<str>) ->
     append_files(mut sources, paths)?
     let errors = Vec.new<str>()
     let bin = std.sys.Env.var("BROUTE_BSSH_BIN") ?? "bssh"
+    let commands = Vec.new<std.sys.Command>()
+    let labels = Vec.new<str>()
     let contacted = Set.new<str>()
     for host in hosts {
         if !contacted.insert(host.clone()) { continue }
@@ -577,12 +598,23 @@ pub fn merge_live_quota(local: QuotaReport, paths: Vec<str>, hosts: Vec<str>) ->
         let cmd = std.sys.command(bin)
         cmd.args = ["exec", "--timeout", "5s", host.clone(), "--", "broute", "quota", "--json"]
         cmd.timeout_ns = 5000000000u64
-        try {
-            let output = std.sys.Process.run(cmd)?
-            append_snapshot(mut sources, output.stdout, host)?
-        } catch {
-            std.sys.IoError { .. } | std.sys.Nonzero { .. } => errors.push("${host}: unavailable or timed out"),
-            std.json.Bad { .. } => errors.push("${host}: invalid quota report"),
+        commands.push(move cmd)
+        labels.push(host.clone())
+    }
+    if !commands.is_empty() {
+        let progress = std.sys.batch_progress()
+        let outputs = Vec.new<std.sys.Output>()
+        let _error = std.sys.run_batch_each(commands, commands.len(), mut outputs, mut progress,
+            |_p: std.sys.BatchProgress, _o: std.sys.Output| -> bool { true })
+        for i in 0u64..labels.len() {
+            let host = labels[i]
+            if i >= outputs.len() || outputs[i].timed_out || outputs[i].status != (std.sys.Exit.Code { code: 0u8 }) {
+                errors.push("${host}: unavailable or timed out")
+                continue
+            }
+            try { append_snapshot(mut sources, outputs[i].stdout, host)? } catch {
+                std.json.Bad { .. } => errors.push("${host}: invalid quota report"),
+            }
         }
     }
     let result = merge_quota_reports(sources.reports, sources.labels)

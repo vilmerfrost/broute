@@ -24,7 +24,7 @@ priv fn catalog_ids(text: str) -> Vec<str> fails { std.json.Bad } {
 
 priv fn with_catalog(policy: Option<PolicyConfig>) -> Option<PolicyConfig> needs { std.sys.Env, std.sys.Fs } {
     let extra = try {
-        let data = std.sys.Fs.read_text(expand_tilde("~/.config/broute/catalog.json"))?
+        let data = std.sys.Fs.read_text(std.path.join(default_config_dir(), "catalog.json"))?
         catalog_ids(data)?
     } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => return policy.clone() }
     let p = policy.clone() ?? PolicyConfig {}

@@ -38,6 +38,13 @@ pub struct McpPickPayload {
     pub overridden: bool,
     pub explicit_model: str,
     pub instance_id: str = "",
+    pub provider_instance_id: str = "",
+    pub status: str = "unavailable",
+    pub quota_source: str = "default",
+    pub quota_headroom_pct: Option<f64> = .None,
+    pub quota_cache_age_s: Option<i64> = .None,
+    pub resets_at: Option<str> = .None,
+    pub resets_in_min: Option<i64> = .None,
     pub provider: str = "",
     pub model: str,
     pub recommended_model: str,
@@ -97,11 +104,23 @@ priv fn mcp_initialize_result() -> str {
 priv fn mcp_tools_list_result() -> str {
     let b = std.bytes.Bytes.with_capacity(2048u64)
     b.push_str("{\"tools\":[")
-    b.push_str("{\"name\":\"broute_pick\",\"description\":\"Advisory fleet qualification-before-quota model & instance picker with strict latest-model supersession. Honors BROUTE_OFF=1 and never overrides explicit user model choices.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"role\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"session\":{\"type\":\"string\"},\"task\":{\"type\":\"string\",\"description\":\"Task description to classify and route\"},\"files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"File extensions determine languages and primary code language\"},\"explicit_model\":{\"type\":\"string\",\"description\":\"If user explicitly chose a model, preserved without override\"},\"tag\":{\"type\":\"string\",\"description\":\"Optional role/fence tag filter (e.g. fenced, root, worker)\"},\"compact\":{\"type\":\"boolean\",\"description\":\"Limit candidates to three and fallbacks to two. Counts include all rows.\"},\"live_quota\":{\"type\":\"boolean\",\"description\":\"Scan live local transcripts across instances for 5h/7d quota pressure before picking\"},\"quota_json\":{\"type\":\"string\",\"description\":\"Optional path to quota snapshot JSON\"}},\"required\":[\"task\"]}},")
+    b.push_str("{\"name\":\"broute_pick\",\"description\":\"Supply task, role or lang. Advisory fleet qualification-before-quota model & instance picker with strict latest-model supersession. Honors BROUTE_OFF=1 and never overrides explicit user model choices.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"role\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"session\":{\"type\":\"string\"},\"task\":{\"type\":\"string\",\"description\":\"Task description to classify and route\"},\"files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"File extensions determine languages and primary code language\"},\"explicit_model\":{\"type\":\"string\",\"description\":\"If user explicitly chose a model, preserved without override\"},\"tag\":{\"type\":\"string\",\"description\":\"Optional role/fence tag filter (e.g. fenced, root, worker)\"},\"compact\":{\"type\":\"boolean\",\"description\":\"Limit candidates to three and fallbacks to two. Counts include all rows.\"},\"live_quota\":{\"type\":\"boolean\",\"description\":\"Scan live local transcripts across instances for 5h/7d quota pressure before picking\"},\"quota_json\":{\"type\":\"string\",\"description\":\"Optional path to quota snapshot JSON\"}}}},")
     b.push_str("{\"name\":\"broute_spin_check\",\"description\":\"Detect spinning/stuck local agent sessions (REPEATED_TOOL_ERROR, ZERO_EDIT_BURN, TEST_THRASH) across multi-provider instances or read watch alerts. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"hours\":{\"type\":\"integer\",\"description\":\"Rolling lookback hours (default 24)\"},\"session\":{\"type\":\"string\",\"description\":\"Optional single session JSONL path\"},\"from_alerts_dir\":{\"type\":\"boolean\",\"description\":\"Read compact alerts from configured --alerts-dir\"}}}},")
-    b.push_str("{\"name\":\"broute_quota\",\"description\":\"Read-only empirical 5h/7d fleet quota headroom and 429 cooldown scanner across local multi-account provider instances (filters superseded models). Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"window_hours\":{\"type\":\"integer\",\"description\":\"Short rolling window in hours (default 5)\"},\"weekly_days\":{\"type\":\"integer\",\"description\":\"Weekly rolling window in days (default 7)\"}}}}")
+    b.push_str("{\"name\":\"broute_quota\",\"description\":\"Read-only empirical 5h/7d fleet quota headroom and 429 cooldown scanner across local multi-account provider instances (filters superseded models). Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"compact\":{\"type\":\"boolean\",\"description\":\"Summarize pools unless model readings differ\"},\"window_hours\":{\"type\":\"integer\",\"description\":\"Short rolling window in hours (default 5)\"},\"weekly_days\":{\"type\":\"integer\",\"description\":\"Weekly rolling window in days (default 7)\"}}}}")
     b.push_str("]}")
     bytes_to_str(b)
+}
+
+// Pool all billed models before applying eligibility or display filters.
+priv fn mcp_scan(instances: Vec<InstanceConfig>, hours: u64, days: u64, policy: Option<PolicyConfig>) -> QuotaReport
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let scan = policy.clone() ?? PolicyConfig {}
+    scan.excluded_models.clear()
+    scan.no_supersede = true
+    let cache = default_quota_cache_path()
+    if cache == "" { return run_quota_instances(instances, hours, days, .Some(scan)) }
+    scan_quota(instances, hours, days, .Some(scan), cache, local_hostname_label(),
+        .Some(parallel_quota_files(instances, hours, days)), false)
 }
 
 priv fn handle_tool_pick(
@@ -111,7 +130,7 @@ priv fn handle_tool_pick(
     args_opt: Option<std.json.Cursor>,
     id_raw: [u8],
     mut info: CallInfo,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+) -> str needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
     let timer = std.time.Timer.start()
     let req = RouteRequest {}
     let task: str = ""
@@ -168,24 +187,30 @@ priv fn handle_tool_pick(
         return mcp_tool_result(id_raw, std.json.encode(payload), false)
     }
 
-    if task.len() == 0u64 {
-        return mcp_jsonrpc_err(id_raw, -32602i64, "broute_pick requires non-empty 'task' string")
+    if task == "" && req.role == "" && req.language == "" {
+        return mcp_jsonrpc_err(id_raw, -32602i64, "broute_pick requires task, role or lang")
     }
 
     let quota_opt: Option<QuotaSnapshot> = if quota_json_path.len() > 0u64 {
         try {
-            .Some(load_quota_snapshot(quota_json_path)?)
+            if policy_opt.is_none() { .Some(load_quota_snapshot(quota_json_path)?) }
+            else { .Some(load_mapped_quota(quota_json_path, policy_opt)?) }
         } catch {
-            std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None
+            std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } =>
+                return mcp_jsonrpc_err(id_raw, -32602i64, "Cannot load quota_json")
         }
     } else if live_quota {
-        let qrep = run_quota_instances(clone_instances(cfg.instances), 5u64, 7u64, policy_opt)
-        .Some(quota_snapshot_from_report(qrep))
+        .Some(quota_snapshot_from_report(mcp_scan(cfg.instances, 5u64, 7u64, policy_opt)))
     } else {
-        .None
+        cached_quota_for_policy(cfg.instances, default_quota_cache_path(), policy_opt)
     }
+    share_pool_quota(mut quota_opt, cfg.instances, policy_opt)
 
-    let matrix = try { read_matrix(cfg.matrix_path)? } catch {
+    let matrix = try {
+        let m = read_matrix(cfg.matrix_path)?
+        merge_export(mut m, cache_file("outcomes-snapshot.json"), quality_policy(policy_opt))?
+        m
+    } catch {
         std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } =>
             return mcp_jsonrpc_err(id_raw, -32602i64, "Cannot load skill matrix")
     }
@@ -200,6 +225,9 @@ priv fn handle_tool_pick(
         clone_instances(cfg.instances),
         tag, matrix, req,
     )
+    if picked.quota_cache_age_s.is_none() && quota_json_path == "" {
+        picked.quota_cache_age_s = cache_age_seconds(default_quota_cache_path())
+    }
     let eff_model: str = if explicit_model.len() > 0u64 {
         explicit_model.clone()
     } else {
@@ -216,7 +244,10 @@ priv fn handle_tool_pick(
         advisory_only: true,
         overridden: false,
         explicit_model: explicit_model,
-        instance_id: picked.instance_id,
+        instance_id: picked.instance_id, provider_instance_id: picked.provider_instance_id,
+        status: picked.status, quota_source: picked.quota_source,
+        quota_headroom_pct: picked.quota_headroom_pct, quota_cache_age_s: picked.quota_cache_age_s,
+        resets_at: picked.resets_at, resets_in_min: picked.resets_in_min,
         provider: picked.provider,
         model: eff_model,
         recommended_model: picked.model,
@@ -288,7 +319,7 @@ priv fn handle_tool_quota(
     args_opt: Option<std.json.Cursor>,
     id_raw: [u8],
     mut info: CallInfo,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+) -> str needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
     if is_broute_off() {
         let payload = McpDisabledPayload {
             disabled: true,
@@ -298,19 +329,27 @@ priv fn handle_tool_quota(
         return mcp_tool_result(id_raw, std.json.encode(payload), false)
     }
 
+    let compact = false
     let window_hours: u64 = 5u64
     let weekly_days: u64 = 7u64
     if args_opt is .Some(args) {
         if args.kind()? is .Object {
+            compact = args.bool_or("compact", false)?
             window_hours = args.u64_or("window_hours", 5u64)?
             weekly_days = args.u64_or("weekly_days", 7u64)?
         }
     }
 
-    let rep = run_quota_instances(clone_instances(cfg.instances), window_hours, weekly_days, policy_opt)
+    let rep = mcp_scan(cfg.instances, window_hours, weekly_days, policy_opt)
     apply_report_usage(mut rep, load_usage_snapshot("", policy_opt), policy_opt, false)
     info.code = 0
-    mcp_tool_result(id_raw, quota_json(move rep), false)
+    let report = grouped_quota(move rep)
+    if compact {
+        for i in 0u64..report.accounts.len() {
+            if report.accounts[i].status != "per_model" { report.accounts[i].models.clear() }
+        }
+    }
+    mcp_tool_result(id_raw, std.json.encode(report), false)
 }
 
 pub fn handle_mcp_request(
@@ -318,7 +357,7 @@ pub fn handle_mcp_request(
     report_opt: Option<LearnReport>,
     policy_opt: Option<PolicyConfig>,
     line: [u8],
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+) -> Option<str> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let info = CallInfo {}
     handle_tracked(cfg, report_opt, policy_opt, line, mut info)
 }
@@ -333,7 +372,7 @@ priv fn handle_tracked(
     policy_opt: Option<PolicyConfig>,
     line: [u8],
     mut info: CallInfo,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+) -> Option<str> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     try {
         let cur = std.json.Cursor.new(line)
         if !(cur.kind()? is .Object) {
@@ -414,7 +453,7 @@ priv fn handle_tracked(
 }
 
 priv fn serve_line(cfg: McpConfig, report: Option<LearnReport>, line: [u8]) -> bool
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, btelemetry.TelemetrySys }
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, btelemetry.TelemetrySys }
 {
     let info = CallInfo {}
     let start = std.sys.Clock.now()
@@ -431,7 +470,7 @@ priv fn serve_line(cfg: McpConfig, report: Option<LearnReport>, line: [u8]) -> b
     true
 }
 
-pub fn run_mcp_server(cfg: McpConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub fn run_mcp_server(cfg: McpConfig) -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     server_loop(cfg, { report, line =>
         if handle_mcp_request(cfg, report, .None, line) is .Some(resp) {
             (try std.sys.Stdio.write_out("$resp\n")) is .Ok(_)
@@ -440,7 +479,7 @@ pub fn run_mcp_server(cfg: McpConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std
 }
 
 fn run_measured_server(cfg: McpConfig) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, btelemetry.TelemetrySys }
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, btelemetry.TelemetrySys }
 {
     server_loop(cfg, { report, line => serve_line(cfg, report, line) })
 }

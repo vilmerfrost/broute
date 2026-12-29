@@ -1,9 +1,14 @@
 # broute Status
 
 - **Toolchain:** Blood `0.0.26`
-- **Status:** **1.5.2** (`broute models`, `broute learn`, `broute spin-check`, `broute pick --live-quota`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, policy-aware version filtering, and Antigravity [P0] / Factory Droid / Muse support)
+- **Status:** **1.5.3** (`broute models`, `broute learn`, `broute spin-check`, `broute pick --live-quota`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, policy-aware version filtering, and Antigravity [P0] / Factory Droid / Muse support)
 
-## 1.5.2
+## 1.5.3
+
+- T3 sync caches a row ID and revisits unfinished runs. Compact matrix and sync JSON omit inactive models and effort details.
+- CLI and MCP use T3 identities, shared quota, local usage and the optional outcomes overlay. A newer provider reading protects an exhausted account immediately.
+- Remote scans overlap. Merges preserve the latest snapshot. The pick projection lasts up to 30 minutes and expires earlier at a window boundary.
+- Run `sh torture.sh` after the release build for offline CLI, MCP, SQLite, quota and configuration checks.
 
 - Picks count file extensions, report all languages and recognize mixed code and access rules.
 - Quality leads across available models. Fenced launchers inherit account mappings and Codex plan matching. Unexpired windows survive the refresh threshold.
@@ -11,7 +16,7 @@
 
 ## 1.5.1
 
-- All policy readers use `--policy PATH`, then `~/.config/broute/policy.json`, then `~/.config/broute/policy.toml`. Without a default file they keep the built-in policy. A missing explicit file fails at startup.
+- All policy readers use `--policy PATH`, then `policy.json`, then `policy.toml` under `$XDG_CONFIG_HOME/broute` or `~/.config/broute`. Without a default file they keep the built-in policy. A missing explicit file fails at startup.
 - MCP resolves and reads the policy for each pick, quota and spin check. The release CLI test keeps one server open across `models add` and `models pin`. The next pick sees each edit.
 
 - Performance tasks and `--role perf` prefer the latest Gemini Neon. Security review, root and master also follow family releases.
@@ -23,7 +28,7 @@
 
 ## 1.5.0
 
-- Quota JSON groups models by account. Local token estimates alone give null headroom. Version 1.5.2 changed how the picker ranks unknown quota. Exhausted accounts cannot be fallbacks.
+- Quota JSON groups models by account. Local token estimates alone give null headroom. Known readings break ties after quality and tier. Exhausted accounts cannot be fallbacks.
 - `filter_reasons` records each filtered model, its replacement and the applicable rule.
 - `quota_cache_age_s` follows the reading that set the headroom. Verbose candidates add `quota_age_s`. The `refresh_quota` guardrail marks a snapshot reading older than 30 minutes. The quota table widens for long account IDs.
 

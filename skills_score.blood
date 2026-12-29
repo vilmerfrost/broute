@@ -106,8 +106,22 @@ pub struct SkillRow {
     pub run_speed: f64 = 0.0,
 }
 
+// The cursor is private cache metadata. Older matrices have no cursor.
+@derive(std.Eq, std.Json)
+pub struct T3Cursor {
+    pub dev: u64,
+    pub inode: u64,
+    pub synced_at_ns: i64,
+    pub half_life_days: f64,
+    pub outcomes_hash: u64,
+    pub max_rowid: i64 = 0i64,
+    pub pending_rowids: Vec<i64> = Vec.new<i64>(),
+}
+
 @derive(std.Eq, std.Json)
 pub struct SkillMatrix {
+    @std.Json(omit_empty)
+    pub t3_cursor: Option<T3Cursor> = .None,
     pub rows: Vec<SkillRow> = Vec.new<SkillRow>(),
     pub outcomes: u64 = 0u64,
     pub t3_runs: u64 = 0u64,

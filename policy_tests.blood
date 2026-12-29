@@ -21,7 +21,7 @@ test "default_policy_precedence_and_missing_explicit_file" {
 }
 
 test "mcp_explicit_policy_recovers_after_a_failed_reload" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
+    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
         std.sys.Env.Test.set("HOME", "/fixture")
         write_fixture("/fixture/.config/broute/policy.json", r#"{"latest_models":["gemini-6-neon"]}"#)?
         let cfg = McpConfig { stats_path: "", alerts_dir: "", instances: [], policy_path: "/explicit.json" }

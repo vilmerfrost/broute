@@ -665,13 +665,20 @@ pub fn parse_policy_toml(text: str) -> PolicyConfig {
     }
 }
 
+priv fn default_config_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(dir) && dir != "" {
+        return std.path.join(expand_tilde(dir), "broute")
+    }
+    expand_tilde("~/.config/broute")
+}
+
 // Resolve again after each edit. A missing default is also the JSON creation
 // target for models add, pin and unpin. Never shadow an existing TOML file.
 priv fn resolve_policy_path(explicit: str) -> str needs { std.sys.Env, std.sys.Fs } {
     if explicit != "" { return expand_tilde(explicit) }
-    let json = expand_tilde("~/.config/broute/policy.json")
+    let json = std.path.join(default_config_dir(), "policy.json")
     if std.sys.Fs.exists(json) ?? false { return json }
-    let toml = expand_tilde("~/.config/broute/policy.toml")
+    let toml = std.path.join(default_config_dir(), "policy.toml")
     if std.sys.Fs.exists(toml) ?? false { return toml }
     json
 }

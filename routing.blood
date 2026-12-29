@@ -35,6 +35,14 @@ priv fn file_language(file: str) -> str {
     extension_language(ascii_lower_str(std.path.extension(file.trim()) ?? ""))
 }
 
+priv fn has_jsx(files: Vec<str>) -> bool {
+    for file in files {
+        let ext = ascii_lower_str(std.path.extension(file.trim()) ?? "")
+        if ext == "tsx" || ext == "jsx" { return true }
+    }
+    false
+}
+
 priv fn counted_languages(files: Vec<str>) -> Vec<str> {
     let languages = Vec.new<str>()
     let counts = Map.new<str, u64>()
@@ -55,7 +63,13 @@ priv fn counted_languages(files: Vec<str>) -> Vec<str> {
 
 priv fn prompt_languages(task: str) -> Vec<str> {
     let langs = Vec.new<str>()
+    // Keep an explicit file suffix in the prompt without treating bare
+    // "go" or "c" as language requests. task_words preserves byte offsets.
+    let offset = 0u64
+    let raw: [u8] = task
     for word in task_words(task).split(" ") {
+        let suffix = offset >= 2 && offset - 2 < raw.len() && raw[offset - 2] == 46u8
+        offset = offset + word.len() + 1
         let lang = match word {
             "python" | "blood" | "shell" | "docs" => word.clone(),
             "typescript" => "ts",
@@ -64,6 +78,7 @@ priv fn prompt_languages(task: str) -> Vec<str> {
             "golang" => "go",
             "readme" | "markdown" | "documentation" => "docs",
             "h" => "",
+            "go" | "c" => if suffix { word.clone() } else { "" },
             _ => extension_language(word),
         }
         if lang != "" && !langs.contains(lang) { langs.push(lang) }

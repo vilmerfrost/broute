@@ -404,6 +404,7 @@ pub fn clone_instances(src: Vec<InstanceConfig>) -> Vec<InstanceConfig> {
             role_tags: inst.role_tags.clone(),
             enabled: inst.enabled,
             provider_instance_id: inst.provider_instance_id.clone(),
+            shared_with: inst.shared_with.clone(),
         })
     }
     out
@@ -529,6 +530,7 @@ priv fn read_t3_settings(settings_path: str, home: str, mut homes: Vec<InstanceC
     } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => return out
     }
+    let launchers = Vec.new<InstanceConfig>()
     let _ = try {
         let cur = std.json.Cursor.new(text)
         if cur.kind()? is .Object {
@@ -544,12 +546,44 @@ priv fn read_t3_settings(settings_path: str, home: str, mut homes: Vec<InstanceC
                             .Some(d) => std.text.from_utf8_lossy(d).trim(),
                             .None => "",
                         }
-                        if !entry.bool_or("enabled", true)? {
+                        let home_path: str = ""
+                        if entry.opt_field("config")? is .Some(cfg) {
+                            if cfg.kind()? is .Object {
+                                if cfg.opt_str("homePath")? is .Some(hp) {
+                                    home_path = hp.trim()
+                                }
+                            }
+                        }
+
+                        let enabled = entry.bool_or("enabled", true)?
+                        if driver == "codex" || driver == "claudeAgent" {
+                            let claude = driver == "claudeAgent"
+                            let leaf = if claude { "projects" } else { "sessions" }
+                            let base = if home_path != "" { norm_dir_key(home_path) }
+                                else { std.path.join(home, if claude { ".claude" } else { ".codex" }) }
+                            let root = std.path.join(std.path.join(home, ".t3/userdata/providers"), driver)
+                            for key in [inst_key.clone(), sha256_hex_str(inst_key)] {
+                                let dir = std.path.join(root, key)
+                                if enabled { register_dir_label(mut out, dir, inst_key) }
+                                else { disabled.insert(norm_dir_key(std.path.join(dir, leaf))) }
+                            }
+                            if !enabled {
+                                disabled.insert(norm_dir_key(std.path.join(base, leaf)))
+                            } else {
+                                launchers.push(InstanceConfig {
+                                    id: inst_key.clone(), provider_instance_id: inst_key.clone(),
+                                    provider: if claude { "claude" } else { "codex" }, dir: base,
+                                    role_tags: if inst_key.ends_with("-fenced") { ["worker", "fenced"] } else { ["root", "worker"] },
+                                })
+                            }
+                            continue
+                        }
+                        if !enabled {
                             // Old transcript directories can outlive a disabled launcher.
                             if driver == "antigravity" && home != "" {
                                 let root = std.path.join(home, ".t3/userdata/providers/antigravity")
                                 for key in [inst_key.clone(), sha256_hex_str(inst_key)] {
-                                    disabled.insert(std.path.join(std.path.join(root, key), "antigravity-acp/brain"))
+                                    disabled.insert(norm_dir_key(std.path.join(std.path.join(root, key), "antigravity-acp/brain")))
                                 }
                             }
                             continue
@@ -562,49 +596,19 @@ priv fn read_t3_settings(settings_path: str, home: str, mut homes: Vec<InstanceC
                             homes.push(InstanceConfig {
                                 id: inst_key.clone(), provider_instance_id: inst_key.clone(),
                                 provider: if driver == "muse" || driver == "antigravity" { driver.clone() } else { "factory-droid" },
-                                dir: "", role_tags: if inst_key.ends_with("-fenced") { ["worker", "fenced"] } else { ["root"] },
+                                dir: "", role_tags: if inst_key.ends_with("-fenced") { ["worker", "fenced"] } else { ["root", "worker"] },
                             })
                         }
-                        let home_path: str = ""
-                        if entry.opt_field("config")? is .Some(cfg) {
-                            if cfg.kind()? is .Object {
-                                if cfg.opt_str_raw("homePath")? is .Some(hp) {
-                                    home_path = std.text.from_utf8_lossy(hp).trim()
-                                }
-                            }
-                        }
-
-                        if (driver == "codex" || driver == "claudeAgent" || driver == "antigravity") && home != "" {
-                            let root = std.path.join(std.path.join(home, ".t3/userdata/providers"), driver)
+                        if driver == "antigravity" && home != "" {
+                            let root = std.path.join(home, ".t3/userdata/providers/antigravity")
                             for key in [inst_key.clone(), sha256_hex_str(inst_key)] {
-                                let dir = std.path.join(root, key)
-                                if driver == "antigravity" {
-                                    register_dir_label(mut out, std.path.join(dir, "antigravity-acp/brain"), inst_key)
-                                } else {
-                                    register_dir_label(mut out, dir, inst_key)
-                                }
+                                register_dir_label(mut out, std.path.join(std.path.join(root, key), "antigravity-acp/brain"), inst_key)
                             }
                         }
                         if home_path.len() > 0u64 {
                             register_dir_label(mut out, home_path, inst_key)
-                            if driver == "codex" || driver == "claudeAgent" {
-                                let claude = driver == "claudeAgent"
-                                let leaf = if claude { "projects" } else { "sessions" }
-                                let dir = std.path.join(norm_dir_key(home_path), leaf)
-                                if path_exists_quiet(dir) {
-                                    homes.push(InstanceConfig {
-                                        id: inst_key.clone(), provider_instance_id: inst_key.clone(),
-                                        provider: if claude { "claude" } else { "codex" },
-                                        dir: dir, role_tags: ["worker"], enabled: true,
-                                    })
-                                }
-                            }
                         } else if home.len() > 0u64 {
-                            if driver == "claudeAgent" {
-                                register_dir_label(mut out, std.path.join(home, ".claude"), inst_key)
-                            } else if driver == "codex" {
-                                register_dir_label(mut out, std.path.join(home, ".codex"), inst_key)
-                            } else if driver == "muse" && !bytes_contains_ci(inst_key, "fenced") {
+                            if driver == "muse" && !bytes_contains_ci(inst_key, "fenced") {
                                 register_dir_label(mut out, std.path.join(home, ".local/share/muse"), inst_key)
                                 register_dir_label(mut out, std.path.join(home, ".muse"), inst_key)
                             } else if driver == "acpRegistry" && bytes_contains_ci(inst_key, "factory_droid") && !bytes_contains_ci(inst_key, "personal") {
@@ -618,6 +622,24 @@ priv fn read_t3_settings(settings_path: str, home: str, mut homes: Vec<InstanceC
         true
     } catch {
         std.json.Bad { .. } => false
+    }
+    // Assign physical roots before fenced aliases regardless of settings order.
+    for fenced in [false, true] {
+        for launcher in launchers {
+            if launcher.id.ends_with("-fenced") != fenced { continue }
+            let inst = launcher.clone()
+            let leaf = if inst.provider == "claude" { "projects" } else { "sessions" }
+            let dir = norm_dir_key(std.path.join(inst.dir, leaf))
+            if out.lookup(dir) is .Some(owner) && owner != inst.id {
+                inst.shared_with = owner
+                inst.dir = ""
+            } else {
+                register_dir_label(mut out, inst.dir, inst.id)
+                if !path_exists_quiet(dir) && !fenced { continue }
+                inst.dir = if path_exists_quiet(dir) { dir } else { "" }
+            }
+            homes.push(move inst)
+        }
     }
     out
 }
@@ -694,9 +716,17 @@ pub fn annotate_instance_labels(
             role_tags: tags,
             enabled: inst.enabled,
             provider_instance_id: label,
+            shared_with: inst.shared_with.clone(),
         })
     }
     out
+}
+
+priv fn launcher_pool(inst: InstanceConfig, policy: Option<PolicyConfig>) -> str {
+    let mapped = pool_override(policy, inst.provider_instance_id, inst.id)
+    if mapped != "" || inst.shared_with == "" { return mapped }
+    let owner = pool_override(policy, inst.shared_with, inst.shared_with)
+    if owner != "" { owner } else { default_pool(inst.shared_with, inst.provider) }
 }
 
 // Mirror existing pressure for launchers without logs, only for routing.
@@ -708,7 +738,7 @@ pub fn share_pool_quota(mut quota: Option<QuotaSnapshot>, instances: Vec<Instanc
     let .Some(snapshot) = std.mem.replace(mut quota, .None) else { return }
     for inst in instances {
         if !inst.enabled { continue }
-        let mapped = pool_override(policy, inst.provider_instance_id, inst.id)
+        let mapped = launcher_pool(inst, policy)
         let id = if inst.provider_instance_id != "" { inst.provider_instance_id.clone() } else { inst.id.clone() }
         let pool = if mapped != "" { mapped } else { default_pool(id, inst.provider) }
         let source = ""

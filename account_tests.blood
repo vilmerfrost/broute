@@ -115,47 +115,56 @@ test "account quota native T3 custom root cached pick and explicit precedence" {
     }
 }
 
-// This layer checks the exact executable, argv and deadline. It cannot reach a host.
-priv layer MockBssh: std.sys.Process {
-    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
-        if cmd.program != "/mock/bssh" || cmd.args.len() != 8u64 || cmd.timeout_ns < 5000000000u64 {
-            fail std.sys.io(std.sys.IoKind.Invalid, "")
-        }
-        let host = cmd.args[3u64]
-        if std.text.join(cmd.args, " ") != "exec --timeout 5s $host -- broute quota --json" {
-            fail std.sys.io(std.sys.IoKind.Invalid, "")
-        }
-        if host == "offline" { fail std.sys.io(std.sys.IoKind.TimedOut, "") }
-        let json = r#"{"version":"1.1.0","host":"test-node","window_hours":5,"weekly_days":7,"generated_at":"","files_scanned":1,"bytes_scanned":100,"elapsed_ms":1.0,"entries":[{"instance_id":"a","provider":"claude","model":"claude-haiku-5-5-low","tokens_5h":300,"tokens_7d":600,"burn_tokens_per_min":10.0,"headroom_pct":87.0}]}"#
-        std.sys.Output { status: .Code { code: 0u8 }, stdout: if host == "bad" { "invalid" } else { json }, stderr: "" }
-    }
-    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
-    fn pid() -> u32 { 1u32 }
-    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
-    fn ignore_sigpipe() { () }
-    fn exit(_code: u8) { () }
-}
-
+// The batch API needs a real executable. This local stub checks the exact
+// argv and waits for another invocation to prove the requests overlap.
 test "account quota remote joins local once and tolerates timeout and invalid JSON" {
-    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, MockBssh } {
-        std.sys.Env.Test.set("BROUTE_BSSH_BIN", "/mock/bssh")
-        let ts = ts_ago(std.time.wall_ns(), 60i64)
-        let log = usage_line("claude-opus-5-6", 300u64, ts)
-        log.push(usage_line("claude-sonnet-5-6", 300u64, ts))
-        write_fixture("/local/chat.jsonl", log)?
-        assert dispatch_cli(["quota", "--instance", "a:claude:/local", "--no-cache",
-            "--remote", "ok", "--remote", "offline", "--remote", "duplicate", "--remote", "bad", "--json"]) == 0u8
-        let q = decode_quota_report(std.sys.Stdio.Capture.stdout_text()?)?
-        assert q.remote_errors.len() == 2u64
-        assert q.remote_errors[0u64].contains("offline")
-        assert q.remote_errors[1u64].contains("bad")
-        assert q.entries.len() == 3u64 && q.total_tokens_5h == 900u64
-        assert q.total_tokens_7d == 1200u64
-        for e in q.entries {
-            assert e.account_tokens_5h == 900u64 && e.account_tokens_7d == 1200u64
-            assert e.burn_tokens_per_min == 30.0
-            assert e.eta_to_5h_cap_min.is_none()
-            assert e.headroom_pct == 87.0
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let stub = dir.join("bssh")?
+        let local = dir.join("local")?
+        let script = r#"#!/bin/sh
+set -eu
+[ "$#" = 8 ] && [ "$*" = "exec --timeout 5s $4 -- broute quota --json" ] || exit 2
+case "$4" in
+  offline) exit 124 ;;
+  bad) echo invalid; exit 0 ;;
+  duplicate) : > "$0.ready" ;;
+  ok)
+    n=0
+    while [ ! -f "$0.ready" ]; do
+      n=$((n + 1))
+      [ "$n" -lt 100 ] || exit 1
+      sleep 0.02
+    done ;;
+  *) exit 2 ;;
+esac
+echo '{"version":"1.1.0","host":"test-node","window_hours":5,"weekly_days":7,"generated_at":"","files_scanned":1,"bytes_scanned":100,"elapsed_ms":1.0,"entries":[{"instance_id":"a","provider":"claude","model":"claude-haiku-5-5-low","tokens_5h":300,"tokens_7d":600,"burn_tokens_per_min":10.0,"headroom_pct":87.0}]}'
+"#
+        write_fixture(stub, script)?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["0700", stub.clone()]
+        let _ = std.sys.Process.run(chmod)?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("BROUTE_BSSH_BIN", stub)
+            let ts = ts_ago(std.time.wall_ns(), 60i64)
+            let log = usage_line("claude-opus-5-6", 300u64, ts)
+            log.push(usage_line("claude-sonnet-5-6", 300u64, ts))
+            write_fixture("$local/chat.jsonl", log)?
+            assert dispatch_cli(["quota", "--instance", "a:claude:$local", "--no-cache",
+                "--remote", "ok", "--remote", "offline", "--remote", "duplicate", "--remote", "bad", "--json"]) == 0u8
+            let q = decode_quota_report(std.sys.Stdio.Capture.stdout_text()?)?
+            assert q.remote_errors.len() == 2u64
+            assert q.remote_errors[0u64].contains("offline")
+            assert q.remote_errors[1u64].contains("bad")
+            assert q.entries.len() == 3u64 && q.total_tokens_5h == 900u64
+            assert q.total_tokens_7d == 1200u64
+            for e in q.entries {
+                assert e.account_tokens_5h == 900u64 && e.account_tokens_7d == 1200u64
+                assert e.burn_tokens_per_min == 30.0
+                assert e.eta_to_5h_cap_min.is_none()
+                assert e.headroom_pct == 87.0
+            }
         }
     }
 }

@@ -1349,7 +1349,7 @@ pub fn cached_quota_for_policy(instances: Vec<InstanceConfig>, cache_path: str, 
     let key = quota_projection_key(cache_path, instances)
     let mapping = if policy is .Some(p) { fnv1a_bytes(std.json.encode(p.account_pools)) } else { 0u64 }
     let projection = "$cache_path.pick"
-    let expires = now + 60000000000i64
+    let expires = now + STALE_READING_S * 1000000000i64
     if key != "" && !quota_cache_mode_is_loose(projection) {
         let hit: Option<PickQuotaCache> = try {
             .Some(std.json.decode<PickQuotaCache>(std.sys.Fs.read_text(projection)?)?)
@@ -1360,15 +1360,21 @@ pub fn cached_quota_for_policy(instances: Vec<InstanceConfig>, cache_path: str, 
     }
     let files = read_quota_files(cache_path, 5u64, 7u64, true)
     let agg = Map.new<str, ModelQuotaAgg>()
-    for inst in instances {
+    let roots = Vec.new<(str, u64)>()
+    for i in 0u64..instances.len() {
+        let inst = instances[i]
         if !inst.enabled || inst.dir == "" { continue }
-        let prefix = if inst.dir.ends_with("/") { inst.dir.clone() } else { "${inst.dir}/" }
-        for f in files {
-            if f.path.starts_with(prefix) && (f.mtime_sec == 0i64 || f.mtime_sec >= now / 1000000000i64 - 604800i64) {
-                expires = quota_expiry(f, now, expires)
-                merge_cached_file_into_agg(f, inst.id, parse_provider(inst.provider), inst.role_tags,
-                    now - COOLDOWN_WINDOW_SECS * 1000000000i64, now, mut agg)
-            }
+        roots.push((if inst.dir.ends_with("/") { inst.dir.clone() } else { "${inst.dir}/" }, i))
+    }
+    for f in files {
+        if f.mtime_sec != 0i64 && f.mtime_sec < now / 1000000000i64 - 604800i64 { continue }
+        for (prefix, i) in roots {
+            if !f.path.starts_with(prefix) { continue }
+            let inst = instances[i]
+            expires = quota_expiry(f, now, expires)
+            merge_cached_file_into_agg(f, inst.id, parse_provider(inst.provider), inst.role_tags,
+                now - COOLDOWN_WINDOW_SECS * 1000000000i64, now, mut agg)
+            break
         }
     }
     if agg.len() == 0u64 { return .None }

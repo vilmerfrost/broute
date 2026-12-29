@@ -72,14 +72,19 @@ priv fn snapshot_account(item: std.json.Cursor) -> UsageAccount fails { std.json
     a
 }
 
-pub fn load_usage_snapshot(flag: str, policy: Option<PolicyConfig>) -> UsageSnapshot
-    needs { std.sys.Env, std.sys.Fs } {
+priv fn resolve_usage_snapshot_path(flag: str, policy: Option<PolicyConfig>) -> str needs { std.sys.Env } {
     let path = flag.clone()
     if path == "" { path = std.sys.Env.var("BROUTE_USAGE_SNAPSHOT") ?? "" }
     if path == "" && policy is .Some(p) { path = p.usage_snapshot_path.clone() }
-    if path == "" { path = "~/.cache/broute/usage-snapshot.json" }
+    if path == "" { path = cache_file("usage-snapshot.json") }
+    expand_tilde(if path == "" { "~/.cache/broute/usage-snapshot.json" } else { path })
+}
+
+pub fn load_usage_snapshot(flag: str, policy: Option<PolicyConfig>) -> UsageSnapshot
+    needs { std.sys.Env, std.sys.Fs } {
+    let path = resolve_usage_snapshot_path(flag, policy)
     try {
-        let text = std.sys.Fs.read_text(expand_tilde(path))?
+        let text = std.sys.Fs.read_text(path)?
         let root = std.json.Cursor.new(text)
         if root.field("schema")?.as_u64()? != 1u64 { return UsageSnapshot {} }
         let data = UsageSnapshot { schema: 1u64 }
@@ -191,7 +196,7 @@ priv fn window_applies(name: str, model: str) -> bool {
     bytes_contains_ci(model, ascii_lower_str(name))
 }
 
-// Age changes precedence and requests a refresh. Only the window reset expires it.
+// Age requests a refresh. Only the window reset expires it.
 priv const STALE_READING_S: i64 = 1800i64
 
 pub fn apply_usage(data: UsageSnapshot, id: str, provider: str, mapped: str,
@@ -203,9 +208,7 @@ pub fn apply_usage(data: UsageSnapshot, id: str, provider: str, mapped: str,
     let collected = usage_time(data.collected_at)
     let observed = usage_time(a.reading_at)
     let at = if observed > 0i64 { observed } else { collected }
-    let cutoff = now - STALE_READING_S * 1000000000i64
-    let stale = a.stale || at < cutoff || (collected > 0i64 && collected < cutoff)
-    if stale && reading.source == "provider" && reading.at > at { return }
+    if reading.source == "provider" && reading.at > at { return }
 
     let max_used = -1.0
     let reset: Option<str> = .None

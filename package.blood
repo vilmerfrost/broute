@@ -1,6 +1,6 @@
 Package {
     name: "broute"
-    version: "1.5.2"
+    version: "1.5.3"
     entry: "broute.main"
     ffi: Ffi {}
     deps: [

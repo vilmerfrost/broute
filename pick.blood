@@ -95,11 +95,13 @@ pub fn classify_task(task: str, files: Vec<str>) -> TaskBucket {
         return TaskBucket.BloodPkg
     }
 
+    let words = task_words(task)
     let wants_docs: bool = bytes_contains_ci(tb, "docs")
         || bytes_contains_ci(tb, "readme")
         || bytes_contains_ci(tb, "markdown")
         || bytes_contains_ci(tb, "lint")
-        || bytes_contains_ci(tb, "format")
+        || words.contains(" formatting ") || words.contains(" prettier ")
+        || words.contains(" formatter ") || words.contains(" code format ")
         || bytes_contains_ci(tb, "typo")
         || bytes_contains_ci(tb, "changelog")
     let wants_ops: bool = bytes_contains_ci(tb, "deploy")
@@ -108,16 +110,18 @@ pub fn classify_task(task: str, files: Vec<str>) -> TaskBucket {
         || bytes_contains_ci(tb, "systemd")
         || bytes_contains_ci(tb, "launchctl")
         || bytes_contains_ci(tb, "ssh")
-        || bytes_contains_ci(tb, "ops")
+        || words.contains(" ops ") || words.contains(" devops ")
         || bytes_contains_ci(tb, "incident")
         || bytes_contains_ci(tb, "debug service")
         || bytes_contains_ci(tb, "ci pipeline")
         || bytes_contains_ci(tb, "daemon")
-    for cue in ["greenfield", "multi-file", "end-to-end", "e2e", "architecture", "auth", "security",
+    for cue in [" auth ", " oauth", " authn ", " authz ", " authenticat", " authoriz", " authoris"] {
+        if words.contains(cue) { return TaskBucket.MultiFileImpl }
+    }
+    for cue in ["greenfield", "multi-file", "end-to-end", "e2e", "architecture", "security",
         "orchestrat", "migration", "refactor", "slice ", "access rule", "access-rule", "access control",
         "access-control", "permission", "rbac", "several files", "multiple files", "across files",
         "cross-file", "frontend and backend", "ui and api", "full-stack", "fullstack"] {
-        // "auth" covers both authorization spellings and "permission" covers the plural.
         if bytes_contains_ci(tb, cue) { return TaskBucket.MultiFileImpl }
     }
     if wants_ops { return TaskBucket.OpsDebug }
@@ -237,6 +241,7 @@ priv fn build_effective_instances(
             out.push(InstanceConfig {
                 id: inst.id.clone(),
                 provider_instance_id: inst.provider_instance_id.clone(),
+                shared_with: inst.shared_with.clone(),
                 provider: provider_name(parse_provider(inst.provider)),
                 dir: inst.dir.clone(),
                 role_tags: inst.role_tags.clone(),
@@ -296,6 +301,22 @@ pub fn pick_model_fleet(
     route_fleet(report, task, files, quota, policy, instances, required_tag, SkillMatrix {}, RouteRequest {})
 }
 
+priv fn unavailable_detail(rows: Vec<PickCandidate>, declined: u64) -> str {
+    if rows.is_empty() { return " (0 matching candidates)" }
+    let empty = 0u64
+    let cooling = 0u64
+    let blocked = 0u64
+    let next: Option<i64> = .None
+    for row in rows {
+        if (row.quota_headroom_pct ?? 100.0) <= 0.0 { empty = empty + 1 }
+        else if row.cooldown_active { cooling = cooling + 1 }
+        else if row.blocked { blocked = blocked + 1 }
+        if row.resets_in_min is .Some(m) && m >= 0 && (next ?? m) >= m { next = .Some(m) }
+    }
+    let reset = if next is .Some(m) { ", next reset in ${m}m" } else { "" }
+    " ($empty at 0%, $cooling cooldown, ${blocked - declined} policy blocked, $declined declined$reset)"
+}
+
 pub fn route_fleet(
     report: Option<LearnReport>, task: str, files: Vec<str>, quota: Option<QuotaSnapshot>,
     policy: Option<PolicyConfig>, instances: Vec<InstanceConfig>, required_tag: str,
@@ -329,7 +350,7 @@ pub fn route_fleet(
     if bucket is TaskBucket.TightFix {
         if lang == "docs" || asked == "docs" { bucket = TaskBucket.DocsLint }
         else if lang == "blood" { bucket = TaskBucket.BloodPkg }
-        else if lang == "ui" || lang == "vue" || lang == "tsx" || lang == "greenfield"
+        else if lang == "ui" || lang == "vue" || lang == "tsx" || lang == "greenfield" || has_jsx(files)
             || bytes_contains_ci(" $task ", " ui ") { bucket = TaskBucket.MultiFileImpl }
     }
     let role = if asked == "" { infer_role(task, bucket) } else { asked }
@@ -391,6 +412,7 @@ pub fn route_fleet(
     let eff_instances = role_instances(move fleet, role)
 
     let candidates: Vec<PickCandidate> = Vec.new<PickCandidate>()
+    let declines = 0u64
     let tier_idx: u64 = 0u64
     while tier_idx < qualified.len() {
         let model = qualified[tier_idx]
@@ -431,12 +453,13 @@ pub fn route_fleet(
             } else { j = j + 1u64 }
             let reading = lookup_quota_for_instance(quota, id, model, now)
             let key = if label != "" { label.clone() } else { id.clone() }
-            let mapped = pool_override(policy, label, id)
+            let mapped = if use_fleet { launcher_pool(eff_instances[j - 1], policy) } else { pool_override(policy, label, id) }
             let pool = if mapped != "" { mapped.clone() } else { default_pool(key, provider) }
             apply_usage(request.usage, key, provider, mapped, now, model, mut reading)
             let status = quota_status(reading.source, reading.pct, reading.cooldown)
             let unavailable = status == "blocked" || reading.cooldown
 
+            if declined && !unavailable { declines = declines + 1 }
             candidates.push(PickCandidate {
                 instance_id: id, provider: provider, model: model.clone(), tier: tier_idx,
                 score: round3(est.score), win_rate: round3(est.done_rate), blocked: blocked || unavailable,
@@ -521,10 +544,10 @@ pub fn route_fleet(
         } else {
             "qualified for ${bname} (${inst_part}${tag_part}quality=${quality_pct}%, n=${top.sessions}, quota=${q_pct}, 429=${top.recent_429})"
         }
-    } else if required_tag.len() > 0u64 {
-        "no enabled qualified instance matched tag '${required_tag}' for ${bname}"
+    } else if required_tag.len() > 0u64 && candidates.is_empty() {
+        "no enabled qualified instance matched tag '${required_tag}' for ${bname} (0 matching candidates)"
     } else {
-        "qualified-only: no available account or eligible sole reviewer for ${bname}"
+        "qualified-only: no available account or eligible sole reviewer for ${bname}${unavailable_detail(candidates, declines)}"
     }
 
     let latency_us: u64 = timer.elapsed_ns() / 1000u64

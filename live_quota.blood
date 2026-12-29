@@ -333,7 +333,7 @@ priv fn publish_account(a: UsageAccount, source: str, previous: UsageSnapshot, n
 priv fn refresh_live(instances: Vec<InstanceConfig>, policy: Option<PolicyConfig>, out: str) -> LiveReport
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
     let timer = std.time.Timer.start()
-    let path = expand_tilde(if out == "" { "~/.cache/broute/usage-snapshot.json" } else { out.clone() })
+    let path = resolve_usage_snapshot_path(out, policy)
     let p = policy.clone() ?? PolicyConfig {}
     let results = probe_commands(p.antigravity_usage_home)
     let previous = load_usage_snapshot(path, .None)

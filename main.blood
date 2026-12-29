@@ -9,11 +9,12 @@ pub fn version() -> str {
 }
 
 priv fn usage_text() -> str {
-    r#"Use this instead of guessing models/accounts
+    let help = r#"Use this instead of guessing models/accounts
   broute pick --task 'review a change' --json
   broute quota --live
   broute pick --role perf --json
   broute models list --json
+  broute matrix --compact --json
 
 Common      --json  --policy PATH  --instances PATH  --instance ID:PROVIDER:PATH
 Routing     --pin-model ID  --allow-model ID  --exclude-model PATTERN  --no-supersede
@@ -34,16 +35,19 @@ status      alias for quota
 watch       [--policy PATH] [--live] [--out PATH] [--interval-ms 1000] [--max-cycles N] [--once] [--alerts-dir PATH]
 spin-check  [--policy PATH] [--session PATH] [--hours N]
 learn       [--policy PATH] [--days N] [--limit N] [--out PATH] and sync-telemetry options
-sync-telemetry [--policy PATH] [--t3-db PATH|--no-t3] [--outcomes-jsonl PATH|-] [--cache PATH] [--matrix PATH]
-matrix      [--policy PATH] [--matrix PATH] [--outcomes PATH] [--no-auto-learn]
+sync-telemetry [--compact] [--policy PATH] [--t3-db PATH|--no-t3] [--outcomes-jsonl PATH|-]
+            [--cache PATH] [--matrix PATH]
+matrix      [--compact] [--policy PATH] [--matrix PATH] [--outcomes PATH] [--no-auto-learn]
 mcp         [--policy PATH] [--matrix PATH] [--stats PATH] [--alerts-dir PATH]
 
-Policy      --policy PATH overrides ~/.config/broute/policy.json, then ~/.config/broute/policy.toml.
+Policy      --policy PATH overrides policy.json, then policy.toml in $XDG_CONFIG_HOME/broute or ~/.config/broute.
             MCP reads the policy on each tool call.
 
 Unknown quota never lowers model quality. Run quota --live to refresh readings older than 30 minutes.
 Use quota --compact for account summaries. JSON keeps all rows.
+Use matrix or sync-telemetry with --compact --json for active models without effort breakdowns.
 "#
+    "${help}broute $VERSION\n"
 }
 
 priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
@@ -183,6 +187,7 @@ priv fn apply_exclusions(policy: Option<PolicyConfig>, patterns: Vec<str>) -> Op
 
 priv fn cmd_learn(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let opts = SyncOptions {}
+    let compact = false
     let sync_only = args[0u64] == "sync-telemetry"
     let claude_dir: str = ""
     let codex_dir: str = ""
@@ -206,6 +211,8 @@ priv fn cmd_learn(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, st
             return write_stdout(usage_text())
         } else if a == "--json" {
             as_json = true
+        } else if sync_only && a == "--compact" {
+            compact = true
         } else if a == "--no-t3" {
             opts.skip_t3 = true
         } else if take_opt_val(args, mut i, "--t3-db") is .Some(v) {
@@ -293,6 +300,12 @@ priv fn cmd_learn(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, st
             },
         }
         if sync_only {
+            if as_json && compact {
+                let report = SyncSummary { outcomes: matrix.outcomes, t3_runs: matrix.t3_runs, workers: matrix.workers,
+                    native_excluded: matrix.native_excluded, rows: active_scores(matrix, policy_opt) }
+                return write_stdout("${std.json.encode(report)}\n")
+            }
+            matrix.t3_cursor = .None
             if as_json { return write_stdout("${std.json.encode(matrix)}\n") }
             return write_stdout("Synced ${matrix.outcomes} outcomes and ${matrix.t3_runs} T3 runs into ${matrix.rows.len()} rows.\n")
         }
@@ -1035,7 +1048,7 @@ priv fn cmd_mcp(args: Vec<str>, serve: McpConfig -> u8) -> u8 needs { std.sys.En
         codex_dir,
         has_explicit_sources,
     ) {
-        .Some(v) => v,
+        .Some(v) => annotate_instance_labels(v, .None, !has_explicit_sources),
         .None => return 1u8,
     }
 
@@ -1054,11 +1067,13 @@ priv fn cmd_matrix(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
     let outcomes = ""
     let path = ""
     let policy = ""
+    let compact = false
     let json = false
     let i = 1u64
     while i < args.len() {
         if args[i] == "--json" { json = true }
         else if args[i] == "--help" { return write_stdout(usage_text()) }
+        else if args[i] == "--compact" { compact = true }
         else if args[i] == "--no-auto-learn" { auto_learn = false }
         else if take_opt_val(args, mut i, "--outcomes") is .Some(v) { outcomes = v }
         else if take_opt_val(args, mut i, "--matrix") is .Some(v) { path = v }
@@ -1067,11 +1082,46 @@ priv fn cmd_matrix(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
         i = i + 1u64
     }
     let .Some(cfg) = load_opt_policy("matrix", policy) else { return 1u8 }
-    try { write_stdout(scoreboard(routing_matrix(path, auto_learn, outcomes, cfg)?, cfg, json)) } catch {
+    try {
+        let matrix = routing_matrix(path, auto_learn, outcomes, cfg)?
+        if compact && json { write_stdout("${std.json.encode(active_scores(matrix, cfg))}\n") }
+        else { write_stdout(scoreboard(matrix, cfg, json)) }
+    } catch {
         std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
             write_stderr("broute matrix: cannot load skill matrix or outcomes")
             1u8
         }
+    }
+}
+
+// A quoted task title may itself start with an unrelated tool option.
+priv fn known_option(arg: str) -> bool {
+    let key = if arg.contains("=") { arg.split("=")[0].clone() } else { arg.clone() }
+    match key {
+        "-h" | "-V" | "--help" | "--json" | "--no-t3" | "--t3-db" | "--outcomes-jsonl" | "--cache" |
+            "--matrix" | "--no-supersede" | "--pin-model" | "--exclude-model" | "--allow-model" | "--instance" |
+            "--instances" | "--claude-dir" | "--codex-dir" | "--policy" | "--days" | "--limit" |
+            "--out" | "--hours" | "--session" | "--usage-snapshot" | "--role" | "--lang" |
+            "--effort" | "--verbose" | "--candidates" | "--no-auto-learn" | "--outcomes" | "--no-quota-cache" |
+            "--live-quota" | "--instance-map" | "--stats" | "--task" | "--files" | "--tag" |
+            "--quota-json" | "--window-hours" | "--weekly-days" | "--compact" | "--live" | "--no-cache" |
+            "--include-excluded" | "--remote" | "--merge-quota" | "--once" | "--alerts-dir" | "--interval-ms" |
+            "--max-cycles" | "--version" => true,
+        _ => false,
+    }
+}
+
+priv fn usage_example(cmd: str) -> str {
+    match cmd {
+        "pick" => "pick --task code --json",
+        "quota" | "status" => "$cmd --compact",
+        "models" => "models list --json",
+        "sync-telemetry" | "matrix" => "$cmd --compact --json",
+        "learn" => "learn --days 7 --json",
+        "spin-check" => "spin-check --hours 2 --json",
+        "watch" => "watch --once",
+        "mcp" => "mcp --help",
+        _ => "--help",
     }
 }
 
@@ -1085,7 +1135,9 @@ priv fn cli_early_exit(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio } {
         return .Some(2u8)
     }
     let seen = Set.new<str>()
+    let skip = 0u64
     for i in 1..args.len() {
+        if i == skip { continue }
         let a = args[i]
         if a == "--help" || a == "-h" { return .Some(write_stdout(usage_text())) }
         if !a.starts_with("--") { continue }
@@ -1094,6 +1146,13 @@ priv fn cli_early_exit(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio } {
             && k != "--remote" && k != "--merge-quota" && !seen.insert(k.clone()) {
             write_stderr("broute $cmd: repeated option $k")
             return .Some(2u8)
+        }
+        if cmd == "pick" && a == "--task" && i + 1 < args.len() && !args[i+1].is_empty() && !known_option(args[i+1]) {
+            skip = i + 1
+            continue
+        }
+        if cmd == "pick" && (a == "--files=" || (a == "--files" && i + 1 < args.len() && args[i+1].is_empty())) {
+            continue
         }
         if a == "${k}=" || (a == k && k != "--json" && k != "--verbose" && k != "--candidates" && k != "--compact"
             && k != "--live" && k != "--live-quota" && k != "--no-quota-cache" && k != "--no-auto-learn"
@@ -1194,7 +1253,7 @@ priv fn run_measured(args: Vec<str>) -> u8
         } else { dispatch_cli(args) }
         (status, StdoutBytes.total())
     }
-    if code == 2u8 { write_stderr("Try broute pick --task code --json") }
+    if code == 2u8 { write_stderr("Try broute ${usage_example(span.cmd)}") }
     if span.cmd != "mcp" || args.contains("--help") || args.contains("-h") {
         btelemetry.finish_with_bytes(span, out_bytes, code)
     }
@@ -1221,7 +1280,7 @@ test "telemetry_labels_are_constant_and_stdout_bytes_exact" {
 }
 
 test "version_nonempty" {
-    assert(version() == "1.5.2")
+    assert(version() == "1.5.3")
 }
 
 @derive(std.Json)

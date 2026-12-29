@@ -61,7 +61,7 @@ priv fn load_outcomes(mut matrix: SkillMatrix, data: str, now: i64, q: QualityPo
     snapshot
 }
 
-// Rebuild from source on every sync. A cached export is a replacement snapshot,
+// Rebuild verified outcomes on every sync. A cached export is a replacement snapshot,
 // never an append log. Do not publish partial input after a parse or SQL error.
 pub fn sync_skills(opts: SyncOptions, q: QualityPolicy) -> SkillMatrix
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
@@ -87,7 +87,11 @@ pub fn sync_skills(opts: SyncOptions, q: QualityPolicy) -> SkillMatrix
     } else { "" }
     let matrix = SkillMatrix {}
     let normalized = load_outcomes(mut matrix, data, now, q)?
-    if !opts.skip_t3 { ingest_t3(mut matrix, db, now, q)? }
+    if !opts.skip_t3 && db != "" && std.sys.Fs.exists(db)? {
+        let prior: Option<SkillMatrix> = try read_matrix(dest)
+        if normalized == "" && prior.is_none() { ingest_t3(mut matrix, db, now, q)? }
+        else { sync_t3(mut matrix, db, now, q, prior, fnv1a_bytes(normalized))? }
+    }
     if opts.outcomes != "" { save_private(cache, normalized)? }
     save_private(dest, std.json.encode(matrix))?
     matrix
@@ -114,13 +118,44 @@ pub struct ScoreLine {
     pub duration_s: f64,
 }
 
-pub fn scoreboard(matrix: SkillMatrix, policy: Option<PolicyConfig>, json: bool) -> str {
+@derive(std.Json)
+priv struct ActiveScore {
+    role: str,
+    language: str,
+    model: str,
+    quality_score: f64,
+    sample_n: u64,
+    confidence: str,
+    runs: u64,
+    declines: u64,
+}
+
+@derive(std.Json)
+priv struct SyncSummary {
+    outcomes: u64,
+    t3_runs: u64,
+    workers: u64,
+    native_excluded: u64,
+    rows: Vec<ActiveScore>,
+}
+
+priv fn active_scores(matrix: SkillMatrix, policy: Option<PolicyConfig>) -> Vec<ActiveScore> {
+    let rows = Vec.new<ActiveScore>()
+    for r in move score_lines(matrix, policy, true) {
+        rows.push(ActiveScore { role: r.role, language: r.language, model: r.model, quality_score: r.quality_score,
+            sample_n: r.sample_n, confidence: r.confidence, runs: r.runs, declines: r.declines })
+    }
+    rows
+}
+
+priv fn score_lines(matrix: SkillMatrix, policy: Option<PolicyConfig>, compact: bool) -> Vec<ScoreLine> {
     let q = quality_policy(policy)
     let scores = Vec.new<ScoreLine>()
     let observed = Vec.new<str>()
     for r in matrix.rows { observed.push(r.model.clone()) }
     let idx = build_supersession_index(policy, observed)
     for r in matrix.rows {
+        if compact && (r.model == "default" || r.model == "auto" || !is_model_eligible(idx, r.model)) { continue }
         let bucket = if review_role(r.role) { TaskBucket.ReviewAudit }
             else if r.role == "debug" { TaskBucket.OpsDebug }
             else if r.role == "docs" || r.language == "docs" { TaskBucket.DocsLint }
@@ -133,7 +168,7 @@ pub fn scoreboard(matrix: SkillMatrix, policy: Option<PolicyConfig>, json: bool)
         let est = estimate_skill(matrix, r.role, r.language, r.model, tier, q)
         let runs = std.num.max(1u64, r.runs).to_f64()
         scores.push(ScoreLine {
-            by_effort: r.by_effort.clone(),
+            by_effort: if compact { [] } else { r.by_effort.clone() },
             completion_rate: round3(r.completed.to_f64() / runs),
             failure_rate: round3(r.failed.to_f64() / runs),
             cancellation_rate: round3(r.cancelled.to_f64() / runs),
@@ -150,6 +185,11 @@ pub fn scoreboard(matrix: SkillMatrix, policy: Option<PolicyConfig>, json: bool)
         if a.quality_score < b.quality_score { return .Greater }
         std.bytes.cmp(a.model, b.model)
     })
+    scores
+}
+
+pub fn scoreboard(matrix: SkillMatrix, policy: Option<PolicyConfig>, json: bool) -> str {
+    let scores = score_lines(matrix, policy, false)
     if json { return "${std.json.encode(scores)}\n" }
     let result = "ROLE\tLANGUAGE\tMODEL\tQUALITY\tN\tCONFIDENCE\tT3 RUNS\n"
     for r in scores {

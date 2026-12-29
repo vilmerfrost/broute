@@ -1,0 +1,265 @@
+namespace broute
+
+test "release prompt words preserve file evidence and avoid substring collisions" {
+    provide { std.sys.Env.Test, std.sys.Clock.Live } {
+        assert infer_language("go fix the login bug", []) == "general"
+        assert infer_language("plan c", []) == "general"
+        assert infer_language("golang", []) == "go"
+        assert infer_language("edit main.go", []) == "go"
+        assert infer_language("", ["lib.c"]) == "c"
+        for title in ["fix retry loops", "preserve git author metadata", "fix JSON format parser"] {
+            assert classify_task(title, []) is TaskBucket.TightFix
+        }
+        for title in ["devops", "ops incident", "ops"] { assert classify_task(title, []) is TaskBucket.OpsDebug }
+        for title in ["auth", "OAuth", "authentication", "authorisation", "authorization", "authz"] {
+            assert classify_task(title, []) is TaskBucket.MultiFileImpl
+        }
+        for title in ["formatting", "prettier", "formatter", "code format"] {
+            assert classify_task(title, []) is TaskBucket.DocsLint
+        }
+        let vue = pick_model(.None, "fix Vue props binding", [], .None, .None)
+        assert vue.role == "worker" && vue.bucket == "multi_file_impl"
+        for path in ["App.tsx", "Component.JSX"] {
+            let p = pick_model(.None, "update component", [path.clone()], .None, .None)
+            assert p.bucket == "multi_file_impl" && (p.language == "ts" || p.language == "js")
+        }
+    }
+}
+
+test "release provider exhaustion wins immediately but equal and newer snapshots still apply" {
+    let data = std.json.decode<UsageSnapshot>(usage_fixture())?
+    let at = 1700000000000000000i64
+    let r = QuotaReading { source: "provider", pct: 0.0, cooldown: true, at: at + 300000000000i64 }
+    apply_usage(data, "codex-100", "codex", "", at + 360000000000i64, "any", mut r)
+    assert r.source == "provider" && r.cooldown && r.pct == 0.0
+    for t in [at, at - 1] {
+        r.at = t
+        r.source = "provider"
+        apply_usage(data, "codex-100", "codex", "", at + 360000000000i64, "any", mut r)
+        assert r.source == "snapshot" && !r.cooldown && r.pct == 91.0
+    }
+}
+
+test "release live and offline paths share XDG and explicit overrides" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/settings")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/cache")
+        write_fixture("/settings/broute/policy.json", r#"{"usage_snapshot_path":"~/custom.json"}"#)?
+        write_fixture("/settings/broute/catalog.json", r#"["gemini-7-neon"]"#)?
+        assert resolve_usage_snapshot_path("", .None) == "/cache/broute/usage-snapshot.json"
+        let policy = read_opt_policy("")?
+        assert resolve_usage_snapshot_path("", policy) == "/home/custom.json"
+        let .Some(cfg) = policy else { assert false; return }
+        assert cfg.catalog_models.contains("gemini-7-neon")
+        std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "~/env.json")
+        assert resolve_usage_snapshot_path("", policy) == "/home/env.json"
+        assert resolve_usage_snapshot_path("/manual", policy) == "/manual"
+        write_fixture("/home/env.json", usage_fixture())?
+        assert load_usage_snapshot("", policy).accounts.len() == 6
+    }
+}
+
+test "release disabled launchers and shared homes are independent of settings order" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/fixture")
+        for dir in [".claude/projects", ".codex/sessions", ".codex-old/sessions",
+            ".t3/userdata/providers/codex/off/sessions", ".t3/userdata/providers/claudeAgent/old/projects"] {
+            std.sys.Fs.make_dir_all("/fixture/$dir")?
+        }
+        write_fixture("/fixture/.t3/userdata/settings.json", r#"{"providerInstances":{
+            "off":{"driver":"codex","enabled":false},
+            "other":{"driver":"codex","enabled":false,"config":{"homePath":"~/.codex-old/"}},
+            "old":{"driver":"claudeAgent","enabled":false,"config":{"homePath":"~/unused"}},
+            "writer-fenced":{"driver":"claudeAgent","config":{"homePath":"~/.claude/"}},
+            "writer":{"driver":"claudeAgent","config":{"homePath":"~/.claude"}},
+            "alias":{"driver":"claudeAgent","config":{"homePath":"~/.claude"}},
+            "muse":{"driver":"muse"} }}"#)?
+        let fleet = annotate_instance_labels(discover_local_instances(), .None, true)
+        assert fleet.len() == 4
+        let dirs = 0u64
+        for inst in fleet {
+            assert inst.role_tags.contains("worker")
+            if inst.dir != "" {
+                assert inst.id == "writer"
+                dirs = dirs + 1
+            } else if inst.id == "muse" { assert inst.role_tags.contains("root") }
+            else { assert inst.shared_with == "writer" }
+        }
+        assert dirs == 1
+        let quota: Option<QuotaSnapshot> = .Some(QuotaSnapshot { entries: [
+            QuotaEntry { instance_id: "writer", model: "claude-opus-5-6", headroom_pct: 0.0, cooldown_active: true },
+        ] })
+        share_pool_quota(mut quota, fleet, .None)
+        let .Some(snap) = quota else { assert false; return }
+        assert snap.entries.len() == 3
+        for e in snap.entries { assert e.cooldown_active }
+    }
+}
+
+test "release projection survives sixty seconds but expires at the earliest boundary" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join("cache")?
+        let now = std.time.wall_ns()
+        let fleet: Vec<InstanceConfig> = [
+            InstanceConfig { id: "a", provider: "codex", dir: "/logs" },
+            InstanceConfig { id: "b", provider: "codex", dir: "/logs/" },
+        ]
+        for reset in [0i64, now + 120000000000i64] {
+            save_quota_cache_quiet(path, 5, 7, now, [CachedQuotaFile { path: "/logs/a", models: [
+                CachedFileModelStat { model: "gpt-6.3-astra", provider_reset_ns: reset, tokens_5h: 300 },
+            ] }])
+            let .Some(q) = cached_pick_quota(fleet, path) else { assert false; return }
+            assert q.entries.len() == 1 && q.entries[0].tokens_5h == 300
+            let hit = std.json.decode<PickQuotaCache>(std.sys.Fs.read_text("$path.pick")?)?
+            if reset > 0 { assert hit.expires_ns == reset }
+            else { assert hit.expires_ns - hit.created_ns == 1800000000000i64 }
+        }
+    }
+}
+
+priv fn release_report(source: str, at: i64, pct: f64) -> QuotaReport {
+    QuotaReport { version: VERSION, window_hours: 5, weekly_days: 7, generated_at: "", files_scanned: 0,
+        bytes_scanned: 0, elapsed_ms: 0.0, entries: [QuotaEntry { model: "gpt-6.3-astra", instance_id: "a",
+            provider: "codex", quota_source: source.clone(), reading_ns: at, headroom_pct: pct,
+            cooldown_active: pct == 0.0, resets_at: .Some("2027-01-02T00:00:00Z"), resets_in_min: .Some(14) }] }
+}
+
+test "release remote snapshots beat estimates in both orders and respect time, ties and model windows" {
+    provide { std.sys.Clock.Live } {
+        let snap = release_report("snapshot", 10, 40.0)
+        for other in [release_report("estimate", 15, 99.0), release_report("snapshot", 10, 75.0),
+            release_report("snapshot", 9, 0.0), release_report("provider", 9, 0.0)] {
+            let orders: Vec<Vec<QuotaReport>> = [[other.clone(), snap.clone()], [snap.clone(), other.clone()]]
+            for pair in orders {
+                let merged = merge_quota_reports(pair, ["a", "b"])
+                let e = merged.entries[0]
+                assert e.quota_source == "snapshot" && e.headroom_pct == 40.0 && e.reading_ns == 10
+                assert !e.cooldown_active && e.resets_in_min == .Some(14) && e.resets_at.is_some()
+            }
+        }
+        let newer = merge_quota_reports([snap.clone(), release_report("provider", 11, 0.0)], ["a", "b"])
+        assert newer.entries[0].quota_source == "provider" && newer.entries[0].cooldown_active
+        let sibling = release_report("snapshot", 10, 80.0)
+        sibling.entries[0].model = "gpt-6.2-sol"
+        let per = grouped_quota(merge_quota_reports([snap, sibling], ["a", "b"]))
+        assert per.accounts[0].status == "per_model"
+    }
+}
+
+test "release active scores omit synthetic superseded and excluded rows" {
+    let m = SkillMatrix {}
+    for model in ["default", "auto", "gpt-6.1-sol", "gpt-6.2-sol", "claude-fable-test"] {
+        m.rows.push(SkillRow { model: model.clone(), role: "worker", language: "general" })
+    }
+    let rows = active_scores(m, .None)
+    assert rows.len() == 1 && rows[0].model == "gpt-6.2-sol"
+    assert !std.json.encode(rows).contains("by_effort")
+    assert scoreboard(m, .None, true).contains("by_effort")
+}
+
+test "release T3 warm rows match a full scan including pending completions and decay" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let db = tmp.join("runs.sqlite")?
+        let seed = std.sys.command("sqlite3")
+        seed.args = ["-init", "/dev/null", db.clone(), r#"
+CREATE TABLE projection_projects(project_id,workspace_root);
+CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id);
+CREATE TABLE orchestration_v2_projection_runs(thread_id,status,requested_at,completed_at,payload_json);
+CREATE TABLE orchestration_v2_projection_subagents(child_thread_id,origin);
+INSERT INTO orchestration_v2_projection_subagents VALUES (1,'app_owned'),(2,'provider_native');
+INSERT INTO orchestration_v2_projection_runs VALUES
+(1,'running','2026-01-01T00:00:00Z',NULL,'{"model":"gpt-6.3-astra","effort":"high"}'),
+(1,'completed','2026-01-01T00:00:00Z','2026-01-01T00:01:00Z','{"model":"gpt-6.3-astra","effort":"high"}'),
+(2,'failed','2026-01-01T00:00:00Z',NULL,'{"model":"native-helper"}'),
+(1,'completed','2026-01-01T00:00:00Z',NULL,'{}');"#]
+        let _ = std.sys.Process.run(seed)?
+        let q = QualityPolicy { half_life_days: 1.0 }
+        let start = std.time.parse_rfc3339("2026-01-02T00:00:00Z")?.ns
+        let now = start + 86400000000000i64
+        let cold = SkillMatrix {}
+        sync_t3(mut cold, db, start, q, .None, 42)?
+        let .Some(cursor) = cold.t3_cursor else { assert false; return }
+        assert cold.t3_runs == 1 && cursor.max_rowid == 4 && cursor.pending_rowids.len() == 1
+        assert t3_query(cold.t3_cursor).contains("r.rowid > 4 OR r.rowid IN (1)")
+        assert !t3_output(db, cold.t3_cursor)?.contains("gpt")
+        seed.args[3] = r#"UPDATE orchestration_v2_projection_runs SET status='failed' WHERE rowid=1;
+INSERT INTO orchestration_v2_projection_runs VALUES
+(1,'cancelled','2026-01-02T00:00:00Z',NULL,'{"model":"gpt-6.3-astra","effort":"medium"}');"#
+        let _ = std.sys.Process.run(seed)?
+        let warm = SkillMatrix {}
+        sync_t3(mut warm, db, now, q, .Some(cold.clone()), 42)?
+        let full = SkillMatrix {}
+        sync_t3(mut full, db, now, q, .None, 42)?
+        assert warm.t3_runs == 3 && warm.workers == 3 && warm.native_excluded == 1
+        assert warm.rows[0].by_effort == full.rows[0].by_effort
+        assert round3(warm.rows[0].run_mass) == round3(full.rows[0].run_mass)
+        assert round3(warm.rows[0].run_speed) == round3(full.rows[0].run_speed)
+        assert round3(warm.rows[0].run_success) == round3(full.rows[0].run_success)
+        let again = SkillMatrix {}
+        sync_t3(mut again, db, now, q, .Some(warm.clone()), 42)?
+        assert warm == again
+        seed.args[3] = "UPDATE orchestration_v2_projection_runs SET status='completed' WHERE rowid=1;"
+        let _ = std.sys.Process.run(seed)?
+        for which in [0u64, 1u64, 2u64] {
+            let old = warm.clone()
+            if which == 0 {
+                let c = cursor.clone()
+                c.inode = 0
+                old.t3_cursor = .Some(c)
+            }
+            let policy = QualityPolicy { half_life_days: if which == 1 { 14.0 } else { 1.0 } }
+            let rebuilt = SkillMatrix {}
+            sync_t3(mut rebuilt, db, now, policy, .Some(old), if which == 2 { 99 } else { 42 })?
+            assert rebuilt.t3_runs == 3 && rebuilt.rows[0].completed == 2
+        }
+    }
+}
+
+test "release MCP cached picks, live scans, mapped quota, compact pools and invalid inputs" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Env.Test.set("HOME", "/fixture")
+        let cfg = McpConfig { stats_path: "", alerts_dir: "", policy_path: "", instances: [
+            InstanceConfig { id: "writer", provider_instance_id: "writer", provider: "claude", dir: "/logs" },
+            InstanceConfig { id: "writer-fenced", provider_instance_id: "writer-fenced", provider: "claude", dir: "" },
+        ] }
+        let req = r#"{"id":1,"method":"tools/call","params":{"name":"broute_pick","arguments":{"role":"worker"}}}"#
+        let lang = r#"{"id":2,"method":"tools/call","params":{"name":"broute_pick","arguments":{"lang":"vue"}}}"#
+        for line in [req.clone(), lang] {
+            let text = extract_mcp_tool_text(handle_mcp_request(cfg, .None, .None, line) ?? "")?
+            let p = std.json.decode<McpPickPayload>(text)?
+            assert p.provider_instance_id == "writer-fenced" && p.model != ""
+        }
+        let bad = r#"{"id":3,"method":"tools/call","params":{"name":"broute_pick","arguments":{"role":"worker","quota_json":"/bad"}}}"#
+        assert (handle_mcp_request(cfg, .None, .None, bad) ?? "").contains("-32602")
+        write_fixture("/bad", "{")?
+        assert (handle_mcp_request(cfg, .None, .None, bad) ?? "").contains("-32602")
+        let policy = PolicyConfig {}
+        policy.account_pools.insert("writer", "shared")
+        policy.account_pools.insert("peer", "shared")
+        write_fixture("/bad", r#"{"entries":[{"instance_id":"peer","provider":"claude","model":"claude-opus-5-6","headroom_pct":0.0}]}"#)?
+        let mapped = extract_mcp_tool_text(handle_mcp_request(cfg, .None, .Some(policy), bad) ?? "")?
+        assert std.json.decode<McpPickPayload>(mapped)?.model == ""
+        let now = std.time.wall_ns()
+        let recent = ts_ago(now, 60)
+        let log = usage_line("claude-opus-5-6", 300, recent)
+        log.push(usage_line("claude-fable-test", 200, recent))
+        log.push("{\"type\":\"rate_limit\",\"timestamp\":\"$recent\",\"model\":\"claude-fable-test\"}\n")
+        write_fixture("/logs/thread.jsonl", log)?
+        let live = r#"{"id":4,"method":"tools/call","params":{"name":"broute_pick","arguments":{"role":"worker","live_quota":true}}}"#
+        for line in [live, req] {
+            let text = extract_mcp_tool_text(handle_mcp_request(cfg, .None, .None, line) ?? "")?
+            let p = std.json.decode<McpPickPayload>(text)?
+            assert p.model == "" && p.reason.contains("cooldown")
+        }
+        let quota = r#"{"id":5,"method":"tools/call","params":{"name":"broute_quota","arguments":{"compact":true}}}"#
+        let text = extract_mcp_tool_text(handle_mcp_request(cfg, .None, .None, quota) ?? "")?
+        let report = std.json.decode<QuotaReport>(text)?
+        assert report.cache_hits == 1 && report.accounts.len() == 1
+        assert report.accounts[0].models.is_empty() && report.accounts[0].tokens_5h == 500
+    }
+}
