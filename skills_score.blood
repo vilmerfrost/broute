@@ -119,11 +119,14 @@ pub fn review_role(role: str) -> bool {
     role == "security_review" || role == "reviewer" || role == "review" || role == "review_audit" || role == "audit"
 }
 
+// Accept any case, hyphens or spaces so "security-review" cannot lose its review protections.
 pub fn canonical_role(role: str) -> str {
-    if role == "optimize" || role == "optimization" || role == "performance" { return "perf" }
-    if role == "security" { return "security_review" }
-    if role == "review" || role == "review_audit" { return "reviewer" }
-    role.clone()
+    let name = ascii_lower_str(role.trim())
+    let key = name.replace("-", "_").replace(" ", "_")
+    if key == "optimize" || key == "optimization" || key == "optimise" || key == "optimisation" || key == "performance" { return "perf" }
+    if key == "security" || key == "security_review" || key == "security_audit" { return "security_review" }
+    if key == "review" || key == "review_audit" { return "reviewer" }
+    name
 }
 
 pub fn soft_decline(body: str) -> bool {

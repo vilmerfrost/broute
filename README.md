@@ -45,7 +45,7 @@ The MCP tool `broute_pick` accepts `role`, `lang`, `effort` and `session` and pr
 
 ## Track model releases
 
-`--role perf` also accepts `optimize`, `optimization` and `performance`. Tasks about performance, optimizations, benchmarks, profiling, latency, throughput, CPU, RSS, memory, speed or allocations infer `perf`. Explicit roles and review or audit requests take precedence. Within the same availability group, performance work prefers the latest Neon. A bucket rule can supply its own qualifications.
+`--role perf` also accepts `optimize`, `optimization`, `optimise`, `optimisation` and `performance`. Roles ignore case, and `security-review`, `security-audit` and `security` all select `security_review`. Tasks about performance, optimizations, benchmarks, profiling, latency, throughput, CPU, RSS, memory, speed or allocations infer `perf`. Words such as "optimistic", "user profile" and "RSS feed" do not. Explicit roles, review or audit requests and security work take precedence. Within the same availability group, performance work prefers the latest Neon. A bucket rule can supply its own qualifications.
 
 ```sh
 broute pick --role perf --json
@@ -55,7 +55,7 @@ broute models pin gemini-4-neon --policy policy.json
 broute models unpin gemini-4-neon --policy policy.json
 ```
 
-`models list` shows each family, its current ID, policy pins and superseded IDs. It reads the local matrix and quota cache without scanning transcripts. The picker uses the matrix, selected quota rows and usage snapshot. Run `quota --live` to refresh the snapshot. No rebuild or policy edit is needed when a provider reports a higher version. Versions compare numerically by major, minor and patch. Both `gemini-4.1-neon` and `gemini-4-1-neon` mean 4.1.0. The returned ID keeps the provider's spelling.
+`models list` shows each family, its current ID, policy pins and superseded IDs. It reads the local matrix and quota cache without scanning transcripts. The picker uses the matrix, selected quota rows and usage snapshot. Run `quota --live` to refresh the snapshot. No rebuild or policy edit is needed when a provider reports a higher version. Versions compare numerically by major, minor and patch. Both `gemini-4.1-neon` and `gemini-4-1-neon` mean 4.1.0. The returned ID keeps the provider's spelling. When one version has several IDs, `:latest` prefers the plain ID, then the `-high` variant, then the last one observed. Dates (`-20270301` or `-2027-01-15`) and context tags (`[1m]`) do not affect the version. An excluded release never supersedes an older visible one.
 
 Use `<family>:latest` in `rules[].qualified_models`, `fallback_order` or `pinned_models`. Built-in families include `gemini-neon`, `claude-opus`, `claude-sonnet`, `claude-haiku`, `gpt-astra`, `gpt-sol` and `muse-ember`. A concrete pin keeps that ID eligible alongside the new release. An alias pin moves with the family. Exact qualifications and fallback IDs retain their existing protection.
 
@@ -70,7 +70,7 @@ Use `<family>:latest` in `rules[].qualified_models`, `fallback_order` or `pinned
 
 JSON and TOML policies accept `latest_models` and `catalog_models` arrays. The optional `~/.config/broute/catalog.json` accepts an array of IDs or an object with those keys, `models` or `available_models`. A `providers` object or array can also hold provider-specific lists. Schema 1 usage snapshots accept model lists at the top level and on accounts, plus individual model windows. Lists can contain strings or objects with an `id`.
 
-`models add` updates `latest_models`. `pin` and `unpin` update `pinned_models`. These commands write JSON atomically at mode `0600`, preserve unrelated fields and skip unchanged writes. The default destination is `~/.config/broute/policy.json`. If only a TOML policy exists, choose a JSON destination explicitly with `--policy`.
+`models add` updates `latest_models`. `pin` and `unpin` update `pinned_models`. These commands write JSON atomically at mode `0600`, preserve unrelated fields and skip unchanged writes. They lock the policy directory during an edit, so concurrent commands cannot lose changes, and they update the target of a symlinked policy. The default destination is `~/.config/broute/policy.json`. If only a TOML policy exists, choose a JSON destination explicitly with `--policy`.
 
 ## Refresh the skill matrix
 

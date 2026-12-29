@@ -12,8 +12,16 @@ pub struct ModelFamilyVer {
     pub patch: u64,
 }
 
+priv struct FamilyBest {
+    model: str,
+    ver: ModelFamilyVer,
+    hidden: bool,
+}
+
 pub struct SupersessionIndex {
     pub latest: Map<str, str> = Map.new<str, str>(),
+    // Parsed versions behind `latest`, so lookups never parse the newest ID again.
+    priv best: Map<str, FamilyBest> = Map.new<str, FamilyBest>(),
     pub superseded_by: Map<str, str>,
     pub excluded_models: Vec<str> = ["claude-fable-*"],
     pub allowed_models: Set<str>,
@@ -78,39 +86,45 @@ priv fn is_date_stamp(s: str) -> bool {
     v >= 20200101u64 && v <= 20991231u64
 }
 
-// Strip effort/reasoning suffixes (e.g. "gemini-4-neon-high" -> "gemini-4-neon")
-// and optional 8-digit release date stamps (e.g. "claude-opus-5-5-20260501" -> "claude-opus-5-5").
+priv fn effort_name(s: str) -> bool {
+    s == "xhigh" || s == "high" || s == "medium" || s == "low" || s == "minimal" || s == "max" || s == "ultra" || s == "thinking"
+}
+
+// Match a trailing "-YYYY-MM-DD" and return where it starts.
+priv fn iso_date_at(name: str, end: u64) -> Option<u64> {
+    if end < 12 || name.byte(end - 11) != 45u8 || name.byte(end - 6) != 45u8 || name.byte(end - 3) != 45u8 { return .None }
+    let digits = "${name[end - 10..end - 6]}${name[end - 5..end - 3]}${name[end - 2..end]}"
+    if !is_date_stamp(digits) { return .None }
+    let month = digits[4..6]
+    let day = digits[6..8]
+    if month < "01" || month > "12" || day < "01" || day > "31" { return .None }
+    .Some(end - 11)
+}
+
+// Strip effort suffixes ("gemini-4-neon-high"), release dates ("claude-opus-5-5-20260501"
+// or "gpt-6.4-sol-2027-01-15") and context tags ("claude-opus-5-7[1m]"). Use the result
+// to compare names. Never send it to a provider in place of the reported ID.
 pub fn base_model_name(model: str) -> str {
     let low = ascii_lower_str(model.trim())
-    let parts = low.split("-")
-    let end: u64 = parts.len()
-    while end > 1u64 {
-        let last = parts[end - 1u64]
-        if last == "xhigh"
-            || last == "high"
-            || last == "medium"
-            || last == "low"
-            || last == "minimal"
-            || last == "max"
-            || last == "ultra"
-            || last == "thinking"
-            || is_date_stamp(last)
-        {
-            end = end - 1u64
-        } else {
-            break
+    let end = low.len()
+    if low.ends_with("]") {
+        let open = low.find("[") ?? 0u64
+        if open > 0 { end = open }
+    }
+    while end > 0 {
+        if iso_date_at(low, end) is .Some(at) {
+            end = at
+            continue
         }
+        let cut = end
+        while cut > 0 && low.byte(cut - 1) != 45u8 { cut = cut - 1 }
+        if cut < 2 { break }
+        let last = low[cut..end]
+        if !effort_name(last) && !is_date_stamp(last) { break }
+        end = cut - 1
     }
-    if end == parts.len() {
-        return low
-    }
-    let kept: Vec<str> = Vec.new<str>()
-    let i: u64 = 0u64
-    while i < end {
-        kept.push(parts[i].clone())
-        i = i + 1u64
-    }
-    std.text.join(kept, "-")
+    if end == low.len() { return low }
+    low[0..end].clone()
 }
 
 // Extract normalized family key + (major, minor, patch) version.
@@ -123,8 +137,11 @@ pub fn base_model_name(model: str) -> str {
 //   "gemini-4-neon"     -> family="gemini-neon",   ver=(4, 0, 0)
 //   "muse-ember-1.1"    -> family="muse-ember",    ver=(1, 1, 0)
 pub fn parse_model_family_version(model: str) -> ModelFamilyVer {
+    parse_base_version(base_model_name(model))
+}
+
+priv fn parse_base_version(base: str) -> ModelFamilyVer {
     let invalid = ModelFamilyVer { valid: false, family: "", major: 0, minor: 0, patch: 0 }
-    let base = base_model_name(model)
     let parts = base.split("-")
     let family = Vec.new<str>()
     let version = Vec.new<u64>()
@@ -162,6 +179,21 @@ priv fn ver_gt(a: ModelFamilyVer, b: ModelFamilyVer) -> bool {
     if a.major != b.major { return a.major > b.major }
     if a.minor != b.minor { return a.minor > b.minor }
     a.patch > b.patch
+}
+
+// A provider can list one release under several IDs. For the same version, prefer the
+// plain lower-case ID over a display spelling, then high effort over the other variants.
+// A release date is part of the plain ID.
+priv fn spelling_rank(model: str) -> u64 {
+    let low = ascii_lower_str(model.trim())
+    if !low.ends_with("]") {
+        let cut = low.len()
+        while cut > 0 && low.byte(cut - 1) != 45u8 { cut = cut - 1 }
+        let last = low[cut..low.len()]
+        if !effort_name(last) { return if low == model { 3 } else { 2 } }
+        if last == "high" { return 1 }
+    }
+    0
 }
 
 pub fn latest_in_family(idx: SupersessionIndex, family: str) -> str {
@@ -209,8 +241,8 @@ pub fn build_supersession_index(
 ) -> SupersessionIndex {
     let idx = empty_supersession_index()
     let models = Set.new<str>()
-    // Resolve equal numeric versions in favor of the last observation, then
-    // policy, then built-ins. Retain the wire spelling, including dates.
+    // Resolve equal numeric versions in favor of the plain wire spelling, then the
+    // last observation, then policy, then built-ins. Never rewrite the chosen ID.
     let i = extra_models.len()
     while i > 0 {
         i = i - 1
@@ -237,24 +269,33 @@ pub fn build_supersession_index(
     }
     for name in default_latest_catalog() { models.insert(name.clone()) }
 
-    let versions = Map.new<str, ModelFamilyVer>()
-    let best = Map.new<str, ModelFamilyVer>()
+    let versions = Vec.new<(str, str, ModelFamilyVer)>()
     for model in models.items_view() {
-        if idx.superseded_by.contains(base_model_name(model)) { continue }
-        let v = parse_model_family_version(model)
+        let base = base_model_name(model)
+        if idx.superseded_by.contains(base) { continue }
+        let v = parse_base_version(base)
         if !v.valid { continue }
-        let promote = match best.lookup(v.family) {
-            .Some(prev) => ver_gt(v, prev),
+        let hidden = model_excluded(idx.excluded_models, model)
+        let promote = match idx.best.get_view(v.family) {
+            .Some(top) => if top.hidden != hidden { top.hidden } else if ver_gt(v, top.ver) { true }
+                else { !ver_gt(top.ver, v) && spelling_rank(model) > spelling_rank(top.model) },
             .None => true,
         }
         if promote {
-            idx.latest.insert(v.family.clone(), model.clone())
-            best.insert(v.family.clone(), v.clone())
+            idx.best.insert(v.family.clone(), FamilyBest { model: model.clone(), ver: v.clone(), hidden: hidden })
         }
-        versions.insert(model.clone(), v)
+        versions.push((model.clone(), base, v))
     }
+    idx.best.for_each(|family: str, top: FamilyBest| { idx.latest.insert(family.clone(), top.model.clone()) })
 
     if policy is .Some(p) {
+        // A deprecation can name an alias. Report the ID it stands for.
+        for dep in p.deprecated {
+            if !dep.superseded_by.trim().ends_with(":latest") { continue }
+            let target = resolve_model(idx, dep.superseded_by)
+            let model = base_model_name(dep.model)
+            if model != "" { idx.superseded_by.insert(model, if target == "" { "deprecated" } else { target }) }
+        }
         protect_models(mut idx, p.pinned_models, true)
         protect_models(mut idx, p.fallback_order, true)
         protect_models(mut idx, p.allowed_models, false)
@@ -267,11 +308,12 @@ pub fn build_supersession_index(
         }
     }
     if !idx.no_supersede {
-        versions.for_each(|model: str, v: ModelFamilyVer| {
-            if !idx.pinned_models.contains(base_model_name(model)) && best.lookup(v.family) is .Some(top) && ver_gt(top, v) {
-                idx.superseded_by.insert(model.clone(), idx.latest.lookup(v.family) ?? "")
+        for (model, base, v) in versions {
+            if idx.pinned_models.contains(base) { continue }
+            if idx.best.get_view(v.family) is .Some(top) {
+                if ver_gt(top.ver, v) { idx.superseded_by.insert(model.clone(), top.model.clone()) }
             }
-        })
+        }
     }
     idx
 }
@@ -293,19 +335,16 @@ pub fn superseded_by_of(idx: SupersessionIndex, model: str) -> Option<str> {
     if idx.no_supersede {
         return .None
     }
-    // A later lookup may name a model absent from the initial inputs.
-    let fv = parse_model_family_version(model)
-    if fv.valid {
-        if idx.latest.lookup(fv.family) is .Some(best) {
-            if ver_gt(parse_model_family_version(best), fv) { return .Some(best) }
-            return .None
-        }
-        for cm in default_latest_catalog() {
-            let cfv = parse_model_family_version(cm)
-            if cfv.valid && cfv.family == fv.family && ver_gt(cfv, fv) {
-                return .Some(cm.clone())
-            }
-        }
+    // A later lookup may name a model absent from the initial inputs. The index holds
+    // every built-in family unless a policy deprecated it.
+    let fv = parse_base_version(base)
+    if !fv.valid { return .None }
+    if idx.best.get_view(fv.family) is .Some(top) {
+        return if ver_gt(top.ver, fv) { .Some(top.model.clone()) } else { .None }
+    }
+    for cm in default_latest_catalog() {
+        let cfv = parse_model_family_version(cm)
+        if cfv.family == fv.family && ver_gt(cfv, fv) { return .Some(cm.clone()) }
     }
     .None
 }

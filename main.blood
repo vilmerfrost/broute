@@ -23,7 +23,7 @@ pick        --task TEXT | --role ROLE | --lang LANG
             [--effort LEVEL] [--files A,B] [--tag TAG] [--session PATH] [--stats PATH]
             [--verbose|--candidates] [--matrix PATH] [--outcomes PATH] [--no-auto-learn]
             [--quota-json PATH|--live-quota] [--no-quota-cache]
-            perf aliases: optimize, optimization, performance
+            perf aliases: optimize, optimise, optimization, performance (roles ignore case)
 models      list [--usage-snapshot PATH] | add MODEL | pin MODEL | unpin MODEL
             [--policy PATH] [--json]  Example: broute models add gemini-5-neon
 quota       [--live] [--out PATH] [--cache PATH|--no-cache] [--window-hours 5]
@@ -616,6 +616,7 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std
         // route_fleet still applies the full policy to candidates and fallbacks.
         let scan_policy = policy_opt.clone() ?? PolicyConfig {}
         scan_policy.excluded_models.clear()
+        scan_policy.no_supersede = true
         let qrep = scan_quota(
             insts,
             window_hours,
@@ -818,6 +819,7 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, st
         }
         let scan_policy = policy_opt.clone() ?? PolicyConfig {}
         scan_policy.excluded_models.clear()
+        scan_policy.no_supersede = true
         let local = scan_quota(
             insts,
             window_hours,

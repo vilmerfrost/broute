@@ -159,3 +159,33 @@ test "cli_telemetry_broute" {
         }
     }
 }
+
+test "cli_models_concurrent_and_symlinked_edits_lose_nothing" {
+    provide { std.sys.Host } {
+        if std.sys.Fs.exists("./broute")? {
+            let tmp = std.r#test.TempDir.with_prefix("broute-models-race")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let target = tmp.join("shared.json")?
+            let link = tmp.join("policy.json")?
+            let original = r#"{"quota_endpoints":[{"id":"fixture","provider":"custom"}],"account_pools":{"a":"b"},"usage_snapshot_path":"none.json","rules":[{"bucket":"tight_fix","qualified_models":["gpt-sol:latest"]}],"fallback_order":["gpt-sol:latest"],"pinned_models":["gpt-6.1-sol"],"custom":{"n":1.50}}"#
+            write_fixture(target, original)?
+            std.sys.Fs.symlink("shared.json", link)?
+            let script = "for i in 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do ./broute models add gemini-$$i-neon --policy \"$$1\" >/dev/null || exit 1 & done; wait"
+            let done = std.sys.Process.run_status(std.sys.Command {
+                program: "/bin/sh", args: ["-c", script, "sh", link.clone()], cwd: "",
+                env: .Some(["PATH=${std.sys.Env.var("PATH") ?? ""}", "HOME=${tmp.path()}", "BLOODTOOLS_TELEMETRY=0"]),
+                stdout: .Capture, stderr: .Capture, timeout_ns: 20000000000u64,
+            })?
+            assert cli_code(done) == 0u8
+            assert std.sys.Fs.read_link(link)? == "shared.json"
+            let saved = std.sys.Fs.read_text(target)?
+            let config = std.json.decode<PolicyConfig>(saved)?
+            assert config.latest_models.len() == 16
+            assert saved.contains(r#""custom":{"n":1.50}"#) && config.account_pools.lookup("a") == .Some("b")
+            assert config.usage_snapshot_path == "none.json" && config.quota_endpoints[0].id == "fixture"
+            assert config.rules[0].qualified_models[0] == "gpt-sol:latest"
+            assert config.fallback_order[0] == "gpt-sol:latest" && config.pinned_models[0] == "gpt-6.1-sol"
+            assert (std.sys.Fs.stat(target)?.mode & 0o777u16) == 0o600u16
+        }
+    }
+}

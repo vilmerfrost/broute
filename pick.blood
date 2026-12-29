@@ -354,15 +354,16 @@ pub fn route_fleet(
     }
 
     let q = quality_policy(policy)
+    let asked = canonical_role(request.role)
     let bucket = classify_task(task, files)
     let lang = skill_language(if request.language == "" { infer_language(task, files) } else { request.language.clone() })
     if bucket is TaskBucket.TightFix {
-        if lang == "docs" || request.role == "docs" { bucket = TaskBucket.DocsLint }
+        if lang == "docs" || asked == "docs" { bucket = TaskBucket.DocsLint }
         else if lang == "blood" { bucket = TaskBucket.BloodPkg }
         else if lang == "ui" || lang == "vue" || lang == "tsx" || lang == "greenfield"
             || bytes_contains_ci(" $task ", " ui ") { bucket = TaskBucket.MultiFileImpl }
     }
-    let role = if request.role == "" { infer_role(task, bucket) } else { canonical_role(request.role) }
+    let role = if asked == "" { infer_role(task, bucket) } else { asked }
     if review_role(role) { bucket = TaskBucket.ReviewAudit }
     let protected_review = restricted_review(role, task, lang, q)
     let effort = choose_effort(role, task, request.effort, q)
@@ -394,7 +395,7 @@ pub fn route_fleet(
     let sup_seen: Set<str> = Set.new<str>()
     let superseded_filtered: Vec<str> = Vec.new<str>()
     for km in all_known {
-        if is_model_superseded(sup_idx, km) && sup_seen.insert(km.clone()) {
+        if sup_seen.insert(km.clone()) && is_model_superseded(sup_idx, km) {
             superseded_filtered.push(km.clone())
         }
     }

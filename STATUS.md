@@ -8,6 +8,9 @@
 - Performance tasks and `--role perf` prefer the latest Gemini Neon. Security review, root and master also follow family releases.
 - Model discovery combines JSON or TOML policy, optional local catalog, usage snapshots, quota and learned IDs. Dotted and hyphenated versions compare numerically and keep their original spelling.
 - `models list` reports family aliases, pins and superseded models. `models add`, `pin` and `unpin` edit JSON policies atomically. Tests cover new provider releases across transcripts, outcomes, quota, routing and the release CLI.
+- Audit fixes: `:latest` no longer returns an effort variant when the plain ID exists, and recognizes ISO dates and `[1m]` tags. An excluded release no longer hides its predecessor. Deprecation aliases resolve to a concrete ID. Versioned model windows apply only to that version.
+- Role names ignore case and hyphens. "Optimistic", "user profile", "RSS feed" and security tasks no longer infer `perf`.
+- Concurrent `models` edits cannot lose changes, and symlinked policies stay symlinks. `models list` scans cached names instead of decoding the quota cache. The picker checks each distinct model once.
 
 ## 1.5.0
 

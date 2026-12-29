@@ -175,6 +175,18 @@ pub struct QuotaReading {
     pub limited: bool = false,
 }
 
+// A window can name a release or only a tier such as "opus". Compare versions when both
+// names share a family, so a claude-opus-6 limit never blocks claude-opus-6-1.
+priv fn window_applies(name: str, model: str) -> bool {
+    if name == "" { return false }
+    let limit = parse_model_family_version(name)
+    if limit.valid {
+        let v = parse_model_family_version(model)
+        if v.family == limit.family { return !ver_gt(v, limit) && !ver_gt(limit, v) }
+    }
+    bytes_contains_ci(model, ascii_lower_str(name))
+}
+
 pub fn apply_usage(data: UsageSnapshot, id: str, provider: str, mapped: str,
     now: i64, model: str, mut reading: QuotaReading) {
     if data.schema != 1u64 { return }
@@ -193,7 +205,7 @@ pub fn apply_usage(data: UsageSnapshot, id: str, provider: str, mapped: str,
     for w in a.windows {
         if w.kind == "model" {
             let .Some(name) = w.model else { continue }
-            if name == "" || !bytes_contains_ci(model, ascii_lower_str(name)) { continue }
+            if !window_applies(name, model) { continue }
         } else if w.kind != "session" && w.kind != "week" { continue }
         let .Some(used) = w.used_percent else { continue }
         let expires: Option<i64> = if w.resets_at is .Some(s) {

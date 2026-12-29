@@ -23,15 +23,37 @@ pub fn infer_language(task: str, files: Vec<str>) -> str {
     "general"
 }
 
+// Match whole words so "perform", "optimistic" and "user profile" keep their own routes.
+priv fn perf_task(task: str) -> bool {
+    let raw: [u8] = task
+    let buf = std.bytes.Bytes.with_capacity(raw.len() + 2)
+    buf.push_byte(32u8)
+    for b in raw {
+        let upper = b >= 65u8 && b <= 90u8
+        let word = upper || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+        buf.push_byte(if upper { b + 32u8 } else if word { b } else { 32u8 })
+    }
+    buf.push_byte(32u8)
+    let words = bytes_to_str(buf)
+    // Security work keeps its usual route even when its target is a benchmark.
+    for term in ["security", "vulnerab", "pentest", "penetration test"] { if words.contains(term) { return false } }
+    for term in ["performance", "optimiz", "optimise", "optimisa", "optimising", "benchmark", "profiling", "profiler", "profiled",
+        "latency", "throughput", "memory", "speed", "alloc", " perf ", " cpu ", " cpus "] {
+        if words.contains(term) { return true }
+    }
+    if words.contains(" rss ") && !words.contains(" feed") && !words.contains(" rss reader") { return true }
+    if !words.contains(" profile ") { return false }
+    for noun in ["user profile", "account profile", "profile page", "profile picture", "profile photo",
+        "profile settings", "profile screen", "profile form"] {
+        if words.contains(noun) { return false }
+    }
+    true
+}
+
 pub fn infer_role(task: str, bucket: TaskBucket) -> str {
     if bytes_contains_ci(task, "audit") { return "audit" }
     if bucket is TaskBucket.ReviewAudit || bytes_contains_ci(task, "review") { return "reviewer" }
-    // Match standalone perf without turning "perform a migration" into tuning work.
-    let words = ascii_lower_str(" $task ").replace("-", " ").replace(":", " ").replace(",", " ").replace(".", " ")
-    if words.contains(" perf ") { return "perf" }
-    for term in ["performance", "optimi", "benchmark", "profil", "latency", "throughput", "cpu", "rss", "memory", "speed", "alloc"] {
-        if bytes_contains_ci(task, term) { return "perf" }
-    }
+    if perf_task(task) { return "perf" }
     if bytes_contains_ci(task, "parent") || bytes_contains_ci(task, "orchestrate") { return "parent" }
     if bucket is TaskBucket.OpsDebug || bytes_contains_ci(task, "debug") { return "debug" }
     if bucket is TaskBucket.DocsLint { return "docs" }

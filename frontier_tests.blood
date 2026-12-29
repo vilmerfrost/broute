@@ -1,0 +1,193 @@
+namespace broute
+
+// Regressions for provider ID spelling, exclusions, role aliases and quota windows.
+
+priv fn latest_of(names: Vec<str>, family: str) -> str {
+    latest_in_family(build_supersession_index(.None, names), family)
+}
+
+test "latest prefers the plain wire ID over effort display and context variants" {
+    let cases: Vec<(Vec<str>, str, str)> = [
+        (["gemini-4.1-neon", "gemini-4.1-neon-low"], "gemini-neon", "gemini-4.1-neon"),
+        (["gemini-4.1-neon-low", "gemini-4.1-neon"], "gemini-neon", "gemini-4.1-neon"),
+        (["gemini-4.1-neon-high", "gemini-4.1-neon-minimal"], "gemini-neon", "gemini-4.1-neon-high"),
+        (["gemini-4.1-neon-high"], "gemini-neon", "gemini-4.1-neon-high"),
+        (["gemini-4-neon-low"], "gemini-neon", "gemini-4-neon"),
+        (["gemini-4.1-neon", "Gemini-4.1-Neon"], "gemini-neon", "gemini-4.1-neon"),
+        (["gemini-4.1-neon", "gemini-4-1-neon"], "gemini-neon", "gemini-4-1-neon"),
+        (["gemini-4-1-neon", "gemini-4.1-neon"], "gemini-neon", "gemini-4.1-neon"),
+        (["claude-opus-5-7", "claude-opus-6", "claude-opus-5.7"], "claude-opus", "claude-opus-6"),
+        (["claude-opus-5-7-20270301"], "claude-opus", "claude-opus-5-7-20270301"),
+        (["claude-opus-5-7[1m]"], "claude-opus", "claude-opus-5-7[1m]"),
+        (["claude-opus-5-7", "claude-opus-5-7[1m]"], "claude-opus", "claude-opus-5-7"),
+        (["gpt-6.4-sol-2027-01-15"], "gpt-sol", "gpt-6.4-sol-2027-01-15"),
+        (["gpt-6.4-astra", "gpt-6.3.1-astra"], "gpt-astra", "gpt-6.4-astra"),
+        (["gpt-6.3.1-astra"], "gpt-astra", "gpt-6.3.1-astra"),
+        (["muse-ember-1.10", "muse-ember-1.9"], "muse-ember", "muse-ember-1.10"),
+    ]
+    for (names, family, want) in cases {
+        let got = latest_of(names, family)
+        assert got == want
+    }
+}
+
+test "base names strip dates efforts and context tags only" {
+    let cases: Vec<(str, str)> = [
+        ("gpt-6.4-sol-2027-01-15", "gpt-6.4-sol"), ("GPT-6.4-Sol-2027-01-15-high", "gpt-6.4-sol"),
+        ("claude-opus-5-7-20270301", "claude-opus-5-7"), ("claude-opus-5-7[1m]", "claude-opus-5-7"),
+        ("claude-opus-5-7-thinking", "claude-opus-5-7"), ("gpt-6.4-sol-2027-13-15", "gpt-6.4-sol-2027-13-15"),
+        ("claude-opus-6-0", "claude-opus-6-0"), ("high", "high"), ("-high", "-high"), ("", ""), ("[1m]", "[1m]"),
+        ("x-2027-01-15", "x"), ("2027-01-15", "2027-01-15"),
+    ]
+    for (name, want) in cases {
+        assert base_model_name(name) == want
+    }
+    let idx = build_supersession_index(.None, ["claude-opus-5-5[1m]", "gpt-6.1-sol-2026-05-01"])
+    assert superseded_by_of(idx, "claude-opus-5-5[1m]") == .Some("claude-opus-5-6")
+    assert superseded_by_of(idx, "gpt-6.1-sol-2026-05-01") == .Some("gpt-6.2-sol")
+}
+
+test "a pinned sol survives two newer releases without protecting the middle one" {
+    let p = PolicyConfig { pinned_models: ["gpt-6.1-sol"] }
+    let idx = build_supersession_index(.Some(p), ["gpt-6.2-sol", "gpt-6.3-sol"])
+    assert is_model_eligible(idx, "gpt-6.1-sol") && is_model_eligible(idx, "gpt-6.3-sol")
+    assert superseded_by_of(idx, "gpt-6.2-sol") == .Some("gpt-6.3-sol")
+    assert latest_in_family(idx, "gpt-sol") == "gpt-6.3-sol"
+}
+
+test "an excluded release does not hide its predecessor" {
+    provide { std.sys.Env.Test, std.sys.Clock.Live } {
+        let p = PolicyConfig { excluded_models: ["gemini-5-neon"] }
+        let idx = build_supersession_index(.Some(p.clone()), ["gemini-5-neon"])
+        assert resolve_model(idx, "gemini-neon:latest") == "gemini-4-neon"
+        assert is_model_eligible(idx, "gemini-4-neon") && !is_model_eligible(idx, "gemini-5-neon")
+        let pick = route_fleet(.None, "", [], .None, .Some(p), [], "", SkillMatrix {},
+            RouteRequest { role: "perf", usage: frontier_usage() })
+        assert pick.model == "gemini-4-neon" && !pick.fallbacks.contains("gemini-5-neon")
+        // A family with no visible release keeps its own order.
+        let fable = build_supersession_index(.None, ["claude-fable-5-1", "claude-fable-5-2"])
+        assert latest_in_family(fable, "claude-fable") == "claude-fable-5-2"
+        assert superseded_by_of(fable, "claude-fable-5-1") == .Some("claude-fable-5-2")
+    }
+}
+
+test "deprecation aliases resolve to a concrete replacement" {
+    let p = PolicyConfig { latest_models: ["gemini-5-neon"], deprecated: [
+        DeprecatedRule { model: "gemini-4-neon", superseded_by: "gemini-neon:latest" },
+        DeprecatedRule { model: "gpt-6.1-sol", superseded_by: "nothing:latest" },
+    ] }
+    let idx = build_supersession_index(.Some(p), [])
+    assert superseded_by_of(idx, "gemini-4-neon") == .Some("gemini-5-neon")
+    assert superseded_by_of(idx, "gpt-6.1-sol") == .Some("deprecated")
+}
+
+test "perf inference ignores lookalike words and security work" {
+    let perf: Vec<str> = ["optimize CPU and peak RSS", "reduce peak_rss", "optimise the hot path", "cpu-bound loop",
+        "profile the parser", "profiling run", "Perf: tune startup", "reduce RSS"]
+    for task in perf { assert infer_role(task, TaskBucket.TightFix) == "perf" }
+    let other: Vec<str> = ["fix the user profile page", "optimistic UI updates", "fix optimistic locking", "fix RSS feed parser",
+        "perform a migration", "add profile picture upload", "vulnerability scan of the benchmark tool",
+        "penetration test of the benchmark tool", "harden security of the profiler"]
+    for task in other {
+        assert infer_role(task, TaskBucket.TightFix) == "worker"
+    }
+    assert infer_role("security audit of a benchmark tool", TaskBucket.TightFix) == "audit"
+    assert infer_role("security review of the CPU profiler", TaskBucket.TightFix) == "reviewer"
+}
+
+test "role spelling cannot drop review protection or the perf route" {
+    provide { std.sys.Env.Test, std.sys.Clock.Live } {
+        for role in ["security_review", "security-review", "Security Review", "SECURITY", "security-audit"] {
+            let pick = cold_pick(role, "", "optimize the benchmark CPU")
+            assert pick.role == "security_review" && pick.bucket == "review_audit"
+            assert pick.model == "claude-opus-5-6" && pick.recommended_effort == "xhigh"
+        }
+        for role in ["audit", "Audit"] {
+            let pick = cold_pick(role, "", "security audit of a benchmark tool")
+            assert pick.role == "audit" && pick.model == "claude-opus-5-6" && pick.recommended_effort == "xhigh"
+        }
+        for role in ["Perf", " PERF ", "optimise", "Optimisation"] {
+            let pick = cold_pick(role, "", "")
+            assert pick.role == "perf" && pick.model == "gemini-4-neon"
+        }
+        assert canonical_role("lane-parent") == "lane-parent" && canonical_role(" ") == ""
+    }
+}
+
+test "perf follows availability groups when antigravity is unknown or exhausted" {
+    provide { std.sys.Env.Test, std.sys.Clock.Live } {
+        let at = format_ns_rfc3339(std.time.wall_ns())
+        let fleet: Vec<InstanceConfig> = [
+            InstanceConfig { id: "ag", provider: "antigravity", dir: "" },
+            InstanceConfig { id: "cx", provider: "codex", dir: "" },
+        ]
+        for state in ["ok", "unknown", "exhausted"] {
+            let accounts: Vec<UsageAccount> = [UsageAccount { id: "cx", provider: "codex", status: "ok",
+                windows: [UsageWindow { kind: "session", used_percent: .Some(20.0) }] }]
+            if state != "unknown" {
+                accounts.push(UsageAccount { id: "ag", provider: "antigravity", status: "ok", windows: [
+                    UsageWindow { kind: "session", used_percent: .Some(if state == "ok" { 90.0 } else { 100.0 }) }] })
+            }
+            let usage = UsageSnapshot { schema: 1, collected_at: .Some(at.clone()), accounts: accounts }
+            let pick = route_fleet(.None, "", [], .None, .None, fleet, "", SkillMatrix {},
+                RouteRequest { role: "perf", usage: usage })
+            assert pick.model == (if state == "ok" { "gemini-4-neon" } else { "gpt-6.3-astra" })
+            assert pick.unknown_fallbacks.contains("gemini-4-neon") == (state == "unknown")
+            assert pick.fallbacks.contains("gemini-4-neon") == (state == "unknown")
+        }
+    }
+}
+
+test "a model window limits its own release and every model of a bare tier" {
+    let same: Vec<(str, str)> = [("claude-opus-6", "claude-opus-6-0"), ("gemini-4.1-neon-high", "gemini-4.1-neon"),
+        ("gemini-4-1-neon", "gemini-4.1-neon"), ("opus", "claude-opus-6-1"), ("Opus", "claude-opus-6-1"), ("gpt-6", "gpt-6.3-astra")]
+    for (window, model) in same { assert window_applies(window, model) }
+    let different: Vec<(str, str)> = [("claude-opus-6", "claude-opus-6-1"), ("muse-ember-1.1", "muse-ember-1.10"),
+        ("gemini-4-neon", "gemini-4.1-neon"), ("sonnet", "claude-opus-6"), ("", "claude-opus-6")]
+    for (window, model) in different { assert !window_applies(window, model) }
+}
+
+test "cached names match a full decode for current and legacy schemas" {
+    provide { std.sys.MemFs } {
+        let names: Vec<str> = ["gemini-4.1-neon", "claude-opus-5-7", "gemini-4.1-neon-high", "odd\"model\":\"gpt-9-sol"]
+        let files = Vec.new<CachedQuotaFile>()
+        for name in names {
+            files.push(CachedQuotaFile { path: "/x/\"model\":\"gpt-8-sol\"/$name", primary_model: "gpt-7-sol",
+                models: [CachedFileModelStat { model: name.clone() }] })
+        }
+        for schema in [1u64, 4u64, 5u64] {
+            write_fixture("/cache.json", std.json.encode(QuotaCacheDisk { schema_version: schema, files: files.clone() }))?
+            let found = cached_quota_names("/cache.json")
+            if schema == 5u64 { assert found.is_empty() } else {
+                assert found.contains("gemini-4.1-neon") && found.contains("claude-opus-5-7")
+                for bad in ["gpt-7-sol", "gpt-8-sol", "gpt-9-sol"] { assert !found.contains(bad) }
+            }
+        }
+        write_fixture("/cache.json", "{\"schema_version\":4,\"window")?
+        assert cached_quota_names("/cache.json").is_empty() && cached_quota_names("/missing").is_empty()
+    }
+}
+
+test "quota and live picks keep the visible predecessor of an excluded release" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/fixture")
+        let at = ts_ago(std.time.wall_ns(), 60)
+        for id in ["gemini-4-neon", "gemini-5-neon"] {
+            write_fixture("/ag/$id/transcript.jsonl", "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"$at\",\"model\":\"$id\",\"input_tokens\":100,\"output_tokens\":20,\"tool_calls\":[]}\n")?
+        }
+        for exclude in [false, true] {
+            let args: Vec<str> = ["quota", "--json", "--no-cache", "--instance", "ag:antigravity:/ag"]
+            let pick: Vec<str> = ["pick", "--json", "--role", "perf", "--live-quota", "--no-auto-learn", "--instance", "ag:antigravity:/ag"]
+            if exclude { for flag in ["--exclude-model", "gemini-5-neon"] { args.push(flag.clone()); pick.push(flag.clone()) } }
+            let want = if exclude { "gemini-4-neon" } else { "gemini-5-neon" }
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(args) == 0
+            let report = decode_quota_report(std.sys.Stdio.Capture.stdout_text()?)?
+            assert report.entries.len() == 1 && report.entries[0].model == want
+            assert report.superseded_filtered.contains("gemini-4-neon") != exclude
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(pick) == 0
+            assert std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?.model == want
+        }
+    }
+}

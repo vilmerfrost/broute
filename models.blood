@@ -41,6 +41,34 @@ priv struct FamilyListing {
     superseded_models: Vec<str> = Vec.new<str>(),
 }
 
+// Read model names without decoding every path, message ID and burn sample. The cache is
+// our own compact JSON and a JSON string must escape its quotes, so this key cannot
+// match inside a value. Callers still parse each name before they use it.
+priv fn cached_quota_names(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let names = Set.new<str>()
+    if path == "" { return [] }
+    let raw = try {
+        let data = std.sys.Fs.read(path)?
+        let root = std.json.Cursor.new(data)
+        let schema = root.field("schema_version")?.as_u64()?
+        if schema == 0 || schema > QUOTA_CACHE_SCHEMA_VERSION || root.field("window_hours")?.as_u64()? != 5
+            || root.field("weekly_days")?.as_u64()? != 7 { return [] }
+        data
+    } catch { std.sys.IoError { .. } | std.json.Bad { .. } => return [] }
+    let key = "\"model\":\""
+    let at = std.bytes.find(raw, 0, raw.len(), key)
+    while at < raw.len() {
+        let start = at + key.len()
+        let end = std.bytes.find_byte(raw, start, raw.len(), 34u8)
+        let name = std.text.from_utf8_lossy(raw[start..end])
+        if name != "" && !names.contains(name) { names.insert(name) }
+        at = std.bytes.find(raw, end, raw.len(), key)
+    }
+    let out = Vec.new<str>()
+    for name in names.items_view() { out.push(quota_model(name)) }
+    out
+}
+
 // Reuse existing local evidence without starting a scan or querying a provider.
 priv fn cached_model_ids(usage: UsageSnapshot) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let names = Vec.new<str>()
@@ -48,9 +76,7 @@ priv fn cached_model_ids(usage: UsageSnapshot) -> Vec<str> needs { std.sys.Env, 
         std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => SkillMatrix {}
     }
     for row in matrix.rows { names.push(quota_model(row.model)) }
-    for file in read_quota_files(default_quota_cache_path(), 5, 7, true) {
-        for row in file.models { names.push(quota_model(row.model)) }
-    }
+    for name in cached_quota_names(default_quota_cache_path()) { names.push(name.clone()) }
     for model in usage_models(usage) { names.push(model.clone()) }
     names
 }
@@ -114,7 +140,20 @@ priv fn replace_model_array(text: str, key: str, values: Vec<str>) -> Option<str
     .Some("$prefix$comma\n  \"${key}\": $encoded\n}\n")
 }
 
+// Edit the file behind a symlink and hold its directory lock from read to rename.
+// Without the lock, concurrent edits all report success and some of them are lost.
 priv fn update_models(path: str, action: str, name: str) -> Option<ModelChange>
+    needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let target = std.sys.Fs.resolve(path)?
+    let dir = (std.path.parent_view(target) ?? ".").to_owned()
+    std.sys.Fs.make_dir_all(dir)?
+    let lock = std.sys.Fs.open(dir, .Read)?
+    defer std.sys.Fs.close(move lock)?
+    std.sys.Fs.lock(lock, .Exclusive)?
+    edit_models(target, action, name)?
+}
+
+priv fn edit_models(path: str, action: str, name: str) -> Option<ModelChange>
     needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let text = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "{}" }
     let p = std.json.decode<PolicyConfig>(text)?
@@ -143,9 +182,6 @@ priv fn update_models(path: str, action: str, name: str) -> Option<ModelChange>
         values.push(name.clone())
     }
     let .Some(updated) = replace_model_array(text, key, values)? else { return .None }
-    if std.path.parent_view(path) is .Some(parent) && parent.len() > 0 {
-        std.sys.Fs.make_dir_all(parent.to_owned())?
-    }
     write_private_atomic(path, updated)?
     result.changed = true
     .Some(result)
