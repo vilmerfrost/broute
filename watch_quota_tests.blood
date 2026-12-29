@@ -73,7 +73,7 @@ test "quota_5h_7d_pressure_and_429_cooldown_shift_to_qualified_fallback" {
         ])
         assert rc_q == 0u8
         let q_out = std.sys.Stdio.Capture.stdout_text()?
-        let qrep = std.json.decode<QuotaReport>(q_out)?
+        let qrep = decode_quota_report(q_out)?
         assert qrep.files_scanned == 2u64
         assert qrep.entries.len() == 2u64
 
@@ -91,7 +91,7 @@ test "quota_5h_7d_pressure_and_429_cooldown_shift_to_qualified_fallback" {
                 assert e.sessions_7d == 1u64
                 assert e.recent_429 == 1u64
                 assert e.cooldown_active
-                assert e.headroom_pct <= 10.0
+                assert e.quota_source == "unknown"
                 assert e.last_429_at.len() > 0u64
                 assert e.context_limit_hits == 1u64
                 assert e.last_context_limit_at.len() > 0u64
@@ -102,7 +102,7 @@ test "quota_5h_7d_pressure_and_429_cooldown_shift_to_qualified_fallback" {
                 assert e.tokens_5h == 12000u64
                 assert e.recent_429 == 0u64
                 assert !e.cooldown_active
-                assert e.headroom_pct >= 80.0
+                assert e.quota_source == "provider" && e.headroom_pct == 85.0
             }
         }
         assert found_opus
@@ -395,7 +395,7 @@ test "mcp_jsonrpc_round_trip_explicit_choice_and_broute_off" {
 
         // Response 6 (id=7): broute_quota
         let q_txt = extract_mcp_tool_text(lines[6u64])?
-        let q_dec = std.json.decode<QuotaReport>(q_txt)?
+        let q_dec = decode_quota_report(q_txt)?
         assert q_dec.files_scanned == 6u64
         assert q_dec.entries.len() >= 1u64
 
@@ -464,7 +464,7 @@ test "quota_incremental_cache_cold_warm_append_rotate_and_prune" {
             "--json",
         ])
         assert rc1 == 0u8
-        let r1 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        let r1 = decode_quota_report(std.sys.Stdio.Capture.stdout_text()?)?
         assert r1.files_scanned == 2u64
         assert r1.bytes_scanned == init_c.len() + init_x.len()
         assert r1.cache_hits == 0u64
@@ -482,7 +482,7 @@ test "quota_incremental_cache_cold_warm_append_rotate_and_prune" {
             "--json",
         ])
         assert rc2 == 0u8
-        let r2 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        let r2 = decode_quota_report(std.sys.Stdio.Capture.stdout_text()?)?
         assert r2.files_scanned == 2u64
         assert r2.bytes_scanned == 0u64
         assert r2.cache_hits == 2u64
@@ -510,7 +510,7 @@ test "quota_incremental_cache_cold_warm_append_rotate_and_prune" {
             "--json",
         ])
         assert rc3 == 0u8
-        let r3 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        let r3 = decode_quota_report(std.sys.Stdio.Capture.stdout_text()?)?
         assert r3.files_scanned == 2u64
         assert r3.bytes_scanned == delta_c.len()
         assert r3.cache_hits == 1u64
@@ -532,7 +532,7 @@ test "quota_incremental_cache_cold_warm_append_rotate_and_prune" {
             "--json",
         ])
         assert rc4 == 0u8
-        let r4 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        let r4 = decode_quota_report(std.sys.Stdio.Capture.stdout_text()?)?
         assert r4.files_scanned == 2u64
         assert r4.bytes_scanned == rotated_c.len()
         assert r4.cache_hits == 1u64
@@ -551,7 +551,7 @@ test "quota_incremental_cache_cold_warm_append_rotate_and_prune" {
             "--json",
         ])
         assert rc5 == 0u8
-        let r5 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        let r5 = decode_quota_report(std.sys.Stdio.Capture.stdout_text()?)?
         assert r5.files_scanned == 1u64
         assert r5.total_tokens_5h == 6000u64
         let disk = std.json.decode<QuotaCacheDisk>(std.sys.Fs.read_text(cache_file)?)?
@@ -723,7 +723,7 @@ test "quota_merge_multi_host_snapshots_json_and_table" {
             "--json",
         ])
         assert rc == 0u8
-        let merged = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        let merged = decode_quota_report(std.sys.Stdio.Capture.stdout_text()?)?
         assert merged.files_scanned == 16u64
         assert merged.bytes_scanned == 80000u64
         assert merged.sources.len() == 2u64
@@ -770,7 +770,7 @@ test "quota_merge_multi_host_snapshots_json_and_table" {
             "--json",
         ])
         assert rc_dup == 0u8
-        let deduped = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        let deduped = decode_quota_report(std.sys.Stdio.Capture.stdout_text()?)?
         assert deduped.files_scanned == 16u64
         assert deduped.total_tokens_5h == 2750000u64
         assert deduped.total_recent_429 == 2u64

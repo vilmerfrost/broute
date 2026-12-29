@@ -291,7 +291,8 @@ priv fn handle_tool_quota(
     }
 
     let rep = run_quota_instances(clone_instances(cfg.instances), window_hours, weekly_days, policy_opt)
-    mcp_tool_result(id_raw, std.json.encode(rep), false)
+    overlay_usage(load_usage_snapshot("", policy_opt), policy_opt, std.time.wall_ns(), mut rep.entries)
+    mcp_tool_result(id_raw, quota_json(move rep), false)
 }
 
 pub fn handle_mcp_request(

@@ -1,9 +1,12 @@
 # broute Status
 
-- **Toolchain:** Blood `0.0.25`
-- **Status:** **1.3.0** (`broute learn`, `broute spin-check`, `broute pick --live-quota`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, strict latest-model supersession, and Antigravity [P0] / Factory Droid / Muse support)
+- **Toolchain:** Blood `0.0.26`
+- **Status:** **1.5.0** (`broute learn`, `broute spin-check`, `broute pick --live-quota`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, policy-aware version filtering, and Antigravity [P0] / Factory Droid / Muse support)
 
-## 1.3.0
+## 1.5.0
+
+- Quota JSON groups models by account. Local token estimates alone give null headroom. Unknown accounts follow known available accounts. Exhausted accounts cannot be fallbacks.
+- `filter_reasons` records each filtered model, its replacement and the applicable rule.
 
 - `quota --live` and `watch --live` collect private schema 1 snapshots in Blood. Codex session tails, Vitals, Muse, Antigravity and optional loopback endpoints supply account windows. Each source can fail independently.
 - `live_quota_tests.blood` covers matching, timestamp conversion, loopback restrictions, stale recovery, file permissions and watch refreshes.
@@ -14,12 +17,12 @@
 - Pick emits a compact decision by default. Use `--verbose` or `--candidates` for the full fleet.
 - The catalog includes Sonnet 5.6 and Sol 6.2. The picker recognizes documentation aliases and applies role-specific priors and effort limits.
 - Workers prefer enabled fenced launchers. Root roles exclude them. Cached picks read legacy and current quota schemas and expose snapshot age. Use `--no-quota-cache` to bypass them.
-- Pick and matrix refresh missing or stale T3 data after 30 minutes unless disabled with `--no-auto-learn`. Optional JSON outcomes merge in memory. Run counts and verified results retain distinct confidence labels.
+- Pick builds missing T3 data. Matrix also refreshes it after 30 minutes unless disabled with `--no-auto-learn`. Optional JSON outcomes merge in memory. Run counts and verified results retain distinct confidence labels.
 - `field_tests.blood` covers the CLI contract, account selection and cache lifecycle.
 
 ## Account quota updates
 
-- Quota and pick resolve T3 IDs and share per-account limits, cooldowns, burn and cap ETA. Model exclusions apply to recommendations and transcript reports.
+- Quota and pick resolve T3 IDs and share per-account limits, cooldowns and burn. Model exclusions apply to recommendations and transcript reports.
 - `quota_cache.blood` merges local, file and opt-in remote observations. `account_tests.blood` checks pooled usage, cached burn, settings precedence, exclusions and mock host failures.
 
 ## 1.1.0
@@ -41,7 +44,7 @@
 - `types.blood`: Shared types, task buckets, spin kinds, JSON schemas, FNV-1a hashing, zero-alloc RFC 3339 & Unix timestamp parsers, and zero-copy byte helpers.
 - `learn.blood`: Read-only streaming multi-provider JSONL win-rate miner (`broute learn`) with 256 KB reusable buffer, zero-copy `std.json.Cursor`, Claude multi-block `message.id` usage deduplication, 6-bucket auto-classification, compaction/429/spin aggregation, `[SUPERSEDED]` historical visibility tagging, and atomic JSON stats export.
 - `spin.blood`: Real-time spin-loop detector (`broute spin-check`) catching `REPEATED_TOOL_ERROR`, `ZERO_EDIT_BURN`, and `TEST_THRASH` with anonymized session tags, `instance_id` attribution, and strictly non-superseded qualified fallback recommendations.
-- `pick.blood`: Quality-ranked fleet picker (`broute pick`) honoring `BROUTE_OFF=1`, strict latest-model supersession, Same-Flagship Account-Shift First, `--tag` routing, `--policy` (`policy.toml`/JSON), `--quota-json`, and `--live-quota`.
+- `pick.blood`: Quality-ranked fleet picker (`broute pick`) honoring `BROUTE_OFF=1`, policy-aware version filtering, Same-Flagship Account-Shift First, `--tag` routing, `--policy` (`policy.toml`/JSON), `--quota-json`, and `--live-quota`.
 - `main.blood`: Unified CLI dispatcher (`sync-telemetry`, `matrix`, `learn`, `spin-check`, `pick`, `quota`, `status`, `watch`, `mcp`, `--version`, `--help`) with repeatable `--instance`, `--instances`, `--policy`, and `--tag`.
 - `route_tests.blood`: Hermetic Slice 0 unit test suite covering all 6 task buckets, compaction/429/unclean completion, all 3 spin signatures + coordinator/review/clean zero-false-alarm checks, qualification-before-quota at 0% quota, `BROUTE_OFF=1`, and CLI `--json` round-trips.
 
@@ -52,10 +55,10 @@
 - `watch_quota_tests.blood`: Hermetic Slice 1 test suite covering 5h/7d quota pressure + active 429 failover, qualification-before-quota under full 429 cooldown, incremental byte-offset `broute watch` (`<10 ms` delta detection without re-reading earlier bytes), clean active sessions (`0` false alerts), and end-to-end `broute mcp` JSON-RPC 2.0 + `BROUTE_OFF=1` round-trips.
 
 ## Slice 2 Deliverables
-- `policy.blood`: Strict latest-model supersession engine (`SupersessionIndex`, automatic same-family semver supersession preserving distinct tiers like `gpt-6.3-astra` vs `gpt-6.2-sol`) plus native `policy.toml` / JSON parser supporting `[[deprecated]]`, `[[allowed_models]]`, and `[[rules]]`.
+- `policy.blood`: Policy-aware version filtering (`SupersessionIndex`, automatic same-family semver supersession preserving distinct tiers like `gpt-6.3-astra` vs `gpt-6.2-sol`) plus native `policy.toml` / JSON parser supporting `[[deprecated]]`, `[[allowed_models]]`, and `[[rules]]`.
 - `instances.blood`: Multi-account and custom provider instance loader supporting repeatable `--instance <id>:<provider>:<path>[:tags]`, `--instances instances.toml`, and T3 discovery with synthetic fallback IDs (`claude-1`, `claude-2`, `codex-1`, `antigravity-1`, `factory-droid-1`, `muse-1`).
 - Multi-provider transcript streaming (`learn.blood`, `quota.blood`, `watch.blood`): Added read-only streaming parsers for Antigravity (`PLANNER_RESPONSE`, `USER_INPUT`, `GENERIC`, `CHECKPOINT`, `ERROR_MESSAGE`, skipping `transcript_full.jsonl`), Factory Droid (`session_start`, `message`, sibling `.settings.json` hydration), and Muse (`payload_type` envelope + generic JSONL).
-- `slice2_tests.blood`: Hermetic unit & adversarial test suite proving strict supersession (older versions NEVER picked or suggested even at 100% vs 1% headroom), Same-Flagship Account-Shift First (`claude-1` -> `claude-2`), custom instances (`antigravity-fenced`, `factory-droid-1`, `muse-1`) + `--tag fenced` routing + incremental `pread` watch, synthetic fallback when T3 settings are absent, and Slice 2 `broute mcp` contract.
+- `slice2_tests.blood`: Hermetic unit & adversarial test suite proving supersession (deprecated versions stay out even at 100% vs 1% headroom), Same-Flagship Account-Shift First (`claude-1` -> `claude-2`), custom instances (`antigravity-fenced`, `factory-droid-1`, `muse-1`) + `--tag fenced` routing + incremental `pread` watch, synthetic fallback when T3 settings are absent, and Slice 2 `broute mcp` contract.
 
 ## Historical Multi-Instance Read-Only Benchmark (Anonymized)
 - **Fleet scanned:** 5,932 files (`5,611.2 MB`) across anonymized multi-account local instances (`claude-1`, `claude-2`, `claude-3`, `codex-1`, `codex-2`, `codex-3`, `antigravity-1`, `antigravity-2`, `muse-1`).

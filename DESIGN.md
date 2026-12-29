@@ -1,15 +1,15 @@
 # broute Architecture & Design
 
-## Routing in 1.3.0
+## Routing in 1.5.0
 
-1. `learn` and `sync-telemetry` read terminal T3 runs and external outcomes. The SQLite subprocess extracts exact model and effort, classifies child threads and discards workspace paths. The snapshot stores normalized outcomes without review text. Both files use atomic private writes. CLI pick and matrix reuse this sync path on a missing or stale default matrix. They apply optional JSON exports in memory. T3 proxy counts stay separate from verified observations.
+1. `learn` and `sync-telemetry` read terminal T3 runs and external outcomes. The SQLite subprocess extracts exact model and effort, classifies child threads and discards workspace paths. The snapshot stores normalized outcomes without review text. Both files use atomic private writes. CLI pick only builds a missing matrix. Matrix also refreshes stale data. They apply optional JSON exports in memory. T3 proxy counts stay separate from verified observations.
 2. `skills_score.blood` accumulates exponentially decayed component sums for each role, language and model. The prior uses other buckets for that model and the policy order. A successful turn can inform reliability without supplying a gate result.
 3. `pick` and `broute_pick` share the offline picker. Qualification, supersession, decline history and active session failures constrain eligibility. Each model gets one quality score. Availability determines whether it can run, then headroom orders sibling accounts. No cost or quota enters quality.
 4. `spin-check` reports peak failure streaks. `watch` follows appends and emits threshold crossings. `pick --session` uses the current streak to avoid penalizing a recovered session.
 
 ## Quota data flow
 
-Directory discovery resolves T3 instance IDs before scanning. The CLI lists independent roots in parallel and keeps a single cache writer. Each file retains recent usage timestamps and parser offsets. Local scans, cached picks and host merges apply one account pool to each visible model row. The router uses this pool for account health. Exclusions constrain the eligible model list. A private short-lived projection caches pooled rows by file identity, timestamps and fleet. The projection key includes the policy pool map. It expires at the next provider reset, burn or cooldown boundary. The schema 3 file cache stores both Codex windows. The newest provider percentage in a pool supersedes token estimates. `usage.blood` reads the optional local schema 1 file separately on each CLI invocation and evaluates model constraints after pooling. Role filtering runs before ranking and preserves physical scan roots. Only an explicit `quota --remote` starts bssh.
+Directory discovery resolves T3 instance IDs before scanning. The CLI lists independent roots in parallel and keeps a single cache writer. Each file retains recent usage timestamps and parser offsets. Local scans, cached picks and host merges apply one account pool to each visible model row. The router uses this pool for account health. Exclusions constrain the eligible model list. A private short-lived projection caches pooled rows by file identity, timestamps and fleet. The projection key includes the policy pool map. It expires at the next provider reset, burn or cooldown boundary. The schema 4 file cache stores both Codex windows. The newest provider percentage in a pool supersedes token estimates. `usage.blood` reads the optional local schema 1 file separately on each CLI invocation and evaluates model constraints after pooling. Role filtering runs before ranking and preserves physical scan roots. Only an explicit `quota --remote` starts bssh.
 
 ## Live quota collection
 

@@ -38,6 +38,7 @@ priv struct CodexDelta {
     pub model: str,
     pub at_ns: i64,
     pub input: u64,
+    pub cached: u64,
     pub output: u64,
 }
 
@@ -55,6 +56,7 @@ priv struct FileQuotaState {
     pub last_ts_ns: i64,
     pub codex_has_turn_records: bool,
     pub codex_cum_in: u64,
+    pub codex_cum_cached: u64 = 0u64,
     pub codex_cum_out: u64,
     pub saw_any_usage: bool,
     pub bytes_scanned: u64,
@@ -780,11 +782,14 @@ priv fn process_codex_quota(
                         if info_cur.opt_field("total_token_usage")? is .Some(ttu_raw) {
                             if ttu_raw.kind()? is .Object {
                                 let ttu = ttu_raw
+                                let cached_t = 0u64
                                 let in_t: u64 = 0u64
                                 let out_t: u64 = 0u64
                                 while ttu.next_field()? is .Some(uf) {
                                     if bytes_eq(uf.key_raw, "input_tokens") {
                                         if uf.value.kind()? is .Number { in_t = uf.value.as_u64()? }
+                                    } else if bytes_eq(uf.key_raw, "cached_input_tokens") {
+                                        if uf.value.kind()? is .Number { cached_t = uf.value.as_u64()? }
                                     } else if bytes_eq(uf.key_raw, "output_tokens") {
                                         if uf.value.kind()? is .Number { out_t = uf.value.as_u64()? }
                                     }
@@ -794,10 +799,12 @@ priv fn process_codex_quota(
                                 if !fs.codex_has_turn_records && (in_t > fs.codex_cum_in || out_t > fs.codex_cum_out) {
                                     fs.pending.push(CodexDelta {
                                         model: target_model.clone(), at_ns: ts_ns,
+                                        cached: cached_t - std.num.min(cached_t, fs.codex_cum_cached),
                                         input: in_t - std.num.min(in_t, fs.codex_cum_in),
                                         output: out_t - std.num.min(out_t, fs.codex_cum_out),
                                     })
                                 }
+                                fs.codex_cum_cached = std.num.max(cached_t, fs.codex_cum_cached)
                                 if in_t > fs.codex_cum_in { fs.codex_cum_in = in_t }
                                 if out_t > fs.codex_cum_out { fs.codex_cum_out = out_t }
                             }
@@ -931,6 +938,7 @@ priv fn restore_file_state_from_cache(
     fs.primary_model = cached.primary_model.clone()
     fs.codex_has_turn_records = cached.codex_has_turn_records
     fs.codex_cum_in = cached.codex_cum_in
+    fs.codex_cum_cached = cached.codex_cum_cached
     fs.codex_cum_out = cached.codex_cum_out
     fs.saw_any_usage = cached.saw_any_usage
     for mid in cached.recent_msg_ids {
@@ -1026,6 +1034,7 @@ priv fn build_cached_file_entry(
         recent_msg_ids: tail_ids,
         codex_has_turn_records: fs.codex_has_turn_records,
         codex_cum_in: fs.codex_cum_in,
+        codex_cum_cached: fs.codex_cum_cached,
         codex_cum_out: fs.codex_cum_out,
         saw_any_usage: fs.saw_any_usage,
         models: models,
@@ -1201,8 +1210,9 @@ priv fn scan_quota_file_cached(
         let pending = std.mem.take(mut fs.pending)
         for delta in pending {
             let model = if delta.model == "" { fs.primary_model.clone() } else { delta.model.clone() }
+            let cached_tokens = std.num.min(delta.cached, delta.input)
             add_usage_to_agg(mut local_agg, mut fs, model, delta.input + delta.output,
-                delta.input / 4u64 + delta.output * 5u64, delta.at_ns, cutoff_5h_ns, cutoff_7d_ns)
+                delta.input - cached_tokens + cached_tokens / 25u64 + delta.output * 5u64, delta.at_ns, cutoff_5h_ns, cutoff_7d_ns)
         }
     }
 
@@ -1256,7 +1266,7 @@ priv fn compute_quota_entry(r: ModelQuotaAgg, now: i64) -> QuotaEntry {
         est = std.num.clamp(100.0 - r.provider_used_pct, 0.0, 100.0)
     }
     let cooldown = r.recent_429_cooldown > 0u64 || (r.has_provider_used_pct && r.provider_used_pct >= 100.0)
-    if cooldown && est > 10.0 {
+    if cooldown && !r.has_provider_used_pct && est > 10.0 {
         est = 10.0
     }
 
@@ -1273,8 +1283,8 @@ priv fn compute_quota_entry(r: ModelQuotaAgg, now: i64) -> QuotaEntry {
         } else { .None },
         resets_in_min: reset_minutes(r.provider_reset_ns, now),
         rate_limited: r.recent_429_cooldown > 0u64,
-        billed_5h: if r.provider is Provider.Claude { .Some(r.weighted_5h) } else { .None },
-        billed_7d: if r.provider is Provider.Claude { .Some(r.weighted_7d) } else { .None },
+        billed_5h: if r.provider is Provider.Claude || r.provider is Provider.Codex { .Some(r.weighted_5h) } else { .None },
+        billed_7d: if r.provider is Provider.Claude || r.provider is Provider.Codex { .Some(r.weighted_7d) } else { .None },
         burn_tokens_per_min: r.recent_tokens.to_f64() / 30.0,
         recent_429: r.recent_429_5h,
         cooldown_active: cooldown,
@@ -1345,7 +1355,7 @@ pub fn cached_quota_for_policy(instances: Vec<InstanceConfig>, cache_path: str, 
             .Some(std.json.decode<PickQuotaCache>(std.sys.Fs.read_text(projection)?)?)
         } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None }
         if hit is .Some(c) {
-            if c.key == "$key/$mapping" && c.created_ns <= now && now < c.expires_ns { return .Some(c.snapshot) }
+            if c.key == "v4/$key/$mapping" && c.created_ns <= now && now < c.expires_ns { return .Some(c.snapshot) }
         }
     }
     let files = read_quota_files(cache_path, 5u64, 7u64, true)
@@ -1364,7 +1374,7 @@ pub fn cached_quota_for_policy(instances: Vec<InstanceConfig>, cache_path: str, 
     if agg.len() == 0u64 { return .None }
     let snapshot = QuotaSnapshot { entries: pooled_entries(agg, instances, policy, now) }
     if key != "" && key == quota_projection_key(cache_path, instances) {
-        let data = PickQuotaCache { key: "$key/$mapping", created_ns: now, expires_ns: expires, snapshot: snapshot.clone() }
+        let data = PickQuotaCache { key: "v4/$key/$mapping", created_ns: now, expires_ns: expires, snapshot: snapshot.clone() }
         let _ = try {
             write_private_atomic(projection, std.json.encode(data))?
             true
@@ -1615,6 +1625,7 @@ pub fn scan_quota(
         total_context_limit_hits: ctx,
         elapsed_ms: elapsed_ms,
         entries: entries,
+        filter_reasons: filter_explanations(sup_idx, superseded_filtered, policy_opt),
         superseded_filtered: superseded_filtered,
     }
 }
@@ -1678,7 +1689,7 @@ pub fn format_quota_table(rep: QuotaReport) -> str {
     }
     if rep.superseded_filtered.len() > 0u64 {
         out.push_str(" | filtered superseded: ")
-        out.push_u64(rep.superseded_filtered.len())
+        out.push_str(std.text.join(rep.filter_reasons, ", "))
     }
     out.push_str("\n\n")
 
@@ -1733,13 +1744,15 @@ pub fn format_quota_table(rep: QuotaReport) -> str {
         }
         out.push_str(pad_right(e.provider, 14u64))
         out.push_str(pad_right(e.model, 24u64))
-        out.push_str(pad_left("${fmt_fixed1(e.headroom_pct)}%", 9u64))
+        let status = quota_status(e.quota_source, e.headroom_pct, e.cooldown_active)
+        out.push_str(pad_left(if status == "unknown" { "unknown" } else { "${fmt_fixed1(e.headroom_pct)}%" }, 9u64))
         out.push_str(pad_left(if e.cooldown_active { "ACTIVE" } else { "ok" }, 9u64))
         out.push_str(pad_left(fmt_compact_tokens(e.tokens_5h), 9u64))
         out.push_str(pad_left(fmt_compact_tokens(e.tokens_7d), 9u64))
         out.push_str(pad_left(std.text.show(e.active_sessions_5h), 8u64))
         out.push_str(pad_left(std.text.show(e.recent_429), 6u64))
         out.push_str(pad_left(std.text.show(e.context_limit_hits), 6u64))
+        out.push_str("  shared_pool=${pool_label(e)}")
         out.push_byte(10u8)
     }
 

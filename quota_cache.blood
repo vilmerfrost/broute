@@ -13,7 +13,7 @@ namespace broute
 // - Owner-only: the cache lists local transcript paths, so it and its staging file are mode `0600`.
 //   A looser cache from an older broute is rewritten as `0600` on the next run, even a warm one.
 
-pub const QUOTA_CACHE_SCHEMA_VERSION: u64 = 3u64
+pub const QUOTA_CACHE_SCHEMA_VERSION: u64 = 4u64
 pub const QUOTA_CACHE_RECENT_MSG_IDS_CAP: u64 = 4u64
 pub const QUOTA_CACHE_MODE: u32 = 0o600u32
 
@@ -64,6 +64,7 @@ pub struct CachedQuotaFile {
     pub recent_msg_ids: Vec<u64> = Vec.new<u64>(),
     pub codex_has_turn_records: bool = false,
     pub codex_cum_in: u64 = 0u64,
+    pub codex_cum_cached: u64 = 0u64,
     pub codex_cum_out: u64 = 0u64,
     pub saw_any_usage: bool = false,
     @std.Json(omit_empty)
@@ -116,7 +117,7 @@ pub fn load_quota_cache(
     out
 }
 
-// Picks can use legacy totals. Scans rebuild schema 1 and 2 for weighted
+// Picks can use legacy totals. Scans rebuild schemas 1 through 3 for weighted
 // Claude usage and independent expiry of the two provider windows.
 pub fn read_quota_files(cache_path: str, window_hours: u64, weekly_days: u64, legacy: bool)
     -> Vec<CachedQuotaFile> needs { std.sys.Fs } {
@@ -142,7 +143,7 @@ pub fn read_quota_files(cache_path: str, window_hours: u64, weekly_days: u64, le
         .Some(d) => d,
         .None => return out,
     }
-    if (disk.schema_version != QUOTA_CACHE_SCHEMA_VERSION && !(legacy && (disk.schema_version == 1u64 || disk.schema_version == 2u64)))
+    if (disk.schema_version != QUOTA_CACHE_SCHEMA_VERSION && !(legacy && (disk.schema_version == 1u64 || disk.schema_version == 2u64 || disk.schema_version == 3u64)))
         || disk.window_hours != window_hours
         || disk.weekly_days != weekly_days
     {
@@ -296,6 +297,7 @@ pub struct AccountPool {
     pub weighted: bool = false,
     pub had_429: bool = false,
     pub provider: bool = false,
+    pub supplied: Option<f64> = .None,
     pub provider_pct: f64 = 100.0,
     pub reading_ns: i64 = 0i64,
     pub reset_ns: i64 = 0i64,
@@ -336,6 +338,9 @@ pub fn collect_account_usage(mut pools: Map<str, AccountPool>, rows: Vec<QuotaEn
             p.weighted = p.weighted || e.billed_5h.is_some()
             p.burn = p.burn + e.burn_tokens_per_min
         }
+        if e.quota_source == "supplied" {
+            p.supplied = .Some(std.num.min(p.supplied ?? 100.0, e.headroom_pct))
+        }
         // The latest account reading wins over any model's soft cap or older exhaustion.
         if e.quota_source == "provider" && (!p.provider || e.reading_ns > p.reading_ns
             || (e.reading_ns == p.reading_ns && e.headroom_pct < p.provider_pct)) {
@@ -371,11 +376,14 @@ pub fn apply_account_usage(pools: Map<str, AccountPool>, mut rows: Vec<QuotaEntr
             if rows[i].quota_source == "snapshot" {
                 hr = rows[i].headroom_pct
             } else if p.provider {
-                hr = if p.cooldown { std.num.min(10.0, p.provider_pct) } else { p.provider_pct }
+                hr = p.provider_pct
                 rows[i].quota_source = "provider"
                 rows[i].reading_ns = p.reading_ns
                 rows[i].resets_at = if p.reset_ns > 0i64 { .Some(format_ns_rfc3339(p.reset_ns)) } else { .None }
                 rows[i].resets_in_min = p.minutes
+            } else if p.supplied is .Some(pct) {
+                rows[i].quota_source = "supplied"
+                hr = std.num.min(hr, pct)
             }
             rows[i].headroom_pct = hr
             rows[i].account_headroom_pct = hr
@@ -386,7 +394,10 @@ pub fn apply_account_usage(pools: Map<str, AccountPool>, mut rows: Vec<QuotaEntr
             rows[i].rate_limited = p.cooldown
             rows[i].cooldown_active = p.cooldown || (hr == 0.0 && (p.provider || rows[i].quota_source == "snapshot"))
             rows[i].burn_tokens_per_min = p.burn
-            rows[i].eta_to_5h_cap_min = if p.tokens5.to_f64() >= p.cap5 {
+            // Raw burn is not a forecast of weighted billing units.
+            rows[i].eta_to_5h_cap_min = if rows[i].quota_source != "estimate" || p.tokens5 != p.billed5 {
+                .None
+            } else if p.tokens5.to_f64() >= p.cap5 {
                 .Some(0.0)
             } else if p.burn <= 0.0 {
                 .None
@@ -527,7 +538,7 @@ priv struct QuotaSources {
 
 priv fn append_snapshot(mut sources: QuotaSources, text: str, label: str) fails { std.json.Bad } {
     if !sources.seen.insert(text.clone()) { return }
-    let report = std.json.decode<QuotaReport>(text)?
+    let report = decode_quota_report(text)?
     sources.reports.push(move report)
     sources.labels.push(label.clone())
 }

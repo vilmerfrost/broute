@@ -3,7 +3,13 @@
   <img src="logo/wordmark-light.svg" alt="broute" height="56">
 </picture>
 
-broute 1.3.0 recommends a model, account and effort for a task. It runs locally and only gives advice. Cost, subscription spend, estimated quota and historical rate limits have zero weight in the model score.
+## Version 1.5.0
+
+`pick` reads an existing T3 matrix without waiting for a refresh. Run `broute matrix` to refresh a stale matrix. `quota --json` groups models under `accounts[].models`. Read `shared_pool` once per account and treat null headroom as unknown.
+
+Use `broute COMMAND --help` for usage. Invalid flags, repeated single-value options and missing inputs exit 2 with an example.
+
+broute 1.5.0 recommends a model, account and effort for a task. It runs locally and only gives advice. Cost, subscription spend, estimated quota and historical rate limits have zero weight in the model score.
 
 ## Pick a model
 
@@ -13,7 +19,7 @@ broute 1.3.0 recommends a model, account and effort for a task. It runs locally 
 ./broute pick --task "Fix the Python importer" --session active.jsonl --json
 ```
 
-broute ranks qualified models by quality. It chooses the healthiest available account for the winner, then tries the next model only if every matching account is unavailable. Low estimated headroom alone cannot disqualify an account. If all qualified accounts are blocked, the model field is empty.
+broute ranks qualified models by quality within each availability group. Known available accounts rank ahead of unknown accounts. A blocked account cannot be picked or offered as a fallback.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/pick-dark.svg">
@@ -37,7 +43,7 @@ The MCP tool `broute_pick` accepts `role`, `lang`, `effort` and `session` and pr
 
 ## Refresh the skill matrix
 
-`pick` and `matrix` automatically build the default private matrix when T3 exists and the matrix is missing or over 30 minutes old. With no T3 database they use the existing matrix or the built-in order. Use `--no-auto-learn` to skip refreshing. An explicit `--matrix PATH` stays read-only. You only need the manual commands below to import local outcomes, select another database, rescore immediately or scan transcripts.
+`pick` builds the default matrix on first use when T3 exists. `matrix` also refreshes data older than 30 minutes. With no T3 database they use the existing matrix or the built-in order. Use `--no-auto-learn` to skip refreshing. An explicit `--matrix PATH` stays read-only. You only need the manual commands below to import local outcomes, select another database, rescore immediately or scan transcripts.
 
 ```sh
 ./broute sync-telemetry --outcomes-jsonl outcomes.jsonl
@@ -136,7 +142,7 @@ The collector writes atomically at mode `0600`. Use nonpersonal machine IDs for 
 
 ### Supply a local usage snapshot
 
-By default, `pick`, `quota` and `status` (an alias for `quota`) read an optional JSON file without contacting a provider. Set `--usage-snapshot PATH`, `BROUTE_USAGE_SNAPSHOT`, or `usage_snapshot_path` in JSON policy, in that order. The last fallback is `~/.cache/broute/usage-snapshot.json`. These commands use `~/.config/broute/policy.json` unless you pass `--policy PATH`.
+By default, `pick`, `quota` and `status` (an alias for `quota`) read an optional JSON file without contacting a provider. Set `--usage-snapshot PATH`, `BROUTE_USAGE_SNAPSHOT`, or `usage_snapshot_path` in JSON policy, in that order. The last fallback is `~/.cache/broute/usage-snapshot.json`. These commands use `--policy PATH`, then `~/.config/broute/policy.json`, then `~/.config/broute/policy.toml`.
 
 ```sh
 ./broute pick --role worker --lang python --usage-snapshot ./usage.json --json
@@ -164,11 +170,11 @@ The largest active `used_percent` wins. A `model` window applies only when its m
 
 ### Read the numbers
 
-Compact picks, verbose candidates and offline quota rows include `quota_source` (`snapshot`, `provider`, `estimate` or `default`). The limiting window supplies `resets_at` and rounded `resets_in_min`. Both are null when unknown. Codex reports the active primary or secondary window with the highest usage. Its percentage overrides token estimates across the pool. A recent 429 can still block routing.
+Compact picks, verbose candidates and offline quota rows include `quota_source` (`snapshot`, `provider`, `estimate`, `supplied`, `unknown` or `default`). The limiting window supplies `resets_at` and rounded `resets_in_min`. Both are null when unknown. Codex reports the active primary or secondary window with the highest usage. Its percentage overrides token estimates across the pool. A recent 429 can still block routing.
 
-Each row identifies a model and an account. `tokens_5h` and `tokens_7d` are the model's contribution. `account_tokens_5h`, `account_tokens_7d`, `account_headroom_pct` and `headroom_pct` describe the whole account. Count account totals once per logical pool. A 429 blocks the entire pool. Model-specific snapshot limits can change headroom for individual candidates. Quota strips the effort suffixes `-minimal`, `-low`, `-medium`, `-high`, `-xhigh`, `-max` and `-ultra`. Skill scores keep exact model IDs.
+`accounts[]` holds each pool’s raw `tokens_5h` and `tokens_7d` once. Nested `models[]` holds each contribution. When model windows differ, the pool reports `per_model`. Inspect the individual readings. The `--merge-quota` and `--quota-json` readers also accept older flat reports.
 
-Local estimates use the lowest observed soft caps in the pool. Claude counts fresh input once, cached reads at 5%, cache creation at 25% and output at five times its token count. Raw totals stay intact. Discounted Claude estimates have a 1% floor without recent 429s. Both quota rows and the selected pick report `burn_tokens_per_min` from the last 30 minutes. `eta_to_5h_cap_min` divides remaining five-hour tokens by that rate. It is zero at the cap and JSON `null` when idle below the cap. The estimate assumes a constant rate and ignores future window resets.
+`billed_5h` and `billed_7d` are local weighted estimates. Claude weights cache reads at 5% and cache creation at 25%. Codex counts cached input inside the input total and weights the cached portion at 4%. Both weight output at five times its raw count. `burn_tokens_per_min` uses raw tokens from the last 30 minutes. These figures do not establish a provider limit. Reports omit guessed caps and ETAs.
 
 ### Resolve accounts
 
@@ -184,11 +190,13 @@ Snapshot matching checks the explicit mapping, instance ID and default pool ID f
 
 ### Filter models
 
+Models named by a qualification rule, allowlist, pin or fallback order survive automatic version filtering. Explicit deprecations still override qualification and allowlist entries. `filter_reasons` names the replacement and rule. Detailed reasons can increase the size of compact JSON.
+
 `quota`, `pick`, `watch` and `learn` accept repeated `--exclude-model` flags. Use an exact ID or a prefix followed by `*`. Quote wildcards in the shell. The top-level `excluded_models` array replaces the default list. CLI patterns extend it. Exclusions take precedence over pins, allowlists and fallback rules. They hide models in quota and transcript statistics and prevent recommendations. Billed tokens still count toward the shared pool. Use `quota --include-excluded` to inspect hidden rows.
 
 ### Cache and remote reports
 
-The first scan builds a private cache in `$XDG_CACHE_HOME/broute/quota-cache.json` or `~/.cache/broute/quota-cache.json`. Its transcript paths and timestamped usage stay in a mode `0600` file. Picks can read schema 1 and 2 totals. A scan rebuilds them as schema 3 with weighted Claude usage and both Codex reset times. A private `quota-cache.json.pick` projection lasts at most 60 seconds. Source changes, account remapping, provider resets, burn expiry and cooldown expiry invalidate it sooner. Later scans read appended bytes and age recent usage even on cache hits. Use `quota --cache PATH` for another location or `--no-cache` to skip it.
+The first scan builds a private cache in `$XDG_CACHE_HOME/broute/quota-cache.json` or `~/.cache/broute/quota-cache.json`. Its transcript paths and timestamped usage stay in a mode `0600` file. Picks can read schemas 1 through 3. A scan rebuilds them as schema 4 with weighted Claude and Codex usage, cumulative cached input and both Codex reset times. A private `quota-cache.json.pick` projection lasts at most 60 seconds. Source changes, account remapping, provider resets, burn expiry and cooldown expiry invalidate it sooner. Later scans read appended bytes and age recent usage even on cache hits. Use `quota --cache PATH` for another location or `--no-cache` to skip it.
 
 `--merge-quota` alone reads files only. Each distinct `--remote HOST` adds a live source to the local scan and any supplied files. It runs `bssh exec --timeout 5s HOST -- broute quota --json`. Set `BROUTE_BSSH_BIN` to override the executable. Unavailable hosts and invalid responses appear in `remote_errors`. Other sources still contribute. Byte-identical snapshots count once. Use the same ID for the same account across hosts and distinct IDs for siblings.
 
@@ -212,7 +220,7 @@ At three consecutive identical failures, `action` is `pivot_diagnostic`. Change 
 ## Build
 
 ```sh
-blood check && blood lint && blood test  # Blood 0.0.25 and sqlite3 with JSON support
+blood check && blood lint && blood test  # Blood 0.0.26 and sqlite3 with JSON support
 blood build --release -o ./broute
 ```
 
@@ -226,7 +234,7 @@ blood build --release -o ./broute
 
 `--json` works on all three, and on `quota`. `BROUTE_OFF=1` turns `pick` off.
 
-Accounts without cached, live or supplied quota data are assumed available. Set `cooldown_active` or `rate_limited` to true for an unavailable account. Use distinct `instance_id` values for siblings.
+Accounts without a provider or supplied reading have `status` set to `unknown` and null headroom. Unknown accounts rank after known available accounts. `unknown_fallbacks` identifies them. Zero headroom, active cooldowns and rate limits exclude candidates.
 
 ```sh
 # A minimal --quota-json file can also supply a single model estimate

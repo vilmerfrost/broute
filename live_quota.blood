@@ -241,6 +241,7 @@ priv struct LiveProbe {
 
 @derive(std.Json)
 priv struct LiveEntry {
+    shared_pool: str,
     instance_id: str,
     provider: str,
     status: str,
@@ -295,7 +296,7 @@ priv fn last_good(a: UsageAccount, previous: UsageSnapshot, now: i64) -> UsageAc
 priv fn publish_account(a: UsageAccount, source: str, previous: UsageSnapshot, now: i64,
     mut snapshot: UsageSnapshot, mut report: LiveReport) {
     let chosen = last_good(a, previous, now)
-    let e = LiveEntry { instance_id: chosen.id.clone(), provider: chosen.provider.clone(),
+    let e = LiveEntry { shared_pool: default_pool(chosen.id, chosen.provider), instance_id: chosen.id.clone(), provider: chosen.provider.clone(),
         status: chosen.status.clone(), stale: chosen.stale, windows: chosen.windows.clone(),
         quota_source: if chosen.stale { "last_good" } else { source.clone() } }
     let peak = -1.0
@@ -308,6 +309,7 @@ priv fn publish_account(a: UsageAccount, source: str, previous: UsageSnapshot, n
             e.resets_in_min = reset_minutes(usage_time(w.resets_at), now)
         }
     }
+    if e.headroom_pct.is_none() { e.status = "unknown" }
     snapshot.accounts.push(move chosen)
     report.entries.push(move e)
 }
@@ -385,7 +387,7 @@ priv fn live_text(report: LiveReport) -> str {
         let pct = if e.headroom_pct is .Some(v) { "$v%" } else { e.status.clone() }
         let reset = e.resets_at.clone() ?? "-"
         let minutes = if e.resets_in_min is .Some(n) { "$n min" } else { "-" }
-        out.push("${e.instance_id}  $pct  ${e.quota_source}  $reset ($minutes)\n")
+        out.push("${e.instance_id}  $pct  ${e.quota_source}  shared_pool=${e.shared_pool}  $reset ($minutes)\n")
     }
     for p in report.probes { out.push("probe ${p.source} ${p.id} ${p.status}\n") }
     out

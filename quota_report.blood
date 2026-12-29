@@ -1,0 +1,119 @@
+namespace broute
+
+// Account totals are replicated in the internal routing rows. Publish them once.
+// Model windows can differ within one pool, so keep their effective readings.
+@derive(std.Eq, std.Json)
+pub struct QuotaAccount {
+    pub shared_pool: str,
+    pub status: str,
+    pub headroom_pct: Option<f64>,
+    pub quota_source: str,
+    pub tokens_5h: u64,
+    pub tokens_7d: u64,
+    pub billed_5h: Option<u64>,
+    pub billed_7d: Option<u64>,
+    pub burn_tokens_per_min: f64,
+    pub models: Vec<QuotaModel> = Vec.new<QuotaModel>(),
+}
+
+@derive(std.Eq, std.Json)
+pub struct QuotaModel {
+    pub model: str,
+    pub instance_id: str,
+    pub provider_instance_id: str,
+    pub provider: str,
+    pub host: str,
+    pub hosts: Vec<str>,
+    pub role_tags: Vec<str>,
+    pub tokens_5h: u64,
+    pub tokens_7d: u64,
+    pub active_sessions_5h: u64,
+    pub sessions_7d: u64,
+    pub recent_429: u64,
+    pub context_limit_hits: u64,
+    pub last_429_at: str,
+    pub last_context_limit_at: str,
+    pub cooldown_active: bool,
+    pub rate_limited: bool,
+    pub reading_ns: i64,
+    pub resets_at: Option<str>,
+    pub resets_in_min: Option<i64>,
+    pub status: str,
+    pub quota_source: str,
+    pub headroom_pct: Option<f64>,
+}
+
+pub fn pool_label(e: QuotaEntry) -> str {
+    if e.account_pool != "" { return e.account_pool.clone() }
+    let id = if e.provider_instance_id != "" { e.provider_instance_id.clone() } else { e.instance_id.clone() }
+    if id == "" { return "model:${quota_model(e.model)}" }
+    default_pool(id, e.provider)
+}
+
+pub fn quota_status(source: str, pct: f64, cooldown: bool) -> str {
+    if source == "unknown" || source == "default" || source == "estimate" { return "unknown" }
+    if cooldown || pct <= 0.0 { "blocked" } else { "ok" }
+}
+
+pub fn quota_json(move rep: QuotaReport) -> str {
+    let by_pool = Map.new<str, u64>()
+    for e in rep.entries {
+        let pool = pool_label(e)
+        let status = quota_status(e.quota_source, e.headroom_pct, e.cooldown_active)
+        let pct: Option<f64> = if status == "unknown" { .None } else { .Some(e.headroom_pct) }
+        let idx = by_pool.lookup(pool) ?? rep.accounts.len()
+        if idx == rep.accounts.len() {
+            by_pool.insert(pool.clone(), idx)
+            rep.accounts.push(QuotaAccount {
+                shared_pool: pool, status: status.clone(), headroom_pct: pct,
+                quota_source: e.quota_source.clone(), tokens_5h: e.account_tokens_5h, tokens_7d: e.account_tokens_7d,
+                billed_5h: e.billed_5h, billed_7d: e.billed_7d, burn_tokens_per_min: e.burn_tokens_per_min,
+            })
+        } else if rep.accounts[idx].headroom_pct != pct || rep.accounts[idx].status != status {
+            rep.accounts[idx].status = "per_model"
+            rep.accounts[idx].headroom_pct = .None
+            rep.accounts[idx].quota_source = "per_model"
+        }
+        rep.accounts[idx].models.push(QuotaModel {
+            model: e.model.clone(), instance_id: e.instance_id.clone(), provider: e.provider.clone(),
+            provider_instance_id: e.provider_instance_id.clone(), host: e.host.clone(), hosts: e.hosts.clone(),
+            role_tags: e.role_tags.clone(), tokens_5h: e.tokens_5h, tokens_7d: e.tokens_7d,
+            active_sessions_5h: e.active_sessions_5h, sessions_7d: e.sessions_7d,
+            recent_429: e.recent_429, context_limit_hits: e.context_limit_hits,
+            last_429_at: e.last_429_at.clone(), last_context_limit_at: e.last_context_limit_at.clone(),
+            cooldown_active: e.cooldown_active, rate_limited: e.rate_limited, reading_ns: e.reading_ns,
+            resets_at: e.resets_at.clone(), resets_in_min: e.resets_in_min, status,
+            quota_source: e.quota_source.clone(), headroom_pct: pct,
+        })
+    }
+    rep.entries.clear()
+    std.json.encode(rep)
+}
+
+// Accept both grouped reports and the original flat format for --merge-quota.
+pub fn decode_quota_report(text: str) -> QuotaReport fails { std.json.Bad } {
+    let root = std.json.Cursor.new(text)
+    if root.opt_field("accounts")?.is_none() { let _ = root.field("entries")? }
+    let rep = std.json.decode<QuotaReport>(text)?
+    for a in rep.accounts {
+        for m in a.models {
+            let (c5, c7) = model_soft_caps(m.model)
+            rep.entries.push(QuotaEntry {
+                instance_id: m.instance_id.clone(), provider_instance_id: m.provider_instance_id.clone(),
+                provider: m.provider.clone(), model: m.model.clone(), host: m.host.clone(), hosts: m.hosts.clone(),
+                role_tags: m.role_tags.clone(), account_pool: a.shared_pool.clone(),
+                tokens_5h: m.tokens_5h, tokens_7d: m.tokens_7d, active_sessions_5h: m.active_sessions_5h,
+                sessions_7d: m.sessions_7d, account_tokens_5h: a.tokens_5h, account_tokens_7d: a.tokens_7d,
+                billed_5h: a.billed_5h, billed_7d: a.billed_7d, burn_tokens_per_min: a.burn_tokens_per_min,
+                cap_5h: c5, cap_7d: c7, recent_429: m.recent_429, context_limit_hits: m.context_limit_hits,
+                last_429_at: m.last_429_at.clone(), last_context_limit_at: m.last_context_limit_at.clone(),
+                cooldown_active: m.cooldown_active, rate_limited: m.rate_limited, reading_ns: m.reading_ns,
+                resets_at: m.resets_at.clone(), resets_in_min: m.resets_in_min,
+                quota_source: if m.status == "unknown" { "unknown" } else { m.quota_source.clone() },
+                headroom_pct: m.headroom_pct ?? 100.0, account_headroom_pct: m.headroom_pct ?? 100.0,
+            })
+        }
+    }
+    rep.accounts.clear()
+    rep
+}

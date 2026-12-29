@@ -1,9 +1,8 @@
 namespace broute
 
-// Strict latest-model supersession engine and TOML/JSON policy parser.
-// Hard invariant: once a newer version of a model family exists in the catalog,
-// policy, or history, older versions of that same family are marked superseded
-// and NEVER recommended, picked, or emitted as spin fallbacks.
+// Newer family versions supersede unconfigured models. Explicit qualifications,
+// allowlists and fallback ladders survive automatic filtering. A deprecation
+// overrides qualifications and allowlists unless pinned or in the fallback order.
 
 pub struct ModelFamilyVer {
     pub valid: bool,
@@ -261,6 +260,7 @@ pub fn build_supersession_index(
 ) -> SupersessionIndex {
     let explicit_dep: Map<str, str> = Map.new<str, str>()
     let allowed: Set<str> = Set.new<str>()
+    let configured = Set.new<str>()
     let pinned: Set<str> = Set.new<str>()
     let has_allowlist: bool = false
     let no_supersede: bool = false
@@ -277,6 +277,7 @@ pub fn build_supersession_index(
         no_supersede = p.no_supersede
         for r in p.rules {
             for qm in r.qualified_models {
+                configured.insert(base_model_name(qm))
                 if qm.len() > 0u64 && seen.insert(qm.clone()) {
                     all_models.push(qm.clone())
                 }
@@ -285,6 +286,7 @@ pub fn build_supersession_index(
         for am in p.allowed_models {
             let trimmed = am.trim()
             if trimmed.len() > 0u64 {
+                configured.insert(base_model_name(trimmed))
                 has_allowlist = true
                 allowed.insert(trimmed.clone())
                 allowed.insert(base_model_name(trimmed))
@@ -330,6 +332,11 @@ pub fn build_supersession_index(
         }
     }
 
+    // An explicit deprecation still takes precedence over a qualification.
+    for model in all_models {
+        let base = base_model_name(model)
+        if configured.contains(base) && !explicit_dep.contains(base) { pinned.insert(base) }
+    }
     for em in extra_models {
         let t = em.trim()
         if t.len() > 0u64 && t != "unknown" && t != "<synthetic>" && seen.insert(t.clone()) {
@@ -760,4 +767,22 @@ pub fn load_policy_config(path: str) -> PolicyConfig needs { std.sys.Fs } fails 
         return std.json.decode<PolicyConfig>(trimmed)?
     }
     parse_policy_toml(text)
+}
+
+pub fn filter_explanations(idx: SupersessionIndex, models: Vec<str>, policy: Option<PolicyConfig>) -> Vec<str> {
+    let details = Vec.new<str>()
+    for model in models {
+        let replacement = superseded_by_of(idx, model) ?? "upstream snapshot"
+        let rule = "newer family version"
+        if policy is .Some(p) {
+            for dep in p.deprecated {
+                if base_model_name(dep.model) == base_model_name(model) {
+                    rule = "policy.deprecated ${dep.reason}"
+                    break
+                }
+            }
+        }
+        details.push("$model -> $replacement ($rule)")
+    }
+    details
 }

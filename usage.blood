@@ -181,6 +181,7 @@ pub fn overlay_usage(data: UsageSnapshot, policy: Option<PolicyConfig>, now: i64
         if r.source == "snapshot" {
             rows[i].headroom_pct = r.pct
             rows[i].account_headroom_pct = r.pct
+            rows[i].eta_to_5h_cap_min = .None
             rows[i].quota_source = r.source
             rows[i].reading_ns = r.at
             rows[i].resets_in_min = reset_minutes(usage_time(r.reset), now)

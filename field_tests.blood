@@ -67,13 +67,13 @@ test "field compact json with optional candidate details and quota cache bypass"
         assert text.len() <= 750u64 && !text.contains("candidates")
         let result = std.json.decode<PickResult>(text)?
         assert result.quota_cache_age_s.is_some()
-        assert result.quota_headroom_pct == 42.0 && result.recent_429 == 1u64
+        assert result.quota_headroom_pct == .Some(42.0) && result.recent_429 == 1u64
         for flag in ["--verbose", "--candidates"] {
             std.sys.Stdio.Capture.clear_stdout()
             assert dispatch_cli(["pick", "--role", "worker", "--instance", "a:codex:/logs", "--no-quota-cache", flag.clone(), "--json"]) == 0u8
             let detail = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
             assert detail.quota_cache_age_s.is_none() && detail.candidates.len() == 2u64
-            assert detail.recent_429 == 0u64 && detail.quota_headroom_pct == 80.0
+            assert detail.recent_429 == 0u64 && detail.quota_headroom_pct.is_none() && detail.status == "unknown"
         }
     }
 }
@@ -156,6 +156,9 @@ test "field lazy T3 refresh honors opt out and separates completion from verifie
         assert routing_matrix("", true, "", .None)?.t3_runs == 0u64
         std.sys.Clock.TestControl.advance(std.time.Duration { ns: 1801000000000i64 })
         assert routing_matrix("", false, "", .None)?.t3_runs == 0u64
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "code", "--json"]) == 0u8
+        assert read_matrix("")?.t3_runs == 0u64
         assert dispatch_cli(["matrix", "--json"]) == 0u8
         assert read_matrix("")?.t3_runs == 1u64
     }

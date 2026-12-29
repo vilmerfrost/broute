@@ -71,12 +71,13 @@ pub fn load_active_streak(mut req: RouteRequest) -> bool needs { std.sys.Fs } {
 pub fn compare_routes(a: PickCandidate, b: PickCandidate) -> std.Ordering {
     if a.blocked != b.blocked { return if a.blocked { .Greater } else { .Less } }
     if a.cooldown_active != b.cooldown_active { return if a.cooldown_active { .Greater } else { .Less } }
+    if (a.status == "unknown") != (b.status == "unknown") { return if a.status == "unknown" { .Greater } else { .Less } }
     if a.score > b.score { return .Less }
     if a.score < b.score { return .Greater }
     if a.tier < b.tier { return .Less }
     if a.tier > b.tier { return .Greater }
-    if a.quota_headroom_pct > b.quota_headroom_pct { return .Less }
-    if a.quota_headroom_pct < b.quota_headroom_pct { return .Greater }
+    if (a.quota_headroom_pct ?? 0.0) > (b.quota_headroom_pct ?? 0.0) { return .Less }
+    if (a.quota_headroom_pct ?? 0.0) < (b.quota_headroom_pct ?? 0.0) { return .Greater }
     if a.recent_429 < b.recent_429 { return .Less }
     if a.recent_429 > b.recent_429 { return .Greater }
     std.bytes.cmp(a.instance_id, b.instance_id)

@@ -9,9 +9,9 @@ Before writing or editing Blood code, run:
 Never guess Rust, Zig, or Go syntax.
 
 ## Engineering Skill
-Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.25` engineering laws and shipping gate.
+Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.26` engineering laws and shipping gate.
 
-## Blood `0.0.25` Hard Laws
+## Blood `0.0.26` Hard Laws
 - Keep new or edited functions `<= 450` lines with minimal `needs` (convention; only `btest`'s torture suite checks it mechanically, at `<= 500` lines for `fn`/`pub fn` in its own top-level files; prevents cold `--release` OOM).
 - Keep `provide { std.sys.Host }` strictly in `main.blood` and `test` blocks — never inside exported library functions.
 - Run `blood check && blood lint && blood test` (`0` lint findings) after edits (auto-syncs disk).
@@ -25,9 +25,9 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 
 ## Repo-Specific Notes (`broute`)
 
-- Run `blood show broute.route_fleet` and `blood map --hotspots` before editing the picker. Use Blood 0.0.25 and SQLite with JSON functions for tests.
-- Rank exact models by role and language. Never use cost, token spend, remaining quota or historical 429 counts in quality scores. Prefer healthy sibling accounts and change models only after active blocks exhaust the qualified model's fleet.
-- Keep T3 projection reads in `t3_ingest.blood` read-only and immutable. Exclude native helper threads. Keep verified outcomes separate from run status. Only sync and learn may replace the local JSONL outcome snapshot. CLI pick and matrix may refresh the default private matrix after 30 minutes or on first use. Never persist the optional JSON outcomes overlay. Keep explicit matrices read-only and test both opt-outs.
+- Run `blood show broute.route_fleet` and `blood map --hotspots` before editing the picker. Use Blood 0.0.26 and SQLite with JSON functions for tests.
+- Rank exact models by role and language. Never use cost, token spend, remaining quota or historical 429 counts in quality scores. Rank known available accounts ahead of unknown accounts. Prefer healthy siblings within each availability group.
+- Keep T3 projection reads in `t3_ingest.blood` read-only and immutable. Exclude native helper threads. Keep verified outcomes separate from run status. Only sync and learn may replace the local JSONL outcome snapshot. CLI pick can build a missing matrix. Matrix also refreshes it after 30 minutes. Never persist the optional JSON outcomes overlay. Keep explicit matrices read-only and test both opt-outs.
 - Test pivots at three and reroutes at five identical failures. Include a reset case and an incremental watch escalation. Measure the 2 ms offline routing target separately from process startup. Timing assertions must allow at least 5000 ms.
 - Preserve multi-provider account-shift-first routing (`--live-quota`), zero superseded-model selection, incremental `pread` spin detection, and `BROUTE_OFF=1` scoping (`pick` and MCP only; does NOT stop `spin-check`/`quota`).
 - The quota cache lists local transcript paths: keep it and its staging file at mode `0600` (`write_private_atomic`), never `std.sys.Fs.write_atomic` (always `0644`). `--merge-quota` counts byte-identical snapshots once.
@@ -37,7 +37,9 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - Keep `package.blood` `version` equal to `VERSION` in `types.blood`.
 - Keep unit tests in `route_tests.blood`, `slice2_tests.blood`, `watch_quota_tests.blood`, `skill_routing_tests.blood`, `account_tests.blood`, `field_tests.blood`, `usage_tests.blood` and `live_quota_tests.blood` passing with `0` lint findings.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, account IDs, client names, or secrets.
-- Only `quota --live` and `watch --live` may replace schema 1 usage snapshots. Stage them at mode `0600` outside the schema 3 local cache. Test source precedence and expiry in `pick`, `quota` and `status`. Apply model windows only to matching candidates. Keep Claude and Codex accounts separate unless explicitly pooled.
+- Only `quota --live` and `watch --live` may replace schema 1 usage snapshots. Stage them at mode `0600` outside the schema 4 local cache. Test source precedence and expiry in `pick`, `quota` and `status`. Apply model windows only to matching candidates. Keep Claude and Codex accounts separate unless explicitly pooled.
 - Test live probe failures independently. Keep account email matching in memory, reject redirects and non-loopback URLs, and preserve only unexpired last-good windows. Never call live probes from pick.
 
-For 1.3.0, verify compact `pick --json` stays within 750 bytes on representative routes. Request `--verbose` or `--candidates` for full lists. Keep coding at or below high effort. Test documentation aliases, the security review prior, Sonnet 5.6 and Sol 6.2.
+For 1.5.0, verify compact `pick --json` stays within 750 bytes on representative routes. Request `--verbose` or `--candidates` for full lists. Keep coding at or below high effort. Test documentation aliases, the security review prior, Sonnet 5.6 and Sol 6.2.
+
+Build with `blood build --release -o broute` before the release test run. The `cli_contract_broute` test exercises that binary when present.

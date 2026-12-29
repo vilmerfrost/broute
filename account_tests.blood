@@ -60,7 +60,7 @@ test "account quota effort aliases and cached sliding burn expire without reread
         let idle = run_quota_instances_cached(insts, 5u64, 7u64, .None, cache, "")
         assert idle.bytes_scanned == 0u64
         assert idle.entries[0u64].burn_tokens_per_min == 0.0
-        assert std.json.encode(idle).contains("\"eta_to_5h_cap_min\":null")
+        assert !quota_json(move idle).contains("eta_to_5h_cap_min")
     }
 }
 
@@ -72,11 +72,11 @@ test "account quota exclusions apply to picks learning and watch fallbacks" {
         write_fixture("/logs/c.jsonl", usage_line("claude-haiku-5-5", 600u64, ts))?
         assert dispatch_cli(["quota", "--claude-dir", "/logs", "--exclude-model", "claude-haiku-*",
             "--exclude-model", "claude-opus-5-6", "--json"]) == 0u8
-        let q = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        let q = decode_quota_report(std.sys.Stdio.Capture.stdout_text()?)?
         assert q.entries.len() == 0u64
         std.sys.Stdio.Capture.clear_stdout()
         assert dispatch_cli(["quota", "--claude-dir", "/logs", "--include-excluded", "--json"]) == 0u8
-        assert std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?.entries.len() == 3u64
+        assert decode_quota_report(std.sys.Stdio.Capture.stdout_text()?)?.entries.len() == 3u64
         std.sys.Stdio.Capture.clear_stdout()
         assert dispatch_cli(["pick", "--verbose", "--task", "Build parser in Blood", "--instance", "a:claude:/logs",
             "--pin-model", "claude-fable-demo", "--exclude-model", "claude-opus-*", "--json"]) == 0u8
@@ -100,13 +100,13 @@ test "account quota native T3 custom root cached pick and explicit precedence" {
         std.sys.Fs.make_dir_all("/fixture/.t3/userdata/providers/codex/metadata")?
         write_fixture("/profiles/writer/projects/chat.jsonl", usage_line("claude-opus-5-6", 300u64, ts_ago(std.time.wall_ns(), 60i64)))?
         assert dispatch_cli(["quota", "--json"]) == 0u8
-        let q = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        let q = decode_quota_report(std.sys.Stdio.Capture.stdout_text()?)?
         assert q.entries.len() == 1u64 && q.entries[0u64].instance_id == "claudeAgent"
         std.sys.Stdio.Capture.clear_stdout()
         assert dispatch_cli(["pick", "--verbose", "--role", "worker", "--lang", "python", "--json"]) == 0u8
         let p = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
         assert p.account_instance == "claudeAgent" && p.provider_instance_id == p.account_instance
-        assert p.burn_tokens_per_min == 10.0 && p.eta_to_5h_cap_min == .Some(2499970.0)
+        assert p.burn_tokens_per_min == 10.0 && p.eta_to_5h_cap_min.is_none() && p.quota_headroom_pct.is_none()
         write_fixture("/manual.toml", "[[instance]]\nid = \"chosen\"\nprovider = \"claude\"\ndir = \"/profiles/writer/projects\"\nprovider_instance_id = \"override\"\n")?
         std.sys.Stdio.Capture.clear_stdout()
         assert dispatch_cli(["pick", "--verbose", "--role", "worker", "--instances", "/manual.toml", "--json"]) == 0u8
@@ -145,7 +145,7 @@ test "account quota remote joins local once and tolerates timeout and invalid JS
         write_fixture("/local/chat.jsonl", log)?
         assert dispatch_cli(["quota", "--instance", "a:claude:/local", "--no-cache",
             "--remote", "ok", "--remote", "offline", "--remote", "duplicate", "--remote", "bad", "--json"]) == 0u8
-        let q = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        let q = decode_quota_report(std.sys.Stdio.Capture.stdout_text()?)?
         assert q.remote_errors.len() == 2u64
         assert q.remote_errors[0u64].contains("offline")
         assert q.remote_errors[1u64].contains("bad")
@@ -154,7 +154,7 @@ test "account quota remote joins local once and tolerates timeout and invalid JS
         for e in q.entries {
             assert e.account_tokens_5h == 900u64 && e.account_tokens_7d == 1200u64
             assert e.burn_tokens_per_min == 30.0
-            assert e.eta_to_5h_cap_min == .Some(24999100.0 / 30.0)
+            assert e.eta_to_5h_cap_min.is_none()
             assert e.headroom_pct == 87.0
         }
     }

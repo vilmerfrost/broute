@@ -2,7 +2,7 @@ namespace broute
 
 // Shared types, constants, formatting helpers, and zero-copy byte utilities for broute.
 
-pub const VERSION: str = "1.3.0"
+pub const VERSION: str = "1.5.0"
 pub const STREAM_BUF_CAP: u64 = 262144u64
 pub const MAX_LINE_BYTES: u64 = 4194304u64
 pub const ZERO_EDIT_BURN_THRESHOLD: u64 = 40000u64
@@ -165,7 +165,7 @@ pub struct SpinReport {
 
 @derive(std.Eq, std.Json)
 pub struct QuotaEntry {
-    pub quota_source: str = "estimate",
+    pub quota_source: str = "supplied",
     pub resets_at: Option<str> = .None,
     pub resets_in_min: Option<i64> = .None,
     pub reading_ns: i64 = 0i64,
@@ -188,6 +188,7 @@ pub struct QuotaEntry {
     pub cap_5h: f64 = 0.0,
     pub cap_7d: f64 = 0.0,
     pub burn_tokens_per_min: f64 = 0.0,
+    @std.Json(omit_empty)
     pub eta_to_5h_cap_min: Option<f64> = .None,
     pub recent_429: u64 = 0u64,
     pub rate_limited: bool = false,
@@ -228,7 +229,11 @@ pub struct QuotaReport {
     pub total_recent_429: u64 = 0u64,
     pub total_context_limit_hits: u64 = 0u64,
     pub elapsed_ms: f64,
-    pub entries: Vec<QuotaEntry>,
+    @std.Json(omit_empty)
+    pub entries: Vec<QuotaEntry> = Vec.new<QuotaEntry>(),
+    pub accounts: Vec<QuotaAccount> = Vec.new<QuotaAccount>(),
+    @std.Json(omit_empty)
+    pub filter_reasons: Vec<str> = Vec.new<str>(),
     pub superseded_filtered: Vec<str> = Vec.new<str>(),
 }
 
@@ -299,6 +304,8 @@ pub struct PolicyConfig {
 
 @derive(std.Eq, std.Json)
 pub struct PickCandidate {
+    pub shared_pool: str = "",
+    pub status: str = "unknown",
     pub quota_source: str = "default",
     pub resets_at: Option<str> = .None,
     pub resets_in_min: Option<i64> = .None,
@@ -309,7 +316,7 @@ pub struct PickCandidate {
     pub model: str,
     pub score: f64,
     pub win_rate: f64,
-    pub quota_headroom_pct: f64,
+    pub quota_headroom_pct: Option<f64> = .None,
     pub recent_429: u64,
     pub cooldown_active: bool = false,
     pub sessions: u64,
@@ -317,11 +324,13 @@ pub struct PickCandidate {
 
 @derive(std.Eq, std.Json)
 pub struct PickResult {
+    pub shared_pool: str = "",
+    pub status: str = "unknown",
     pub quota_source: str = "default",
     pub resets_at: Option<str> = .None,
     pub resets_in_min: Option<i64> = .None,
     pub win_rate: f64 = 0.0,
-    pub quota_headroom_pct: f64 = 0.0,
+    pub quota_headroom_pct: Option<f64> = .None,
     pub quota_cache_age_s: Option<i64> = .None,
     pub recent_429: u64 = 0u64,
     pub cooldown_active: bool = false,
@@ -331,6 +340,7 @@ pub struct PickResult {
     pub account_instance: str = "",
     pub provider_instance_id: str = "",
     pub burn_tokens_per_min: f64 = 0.0,
+    @std.Json(omit_empty)
     pub eta_to_5h_cap_min: Option<f64> = .None,
     pub fallback_model: str = "",
     pub confidence: str = "prior",
@@ -343,6 +353,8 @@ pub struct PickResult {
     pub instance_id: str = "",
     pub provider: str = "",
     pub model: str,
+    pub filter_reasons: Vec<str> = Vec.new<str>(),
+    pub unknown_fallbacks: Vec<str> = Vec.new<str>(),
     pub fallbacks: Vec<str> = Vec.new<str>(),
     pub reason: str,
     pub latency_us: u64,

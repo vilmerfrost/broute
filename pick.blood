@@ -426,13 +426,6 @@ pub fn route_fleet(
     // Filter superseded & disallowed models strictly (100% guarantee).
     let sup_seen: Set<str> = Set.new<str>()
     let superseded_filtered: Vec<str> = Vec.new<str>()
-    if quota is .Some(snap) {
-        for sf in snap.superseded_filtered {
-            if sup_seen.insert(sf.clone()) {
-                superseded_filtered.push(sf.clone())
-            }
-        }
-    }
     for km in all_known {
         if is_model_superseded(sup_idx, km) && sup_seen.insert(km.clone()) {
             superseded_filtered.push(km.clone())
@@ -500,14 +493,18 @@ pub fn route_fleet(
                 provider = inst.provider.clone()
             } else { j = j + 1u64 }
             let reading = lookup_quota_for_instance(quota, id, model, now)
-            if request.usage.schema == 1u64 {
-                let key = if label != "" { label.clone() } else { id.clone() }
-                apply_usage(request.usage, key, provider, pool_override(policy, label, id), now, model, mut reading)
-            }
+            let key = if label != "" { label.clone() } else { id.clone() }
+            let mapped = pool_override(policy, label, id)
+            let pool = if mapped != "" { mapped.clone() } else { default_pool(key, provider) }
+            apply_usage(request.usage, key, provider, mapped, now, model, mut reading)
+            let status = quota_status(reading.source, reading.pct, reading.cooldown)
+            let unavailable = status == "blocked" || reading.cooldown
+
             candidates.push(PickCandidate {
                 instance_id: id, provider: provider, model: model.clone(), tier: tier_idx,
-                score: round3(est.score), win_rate: round3(est.done_rate), blocked: blocked,
-                quota_headroom_pct: round2(reading.pct), recent_429: reading.hits, cooldown_active: reading.cooldown, sessions: est.n,
+                score: round3(est.score), win_rate: round3(est.done_rate), blocked: blocked || unavailable,
+                shared_pool: pool, status: status.clone(),
+                quota_headroom_pct: if status == "unknown" { .None } else { .Some(round2(reading.pct)) }, recent_429: reading.hits, cooldown_active: reading.cooldown, sessions: est.n,
                 quota_source: reading.source, resets_in_min: reset_minutes(usage_time(reading.reset), now),
                 resets_at: reading.reset,
             })
@@ -521,7 +518,6 @@ pub fn route_fleet(
     let top_provider = if available { candidates[0u64].provider.clone() } else { "" }
     let provider_id = ""
     let burn = 0.0
-    let eta: Option<f64> = .None
     if available {
         for inst in instances {
             if inst.id == top_instance { provider_id = inst.provider_instance_id.clone() }
@@ -532,7 +528,6 @@ pub fn route_fleet(
                 if top_instance == "" && base_model_name(e.model) != base_model_name(candidates[0u64].model) { continue }
                 if provider_id == "" { provider_id = e.provider_instance_id.clone() }
                 burn = e.burn_tokens_per_min
-                eta = e.eta_to_5h_cap_min
                 break
             }
         }
@@ -555,11 +550,13 @@ pub fn route_fleet(
     if !available && guards.contains("no_sole_security_review") { guards.push("require_dual_review") }
 
     let fallbacks: Vec<str> = Vec.new<str>()
+    let unknown_fallbacks = Vec.new<str>()
     let fb_seen: Set<str> = Set.new<str>()
     let fi: u64 = 1u64
     while fi < candidates.len() {
         let c = candidates[fi]
         if !c.blocked && !c.cooldown_active && c.model != top_model && fb_seen.insert(c.model.clone()) {
+            if c.status == "unknown" { unknown_fallbacks.push(c.model.clone()) }
             fallbacks.push(c.model.clone())
         }
         fi = fi + 1u64
@@ -568,13 +565,15 @@ pub fn route_fleet(
     let reason: str = if available {
         let top = candidates[0u64]
         let quality_pct = fmt_fixed1(top.score * 100.0)
-        let q_pct = fmt_fixed1(top.quota_headroom_pct)
+        let q_pct = if top.quota_headroom_pct is .Some(v) { "${fmt_fixed1(v)}%" } else { "unknown" }
         let inst_part: str = if top.instance_id.len() > 0u64 { "instance=${top.instance_id}, " } else { "" }
         let tag_part: str = if required_tag.len() > 0u64 { "tag=${required_tag}, " } else { "" }
-        if top.cooldown_active || top.quota_headroom_pct < 10.0 {
-            "qualified for ${bname} (${inst_part}${tag_part}quality=${quality_pct}%, n=${top.sessions}, quota=${q_pct}%, cooldown=${top.cooldown_active} — qualified-only; quota tight)"
+        if top.status == "unknown" {
+            "qualified-only: ${bname} (${inst_part}${tag_part}quality=${quality_pct}%, n=${top.sessions}, quota=unknown)"
+        } else if top.cooldown_active || (top.quota_headroom_pct ?? 100.0) < 10.0 {
+            "qualified for ${bname} (${inst_part}${tag_part}quality=${quality_pct}%, n=${top.sessions}, quota=${q_pct}, cooldown=${top.cooldown_active} — qualified-only; quota tight)"
         } else {
-            "qualified for ${bname} (${inst_part}${tag_part}quality=${quality_pct}%, n=${top.sessions}, quota=${q_pct}%, 429=${top.recent_429})"
+            "qualified for ${bname} (${inst_part}${tag_part}quality=${quality_pct}%, n=${top.sessions}, quota=${q_pct}, 429=${top.recent_429})"
         }
     } else if required_tag.len() > 0u64 {
         "no enabled qualified instance matched tag '${required_tag}' for ${bname}"
@@ -589,13 +588,16 @@ pub fn route_fleet(
         account_instance: top_instance.clone(),
         provider_instance_id: provider_id,
         burn_tokens_per_min: burn,
-        eta_to_5h_cap_min: eta,
         fallback_model: if fallbacks.len() > 0u64 { fallbacks[0u64].clone() } else { "" },
         win_rate: if available { candidates[0u64].win_rate } else { 0.0 },
         quota_source: if available { candidates[0u64].quota_source.clone() } else { "default" },
         resets_at: if available { candidates[0u64].resets_at.clone() } else { .None },
         resets_in_min: if available { candidates[0u64].resets_in_min } else { .None },
-        quota_headroom_pct: if available { candidates[0u64].quota_headroom_pct } else { 0.0 },
+        quota_headroom_pct: if available { candidates[0u64].quota_headroom_pct } else { .None },
+        status: if available { candidates[0].status.clone() } else { "unavailable" },
+        shared_pool: if available { candidates[0].shared_pool.clone() } else { "" },
+        unknown_fallbacks,
+        filter_reasons: filter_explanations(sup_idx, superseded_filtered, policy),
         recent_429: if available { candidates[0u64].recent_429 } else { 0u64 },
         cooldown_active: available && candidates[0u64].cooldown_active,
         confidence: confidence, sample_n: n, quality_score: score,
@@ -624,8 +626,9 @@ pub fn load_quota_snapshot(path: str) -> QuotaSnapshot needs { std.sys.Fs } fail
 pub fn load_mapped_quota(path: str, policy: Option<PolicyConfig>) -> QuotaSnapshot
     needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let text = std.sys.Fs.read_text(path)?
-    // Reports and hand-authored snapshots share the entries envelope.
-    let snap = std.json.decode<QuotaSnapshot>(text)?
+    let snap = if std.json.Cursor.new(text).opt_field("accounts")?.is_some() {
+        quota_snapshot_from_report(decode_quota_report(text)?)
+    } else { std.json.decode<QuotaSnapshot>(text)? }
     let i = 0u64
     while i < snap.entries.len() {
         let mapped = pool_override(policy, snap.entries[i].provider_instance_id, snap.entries[i].instance_id)
@@ -665,6 +668,8 @@ pub fn format_pick_result(res: PickResult) -> str {
     }
     out.push_byte(10u8)
 
+    if res.shared_pool != "" { out.push_str("shared_pool: ${res.shared_pool}\n") }
+    if !res.unknown_fallbacks.is_empty() { out.push_str("unknown headroom: ${std.text.join(res.unknown_fallbacks, ", ")}\n") }
     out.push_str("fallbacks: ")
     if res.fallbacks.len() == 0u64 {
         out.push_str("(none)")
@@ -675,7 +680,7 @@ pub fn format_pick_result(res: PickResult) -> str {
 
     if res.superseded_filtered.len() > 0u64 {
         out.push_str("superseded_filtered: ")
-        out.push_str(std.text.join(res.superseded_filtered, ", "))
+        out.push_str(std.text.join(res.filter_reasons, ", "))
         out.push_byte(10u8)
     }
 

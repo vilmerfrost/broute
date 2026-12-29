@@ -23,7 +23,7 @@ test "skill_quality_ignores_spend_and_rotates_three_accounts" {
         let snap = QuotaSnapshot { entries: [
             QuotaEntry { model: opus.clone(), instance_id: "a", headroom_pct: 3.0, recent_429: 7u64, tokens_5h: 9000000u64 },
             QuotaEntry { model: opus.clone(), instance_id: "b", headroom_pct: 2.0 },
-            QuotaEntry { model: opus.clone(), instance_id: "c", headroom_pct: 0.0 },
+            QuotaEntry { model: opus.clone(), instance_id: "c", headroom_pct: 1.0 },
             QuotaEntry { model: astra.clone(), instance_id: "d", headroom_pct: 100.0 },
         ] }
         let baseline = sample_pick(SkillMatrix {}, RouteRequest {})

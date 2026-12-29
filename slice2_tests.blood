@@ -24,11 +24,15 @@ test "supersession_never_picks_or_suggests_older_versions_even_at_100pct_vs_1pct
         policy_toml.push_str("model = \"legacy-custom-1\"\n")
         policy_toml.push_str("superseded_by = \"claude-opus-5-6\"\n")
         policy_toml.push_str("reason = \"retired\"\n")
+        for (old, replacement) in [("claude-opus-5-5", "claude-opus-5-6"), ("gpt-6.2-astra", "gpt-6.3-astra"),
+            ("claude-sonnet-4-6", "claude-sonnet-5-6"), ("gemini-3-neon", "gemini-4-neon")] {
+            policy_toml.push_str("[[deprecated]]\nmodel = \"$old\"\nsuperseded_by = \"$replacement\"\n")
+        }
         write_fixture("/s2/policy.toml", bytes_to_str(policy_toml))?
 
         let pol = load_policy_config("/s2/policy.toml")?
         assert pol.rules.len() == 1u64
-        assert pol.deprecated.len() == 1u64
+        assert pol.deprecated.len() == 5u64
 
         // Adversarial quota: flagship claude-opus-5-6 & gpt-6.3-astra & gemini-4-neon at 1% headroom,
         // while superseded claude-opus-5-5, gpt-6.2-astra, claude-sonnet-4-6, gemini-3-neon are at 100%!
@@ -109,19 +113,20 @@ test "supersession_never_picks_or_suggests_older_versions_even_at_100pct_vs_1pct
         std.sys.Stdio.Capture.clear_stdout()
         let rc_q = dispatch_cli(["quota", "--instance", "claude-1:claude:/s2_claude", "--json"])
         assert rc_q == 0u8
-        let q_dec = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        let q_dec = decode_quota_report(std.sys.Stdio.Capture.stdout_text()?)?
         assert q_dec.superseded_filtered.contains("claude-opus-5-5")
         for e in q_dec.entries {
             assert e.model != "claude-opus-5-5"
         }
 
-        // Verify [[allowed_models]] in policy.toml restricts active picks while still rejecting superseded models.
+        // Verify [[allowed_models]] in policy.toml preserves explicitly requested versions.
         let allow_toml = "[[allowed_models]]\nmodel = \"claude-opus-5-5\"\n[[allowed_models]]\nmodel = \"gpt-6.3-astra\"\n"
         write_fixture("/s2/allow.toml", allow_toml)?
         let allow_pol = load_policy_config("/s2/allow.toml")?
-        let res_allow = pick_model_fleet(.None, "Implement multi-file auth migration", ["a.ts", "b.ts", "c.ts", "d.ts"], .Some(quota), .Some(allow_pol), Vec.new<InstanceConfig>(), "")
-        assert res_allow.model == "gpt-6.3-astra"
-        assert res_allow.candidates.len() == 1u64
+        let res_allow = pick_model_fleet(.None, "Implement multi-file auth migration", ["a.ts", "b.ts", "c.ts", "d.ts"], .Some(quota), .Some(allow_pol.clone()), Vec.new<InstanceConfig>(), "")
+        assert res_allow.model == "gpt-6.3-astra" && res_allow.candidates.len() == 1u64
+        assert is_model_eligible(build_supersession_index(.Some(allow_pol), []), "claude-opus-5-5")
+        assert !res_allow.superseded_filtered.contains("claude-opus-5-5")
     }
 }
 
@@ -254,7 +259,7 @@ test "custom_instances_antigravity_fenced_factory_droid_muse_and_incremental_wat
         std.sys.Stdio.Capture.clear_stdout()
         let rc_q = dispatch_cli(["quota", "--instances", "/custom/instances.toml", "--json"])
         assert rc_q == 0u8
-        let qrep = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        let qrep = decode_quota_report(std.sys.Stdio.Capture.stdout_text()?)?
         assert qrep.files_scanned == 3u64
         assert qrep.entries.len() == 3u64
         let seen_insts: Set<str> = Set.new<str>()
@@ -378,6 +383,7 @@ test "mcp_slice2_instance_id_supersession_tag_explicit_and_broute_off" {
         write_fixture("/mcp2/instances.toml", inst_toml)?
 
         let pol_toml = "[[rules]]\nbucket = \"blood_pkg\"\nqualified_models = [\"claude-opus-5-5\", \"claude-opus-5-6\", \"gpt-6.3-astra\", \"gemini-4-neon\"]\n"
+        pol_toml.push("[[deprecated]]\nmodel = \"claude-opus-5-5\"\nsuperseded_by = \"claude-opus-5-6\"\n")
         write_fixture("/mcp2/policy.toml", pol_toml)?
 
         let reqs = std.bytes.Bytes.with_capacity(4096u64)
@@ -421,7 +427,7 @@ test "mcp_slice2_instance_id_supersession_tag_explicit_and_broute_off" {
         assert !p3.overridden
 
         // 4. Quota filters out claude-opus-5-5 cleanly
-        let q4 = std.json.decode<QuotaReport>(extract_mcp_tool_text(lines[3u64])?)?
+        let q4 = decode_quota_report(extract_mcp_tool_text(lines[3u64])?)?
         assert q4.superseded_filtered.contains("claude-opus-5-5")
         for e in q4.entries { assert e.model != "claude-opus-5-5" }
 
@@ -465,7 +471,7 @@ test "pinned_fallback_model_never_superseded_by_newer_minor_in_logs" {
 
         let rc_q = dispatch_cli(["quota", "--instance", "codex-1:codex:/pin_codex", "--pin-model", "gpt-6.1-sol", "--json"])
         assert rc_q == 0u8
-        let qrep = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        let qrep = decode_quota_report(std.sys.Stdio.Capture.stdout_text()?)?
         assert !qrep.superseded_filtered.contains("gpt-6.1-sol")
         let saw_61: bool = false
         let saw_62: bool = false
@@ -550,7 +556,7 @@ test "quota_instance_label_mapping_explicit_and_t3_settings" {
         // 1. Auto-read T3 metadata read-only during `broute quota`
         let rc_auto = dispatch_cli(["quota", "--json"])
         assert rc_auto == 0u8
-        let rep_auto = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        let rep_auto = decode_quota_report(std.sys.Stdio.Capture.stdout_text()?)?
         let saw_codex: bool = false
         let saw_alt: bool = false
         for e in rep_auto.entries {
@@ -568,7 +574,7 @@ test "quota_instance_label_mapping_explicit_and_t3_settings" {
         std.sys.Stdio.Capture.clear_stdout()
         let rc_map = dispatch_cli(["quota", "--instance-map", "/fixtures/demo/map.json", "--json"])
         assert rc_map == 0u8
-        let rep_map = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        let rep_map = decode_quota_report(std.sys.Stdio.Capture.stdout_text()?)?
         let saw_c1: bool = false
         let saw_c2: bool = false
         for e in rep_map.entries {

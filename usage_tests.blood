@@ -136,7 +136,7 @@ test "usage CLI discovery precedence, policy pooling, status alias and compact p
         write_fixture("/a/chat.jsonl", usage_line_for_pool(ts))?
         write_fixture("/b/chat.jsonl", usage_line_for_pool(ts))?
         assert dispatch_cli(["status", "--instance", "a:claude:/a", "--instance", "b:claude:/b", "--json"]) == 0u8
-        let q = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        let q = decode_quota_report(std.sys.Stdio.Capture.stdout_text()?)?
         assert q.entries.len() == 2u64
         for e in q.entries {
             assert e.headroom_pct == 56.0 && e.account_tokens_5h == 200u64 && e.quota_source == "snapshot"
@@ -150,7 +150,7 @@ test "usage CLI discovery precedence, policy pooling, status alias and compact p
             let raw = std.sys.Stdio.Capture.stdout_text()?
             let pick = std.json.decode<PickResult>(raw)?
             assert raw.len() <= 750u64 && pick.quota_source == "snapshot"
-            assert pick.quota_headroom_pct == (if flag { 41.0 } else { 76.0 })
+            assert pick.quota_headroom_pct == .Some(if flag { 41.0 } else { 76.0 })
             assert pick.resets_in_min == .Some(61i64) && pick.resets_at == .Some("2023-11-14T23:13:51Z")
         }
     }
@@ -173,5 +173,74 @@ test "usage newest provider reading supersedes older exhaustion but a real 429 s
     let blocked = Map.new<str, AccountPool>()
     collect_account_usage(mut blocked, rows)
     apply_account_usage(blocked, mut rows)
-    for e in rows { assert e.headroom_pct == 10.0 && e.cooldown_active && e.quota_source == "provider" }
+    for e in rows { assert e.headroom_pct == 88.0 && e.cooldown_active && e.quota_source == "provider" }
+}
+
+test "grouped_quota_live_unknown_and_roundtrip" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let q = run_quota_instances([], 5u64, 7u64, .None)
+        for id in ["antigravity", "antigravity-fenced"] {
+            q.entries.push(QuotaEntry { model: "gemini-4-neon", instance_id: id.clone(), provider: "antigravity", quota_source: "estimate",
+                headroom_pct: 0.0, account_tokens_7d: 6550000000u64 })
+        }
+        q.entries.push(QuotaEntry { model: "claude-opus-5-6", instance_id: "a", provider: "claude",
+            headroom_pct: 0.0, account_tokens_5h: 63000000u64, cap_5h: 25000000.0, eta_to_5h_cap_min: .Some(0.0) })
+        let usage = UsageSnapshot { schema: 1u64, accounts: [
+            UsageAccount { id: "a", provider: "claude", status: "ok", windows: [
+                UsageWindow { kind: "session", used_percent: .Some(60.0) },
+            ] },
+        ] }
+        overlay_usage(usage, .None, std.time.wall_ns(), mut q.entries)
+        let json = quota_json(move q)
+        assert !json.contains("cap_5h") && !json.contains("cap_7d") && !json.contains("eta_to_5h_cap_min")
+        assert !json.contains("\"entries\"") && json.contains("\"headroom_pct\":null")
+        let report = std.json.decode<QuotaReport>(json)?
+        assert report.accounts.len() == 2u64
+        let a = report.accounts[0]
+        assert a.shared_pool == "antigravity" && a.models.len() == 2u64 && a.status == "unknown"
+        assert a.headroom_pct.is_none() && a.tokens_7d == 6550000000u64
+        assert report.accounts[1].headroom_pct == .Some(40.0)
+        assert decode_quota_report(json)?.entries.len() == 3u64
+    }
+}
+
+test "codex_cached_cumulative_tokens_count_once" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let ts = format_ns_rfc3339(std.time.wall_ns())
+        let log = "{\"timestamp\":\"$ts\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.3-astra\"}}\n"
+        for n in [500u64, 1000u64] {
+            log.push("{\"timestamp\":\"$ts\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":$n,\"cached_input_tokens\":$n,\"output_tokens\":10}}}}\n")
+        }
+        write_fixture("/logs/session.jsonl", log)?
+        let q = run_quota_instances([InstanceConfig { id: "c", provider: "codex", dir: "/logs" }], 5u64, 7u64, .None)
+        assert q.entries[0].account_tokens_7d == 1010u64
+        assert q.entries[0].billed_7d == .Some(90u64)
+        assert q.entries[0].eta_to_5h_cap_min.is_none()
+    }
+}
+
+test "live_first_blocked_and_unknown_fallbacks" {
+    provide { std.sys.Env.Test, std.sys.Clock.Live } {
+        let policy = PolicyConfig { fallback_order: ["gemini-4-neon", "gpt-6.1-sol", "gpt-6.2-sol"] }
+        let snap = QuotaSnapshot { entries: [
+            QuotaEntry { model: "gemini-4-neon", instance_id: "antigravity", provider: "antigravity", quota_source: "estimate", headroom_pct: 0.0 },
+            QuotaEntry { model: "gpt-6.3-astra", instance_id: "a", provider: "codex", quota_source: "provider", headroom_pct: 3.0 },
+            QuotaEntry { model: "claude-opus-5-6", instance_id: "b", provider: "claude", quota_source: "provider", headroom_pct: 0.0 },
+        ] }
+        let result = pick_model(.None, "code", [], .Some(snap.clone()), .Some(policy.clone()))
+        assert result.instance_id == "a" && result.status == "ok"
+        assert !result.fallbacks.contains("claude-opus-5-6")
+        assert result.unknown_fallbacks.contains("gemini-4-neon")
+        snap.entries[0].quota_source = "snapshot"
+        let exhausted = pick_model(.None, "code", [], .Some(snap), .Some(policy))
+        assert !exhausted.fallbacks.contains("gemini-4-neon")
+    }
+}
+
+test "explicit_sol_policy_wins_and_explains_filters" {
+    let p = parse_policy_toml("[[rules]]\nbucket = \"tight_fix\"\nqualified_models = [\"gpt-6.1-sol\"]\n")
+    let idx = build_supersession_index(.Some(p), ["gpt-6.2-sol"])
+    assert is_model_eligible(idx, "gpt-6.1-sol")
+    let reasons = filter_explanations(idx, ["claude-opus-5-5"], .None)
+    assert reasons[0].contains("claude-opus-5-5 -> claude-opus-5-6 (newer family version)")
 }
