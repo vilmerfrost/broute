@@ -22,6 +22,9 @@ pub struct McpDisabledPayload {
 pub struct McpPickPayload {
     pub role: str = "",
     pub language: str = "",
+    pub languages: Vec<str> = Vec.new<str>(),
+    pub candidate_count: u64 = 0u64,
+    pub fallback_count: u64 = 0u64,
     pub recommended_effort: str = "",
     pub account_instance: str = "",
     pub fallback_model: str = "",
@@ -94,7 +97,7 @@ priv fn mcp_initialize_result() -> str {
 priv fn mcp_tools_list_result() -> str {
     let b = std.bytes.Bytes.with_capacity(2048u64)
     b.push_str("{\"tools\":[")
-    b.push_str("{\"name\":\"broute_pick\",\"description\":\"Advisory fleet qualification-before-quota model & instance picker with strict latest-model supersession. Honors BROUTE_OFF=1 and never overrides explicit user model choices.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"role\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"session\":{\"type\":\"string\"},\"task\":{\"type\":\"string\",\"description\":\"Task description to classify and route\"},\"files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional target file paths\"},\"explicit_model\":{\"type\":\"string\",\"description\":\"If user explicitly chose a model, preserved without override\"},\"tag\":{\"type\":\"string\",\"description\":\"Optional role/fence tag filter (e.g. fenced, root, worker)\"},\"live_quota\":{\"type\":\"boolean\",\"description\":\"Scan live local transcripts across instances for 5h/7d quota pressure before picking\"},\"quota_json\":{\"type\":\"string\",\"description\":\"Optional path to quota snapshot JSON\"}},\"required\":[\"task\"]}},")
+    b.push_str("{\"name\":\"broute_pick\",\"description\":\"Advisory fleet qualification-before-quota model & instance picker with strict latest-model supersession. Honors BROUTE_OFF=1 and never overrides explicit user model choices.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"role\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"session\":{\"type\":\"string\"},\"task\":{\"type\":\"string\",\"description\":\"Task description to classify and route\"},\"files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"File extensions determine languages and primary code language\"},\"explicit_model\":{\"type\":\"string\",\"description\":\"If user explicitly chose a model, preserved without override\"},\"tag\":{\"type\":\"string\",\"description\":\"Optional role/fence tag filter (e.g. fenced, root, worker)\"},\"compact\":{\"type\":\"boolean\",\"description\":\"Limit candidates to three and fallbacks to two. Counts include all rows.\"},\"live_quota\":{\"type\":\"boolean\",\"description\":\"Scan live local transcripts across instances for 5h/7d quota pressure before picking\"},\"quota_json\":{\"type\":\"string\",\"description\":\"Optional path to quota snapshot JSON\"}},\"required\":[\"task\"]}},")
     b.push_str("{\"name\":\"broute_spin_check\",\"description\":\"Detect spinning/stuck local agent sessions (REPEATED_TOOL_ERROR, ZERO_EDIT_BURN, TEST_THRASH) across multi-provider instances or read watch alerts. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"hours\":{\"type\":\"integer\",\"description\":\"Rolling lookback hours (default 24)\"},\"session\":{\"type\":\"string\",\"description\":\"Optional single session JSONL path\"},\"from_alerts_dir\":{\"type\":\"boolean\",\"description\":\"Read compact alerts from configured --alerts-dir\"}}}},")
     b.push_str("{\"name\":\"broute_quota\",\"description\":\"Read-only empirical 5h/7d fleet quota headroom and 429 cooldown scanner across local multi-account provider instances (filters superseded models). Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"window_hours\":{\"type\":\"integer\",\"description\":\"Short rolling window in hours (default 5)\"},\"weekly_days\":{\"type\":\"integer\",\"description\":\"Weekly rolling window in days (default 7)\"}}}}")
     b.push_str("]}")
@@ -114,6 +117,7 @@ priv fn handle_tool_pick(
     let task: str = ""
     let explicit_model: str = ""
     let tag: str = ""
+    let compact = false
     let live_quota: bool = false
     let quota_json_path: str = ""
     let files: Vec<str> = Vec.new<str>()
@@ -127,6 +131,7 @@ priv fn handle_tool_pick(
             if args.opt_str("task")? is .Some(t) { task = t }
             if args.opt_str("explicit_model")? is .Some(em) { explicit_model = em.trim() }
             if args.opt_str("tag")? is .Some(tg) { tag = tg.trim() }
+            compact = args.bool_or("compact", false)?
             live_quota = args.bool_or("live_quota", false)?
             if args.opt_str("quota_json")? is .Some(qp) { quota_json_path = qp }
             if args.opt_field("files")? is .Some(fc_raw) {
@@ -215,16 +220,18 @@ priv fn handle_tool_pick(
         provider: picked.provider,
         model: eff_model,
         recommended_model: picked.model,
-        role: picked.role, language: picked.language, recommended_effort: picked.recommended_effort,
+        role: picked.role, language: picked.language, languages: picked.languages,
+        recommended_effort: picked.recommended_effort,
+        candidate_count: picked.candidates.len(), fallback_count: picked.fallbacks.len(),
         account_instance: picked.account_instance, fallback_model: picked.fallback_model,
         confidence: picked.confidence, sample_n: picked.sample_n, quality_score: picked.quality_score,
         guardrails: picked.guardrails, elapsed_ms: timer.elapsed_ns().to_f64() / 1000000.0,
         bucket: picked.bucket,
-        fallbacks: picked.fallbacks,
+        fallbacks: if compact && picked.fallbacks.len() > 2 { picked.fallbacks.slice(0, 2) } else { picked.fallbacks },
         superseded_filtered: picked.superseded_filtered,
         reason: eff_reason,
         latency_us: picked.latency_us,
-        candidates: picked.candidates,
+        candidates: if compact && picked.candidates.len() > 3 { picked.candidates.slice(0, 3) } else { picked.candidates },
     }
     info.code = 0
     mcp_tool_result(id_raw, std.json.encode(payload), false)

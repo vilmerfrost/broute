@@ -258,6 +258,28 @@ test "skill_jsonl_stdin_cli_policy_and_mcp_share_offline_matrix" {
     }
 }
 
+test "compact MCP pick and default text bound lists without changing the route" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.Clock.Live, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        let p = pick_model(.None, "code", [], .None, .None)
+        assert p.fallbacks.len() > 2
+        let text = format_pick_result(p)
+        assert text.contains(p.fallbacks[1]) && !text.contains(p.fallbacks[2]) && text.contains("more)")
+        assert pick_text(p, true).contains(p.fallbacks[2])
+        for compact in [false, true] {
+            std.sys.Stdio.Capture.clear_stdout()
+            let request = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"code","files":["a.py","a.yml"],"compact":FLAG}}}"#
+            let line = request.replace("FLAG", if compact { "true" } else { "false" })
+            std.sys.Stdio.Capture.feed_text("$line\n")
+            assert dispatch_cli(["mcp"]) == 0u8
+            let result = std.json.decode<McpPickPayload>(extract_mcp_tool_text(std.sys.Stdio.Capture.stdout_text()?)?)?
+            assert result.model == p.model && result.languages == ["python", "yaml"]
+            assert result.candidate_count == p.candidates.len() && result.fallback_count == p.fallbacks.len()
+            assert result.candidates.len() == (if compact { 3u64 } else { p.candidates.len() })
+            assert result.fallbacks.len() == (if compact { 2u64 } else { p.fallbacks.len() })
+        }
+    }
+}
+
 test "skill_decay_reverses_old_context_limit_history" {
     provide { std.sys.Env.Test, std.sys.Clock.Live } {
         let recent = SkillMatrix {}

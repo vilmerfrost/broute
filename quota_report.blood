@@ -55,7 +55,7 @@ pub fn quota_status(source: str, pct: f64, cooldown: bool) -> str {
     if cooldown || pct <= 0.0 { "blocked" } else { "ok" }
 }
 
-pub fn quota_json(move rep: QuotaReport) -> str {
+priv fn grouped_quota(move rep: QuotaReport) -> QuotaReport {
     let by_pool = Map.new<str, u64>()
     for e in rep.entries {
         let pool = pool_label(e)
@@ -87,7 +87,27 @@ pub fn quota_json(move rep: QuotaReport) -> str {
         })
     }
     rep.entries.clear()
-    std.json.encode(rep)
+    rep
+}
+
+pub fn quota_json(move rep: QuotaReport) -> str {
+    std.json.encode(grouped_quota(move rep))
+}
+
+priv fn compact_quota(move rep: QuotaReport) -> str {
+    let report = grouped_quota(move rep)
+    let out = "broute quota — pools=${report.accounts.len()}\n"
+    for account in report.accounts {
+        let pct = if account.headroom_pct is .Some(v) { " ${fmt_fixed1(v)}%" } else { "" }
+        out.push("${account.shared_pool}  ${account.status}$pct  rows=${account.models.len()}\n")
+        if account.status == "per_model" {
+            for m in account.models {
+                let value = if m.headroom_pct is .Some(v) { " ${fmt_fixed1(v)}%" } else { "" }
+                out.push("  ${m.model}  ${m.status}$value\n")
+            }
+        }
+    }
+    out
 }
 
 // A merged host or provider window may introduce a newer family version after

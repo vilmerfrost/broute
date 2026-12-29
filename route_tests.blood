@@ -368,6 +368,58 @@ test "pick_ignores_historical_429_without_active_cooldown" {
     }
 }
 
+test "file counts beat prompt cues and sidecars only lead the complete list" {
+    let files: Vec<str> = ["python/a.vue", "b.VUE", " c.vue ", "api.py", "ci.yml"]
+    assert infer_languages("python", files) == ["vue", "python", "yaml"]
+    assert infer_language("python", files) == "vue"
+    let sidecars: Vec<str> = ["a.json", "b.json", "c.yml", "d.yaml", "e.md", "f.rst", "g.tsx"]
+    assert infer_languages("", sidecars) == ["docs", "json", "yaml", "ts"]
+    assert infer_language("", sidecars) == "ts"
+    assert infer_languages("Update Vue, Python and YAML", ["unknown.bin"]) == ["vue", "python", "yaml"]
+    assert infer_languages("typescript Pythonic cargo preview", []) == ["ts"]
+    assert infer_language("refresh packages", ["folder.py/file", " "]) == "general"
+    assert infer_languages("", ["c.ts", "a.py", "b.tsx", "z.pyi"]) == ["python", "ts"]
+    assert infer_languages("", ["z.pyi", "b.tsx", "a.py", "c.ts"]) == ["python", "ts"]
+    provide { std.sys.Env.Test, std.sys.Clock.Live } {
+        let p = pick_model(.None, "Vue changes across several files plus an access rule in the API", files, .None, .None)
+        assert p.language == "vue" && p.languages == ["vue", "python", "yaml"]
+        assert p.bucket == "multi_file_impl"
+        let compact = std.json.decode<PickResult>(pick_json(p.clone(), false))?
+        assert compact.language == p.language && compact.languages == p.languages
+        let full = std.json.decode<PickResult>(pick_json(p, true))?
+        assert full.languages == compact.languages && !full.candidates.is_empty()
+    }
+}
+
+test "all supported extensions share canonical language names" {
+    let groups: Vec<(str, str)> = [
+        ("blood", "blood"), ("py pyi", "python"), ("vue", "vue"), ("ts tsx", "ts"),
+        ("js jsx mjs cjs", "js"), ("yml yaml", "yaml"), ("json", "json"), ("toml", "toml"),
+        ("sql", "sql"), ("sh bash zsh", "shell"), ("bicep", "bicep"), ("c h cc cpp", "c"),
+        ("rs", "rs"), ("go", "go"), ("css scss", "css"), ("html", "html"), ("md mdx rst txt", "docs"),
+    ]
+    for (extensions, name) in groups {
+        for ext in extensions.split(" ") {
+            assert infer_languages("", ["src/x.$ext"]) == [name.clone()]
+        }
+    }
+}
+
+test "access and cross-file implementations preserve review and document routes" {
+    for cue in ["Vue changes across several files plus an access rule in the API", "access rule", "access control",
+        "access-control", "permission", "permissions", "RBAC", "authorization", "authorisation", "several files",
+        "multiple files", "across files", "cross-file", "frontend and backend", "UI and API", "full-stack", "fullstack"] {
+        assert classify_task(cue, []) is TaskBucket.MultiFileImpl
+    }
+    assert classify_task("change", ["a.vue", "b.py"]) is TaskBucket.MultiFileImpl
+    assert classify_task("change", ["a.sql", "b.py"]) is TaskBucket.MultiFileImpl
+    assert classify_task("change", ["a.blood", "b.go"]) is TaskBucket.MultiFileImpl
+    assert classify_task("change", ["a.py", "b.pyi", "c.yaml", " "]) is TaskBucket.TightFix
+    assert classify_task("change", ["a.py", "b.pyi", "c.yaml", "d.md"]) is TaskBucket.MultiFileImpl
+    assert classify_task("change", ["a.md", "b.json", "c.yml", "d.toml"]) is TaskBucket.DocsLint
+    assert classify_task("review permissions", ["a.vue", "b.py"]) is TaskBucket.ReviewAudit
+}
+
 test "classify_all_six_task_buckets" {
     assert classify_task("Add cursor parser to learn.blood", ["learn.blood"]) is TaskBucket.BloodPkg
     assert classify_task("Review PR #42 and audit auth invariants", []) is TaskBucket.ReviewAudit

@@ -38,7 +38,8 @@ test "perf preference respects account blocks and bucket qualifications" {
                 recorded_at: "", true_done: true, gate_passed: true }, 1.0)
         }
         let pick = route_fleet(.None, "", [], .None, .None, [], "", matrix, req)
-        assert pick.model == "gemini-4-neon" && pick.candidates[1].score > pick.quality_score
+        assert pick.model == "gpt-6.3-astra" && pick.quality_score > pick.candidates[1].score
+        assert pick.fallback_model == "gemini-4-neon"
         let q = QuotaSnapshot { entries: [QuotaEntry { model: "gemini-4-neon", headroom_pct: 0.0, rate_limited: true }] }
         let blocked = route_fleet(.None, "", [], .Some(q), .None, [], "", matrix, req)
         assert blocked.model == "gpt-6.3-astra" && !blocked.fallbacks.contains("gemini-4-neon")

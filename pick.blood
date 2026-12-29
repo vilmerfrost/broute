@@ -59,43 +59,32 @@ pub fn suggest_qualified_fallback_with_policy(
     ""
 }
 
-priv fn is_doc_file(f: str) -> bool {
-    let fb: [u8] = f
-    bytes_ends_with_ci(fb, ".md")
-        || bytes_ends_with_ci(fb, ".mdx")
-        || bytes_ends_with_ci(fb, ".txt")
-        || bytes_ends_with_ci(fb, ".rst")
-        || bytes_ends_with_ci(fb, ".json")
-        || bytes_ends_with_ci(fb, ".yaml")
-        || bytes_ends_with_ci(fb, ".yml")
-        || bytes_ends_with_ci(fb, ".toml")
-        || bytes_ends_with_ci(fb, ".gitignore")
-        || bytes_contains_ci(fb, "readme")
-        || bytes_contains_ci(fb, "changelog")
-        || bytes_contains_ci(fb, "license")
+priv fn is_doc_file(file: str) -> bool {
+    bytes_ends_with_ci(file, ".gitignore") || bytes_contains_ci(file, "readme")
+        || bytes_contains_ci(file, "changelog") || bytes_contains_ci(file, "license")
 }
 
 pub fn classify_task(task: str, files: Vec<str>) -> TaskBucket {
     let tb: [u8] = task
-    let blood_file: bool = false
-    let doc_files: u64 = 0u64
-    let non_empty_files: u64 = 0u64
-
-    for f in files {
-        let trimmed = f.trim()
-        if trimmed.len() == 0u64 { continue }
-        non_empty_files = non_empty_files + 1u64
-        let fb: [u8] = trimmed
-        if bytes_ends_with_ci(fb, ".blood") || bytes_contains_ci(fb, "package.blood") {
-            blood_file = true
-        }
-        if is_doc_file(trimmed) {
-            doc_files = doc_files + 1u64
-        }
+    if review_only(task) { return TaskBucket.ReviewAudit }
+    let first_code = ""
+    let nonempty = 0u64
+    let docs = 0u64
+    for path in files {
+        let file = path.trim()
+        if file == "" { continue }
+        nonempty = nonempty + 1u64
+        let lang = infer_language("", [file.clone()])
+        if lang == "general" {
+            if is_doc_file(file) { docs = docs + 1u64 }
+        } else if code_language(lang) {
+            if first_code != "" && first_code != lang { return TaskBucket.MultiFileImpl }
+            first_code = lang
+        } else { docs = docs + 1u64 }
     }
-
-    // 1. Blood package work.
-    if blood_file
+    if nonempty > 0u64 && docs == nonempty { return TaskBucket.DocsLint }
+    if nonempty >= 4u64 { return TaskBucket.MultiFileImpl }
+    if first_code == "blood"
         || bytes_contains_ci(tb, ".blood")
         || bytes_contains_ci(tb, "package.blood")
         || bytes_contains_ci(tb, "blood check")
@@ -106,19 +95,6 @@ pub fn classify_task(task: str, files: Vec<str>) -> TaskBucket {
         return TaskBucket.BloodPkg
     }
 
-    let wants_review: bool = bytes_contains_ci(tb, "review")
-        || bytes_contains_ci(tb, "audit")
-        || bytes_contains_ci(tb, "inspect")
-        || bytes_contains_ci(tb, "critique")
-        || bytes_contains_ci(tb, "read-only")
-    let wants_impl: bool = bytes_contains_ci(tb, "implement")
-        || bytes_contains_ci(tb, "build")
-        || bytes_contains_ci(tb, "refactor")
-        || bytes_contains_ci(tb, "migrate")
-        || bytes_contains_ci(tb, "migration")
-        || bytes_contains_ci(tb, "add ")
-        || bytes_contains_ci(tb, "create ")
-        || bytes_contains_ci(tb, "fix ")
     let wants_docs: bool = bytes_contains_ci(tb, "docs")
         || bytes_contains_ci(tb, "readme")
         || bytes_contains_ci(tb, "markdown")
@@ -137,42 +113,34 @@ pub fn classify_task(task: str, files: Vec<str>) -> TaskBucket {
         || bytes_contains_ci(tb, "debug service")
         || bytes_contains_ci(tb, "ci pipeline")
         || bytes_contains_ci(tb, "daemon")
-    let wants_multi: bool = bytes_contains_ci(tb, "greenfield") || bytes_contains_ci(tb, "multi-file")
-        || bytes_contains_ci(tb, "end-to-end")
-        || bytes_contains_ci(tb, "e2e")
-        || bytes_contains_ci(tb, "architecture")
-        || bytes_contains_ci(tb, "auth")
-        || bytes_contains_ci(tb, "security")
-        || bytes_contains_ci(tb, "orchestrat")
-        || bytes_contains_ci(tb, "migration")
-        || bytes_contains_ci(tb, "refactor")
-        || bytes_contains_ci(tb, "slice ")
-
-    // 2. Review / audit (read-only).
-    if wants_review && !wants_impl {
-        return TaskBucket.ReviewAudit
+    for cue in ["greenfield", "multi-file", "end-to-end", "e2e", "architecture", "auth", "security",
+        "orchestrat", "migration", "refactor", "slice ", "access rule", "access-rule", "access control",
+        "access-control", "permission", "rbac", "several files", "multiple files", "across files",
+        "cross-file", "frontend and backend", "ui and api", "full-stack", "fullstack"] {
+        // "auth" covers both authorization spellings and "permission" covers the plural.
+        if bytes_contains_ci(tb, cue) { return TaskBucket.MultiFileImpl }
     }
-
-    // 3. Docs / lint / config only.
-    if non_empty_files > 0u64 && doc_files == non_empty_files {
-        return TaskBucket.DocsLint
-    }
-    if wants_docs && non_empty_files < 4u64 && !wants_multi && !wants_ops {
-        return TaskBucket.DocsLint
-    }
-
-    // 4. Ops / service debugging.
-    if wants_ops && non_empty_files < 4u64 {
-        return TaskBucket.OpsDebug
-    }
-
-    // 5. Multi-file / high-risk implementation.
-    if non_empty_files >= 4u64 || wants_multi {
-        return TaskBucket.MultiFileImpl
-    }
-
-    // 6. Tight fix (1-3 files or small scoped change).
+    if wants_ops { return TaskBucket.OpsDebug }
+    if wants_docs { return TaskBucket.DocsLint }
     TaskBucket.TightFix
+}
+
+priv fn review_only(task: str) -> bool {
+    let tb: [u8] = task
+    let wants_review: bool = bytes_contains_ci(tb, "review")
+        || bytes_contains_ci(tb, "audit")
+        || bytes_contains_ci(tb, "inspect")
+        || bytes_contains_ci(tb, "critique")
+        || bytes_contains_ci(tb, "read-only")
+    let wants_impl: bool = bytes_contains_ci(tb, "implement")
+        || bytes_contains_ci(tb, "build")
+        || bytes_contains_ci(tb, "refactor")
+        || bytes_contains_ci(tb, "migrate")
+        || bytes_contains_ci(tb, "migration")
+        || bytes_contains_ci(tb, "add ")
+        || bytes_contains_ci(tb, "create ")
+        || bytes_contains_ci(tb, "fix ")
+    wants_review && !wants_impl
 }
 
 priv fn append_resolved(mut out: Vec<str>, names: Vec<str>, idx: SupersessionIndex) {
@@ -236,9 +204,7 @@ priv fn lookup_quota_for_instance(
     r
 }
 
-// Matches the 30 minute freshness window in apply_usage.
-priv const STALE_READING_S: i64 = 1800i64
-
+// Report age separately from reset expiry.
 priv fn reading_age(at: i64, now: i64) -> Option<i64> {
     if at <= 0i64 { return .None }
     .Some(std.num.max(0i64, now - at) / 1000000000i64)
@@ -356,7 +322,10 @@ pub fn route_fleet(
     let q = quality_policy(policy)
     let asked = canonical_role(request.role)
     let bucket = classify_task(task, files)
-    let lang = skill_language(if request.language == "" { infer_language(task, files) } else { request.language.clone() })
+    let languages = infer_languages(task, files)
+    let lang = if request.language != "" { skill_language(request.language) }
+        else { primary_language(languages) }
+    if languages.is_empty() && lang != "general" { languages.push(lang.clone()) }
     if bucket is TaskBucket.TightFix {
         if lang == "docs" || asked == "docs" { bucket = TaskBucket.DocsLint }
         else if lang == "blood" { bucket = TaskBucket.BloodPkg }
@@ -561,7 +530,7 @@ pub fn route_fleet(
     let latency_us: u64 = timer.elapsed_ns() / 1000u64
     PickResult {
         disabled: false,
-        role: role, language: lang, recommended_effort: effort,
+        role: role, language: lang, languages, recommended_effort: effort,
         account_instance: top_instance.clone(),
         provider_instance_id: provider_id,
         burn_tokens_per_min: burn,
@@ -621,6 +590,10 @@ pub fn load_mapped_quota(path: str, policy: Option<PolicyConfig>) -> QuotaSnapsh
 }
 
 pub fn format_pick_result(res: PickResult) -> str {
+    pick_text(res, false)
+}
+
+priv fn pick_text(res: PickResult, verbose: bool) -> str {
     let out = std.bytes.Bytes.with_capacity(512u64)
     if res.disabled {
         out.push_str("broute pick: disabled (BROUTE_OFF=1) [")
@@ -648,18 +621,21 @@ pub fn format_pick_result(res: PickResult) -> str {
     out.push_byte(10u8)
 
     if res.shared_pool != "" { out.push_str("shared_pool: ${res.shared_pool}\n") }
-    if !res.unknown_fallbacks.is_empty() { out.push_str("unknown headroom: ${std.text.join(res.unknown_fallbacks, ", ")}\n") }
     out.push_str("fallbacks: ")
-    if res.fallbacks.len() == 0u64 {
-        out.push_str("(none)")
-    } else {
-        out.push_str(std.text.join(res.fallbacks, ", "))
+    if res.fallbacks.is_empty() { out.push_str("(none)") }
+    let limit = if verbose { res.fallbacks.len() } else { std.num.min(2u64, res.fallbacks.len()) }
+    for i in 0..limit {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(res.fallbacks[i])
+        if res.unknown_fallbacks.contains(res.fallbacks[i]) { out.push_str(" (quota unknown)") }
     }
+    if limit < res.fallbacks.len() { out.push_str(" (+${res.fallbacks.len() - limit} more)") }
     out.push_byte(10u8)
 
     if res.superseded_filtered.len() > 0u64 {
         out.push_str("superseded_filtered: ")
-        out.push_str(std.text.join(res.filter_reasons, ", "))
+        if verbose { out.push_str(std.text.join(res.filter_reasons, ", ")) }
+        else { out.push_u64(res.superseded_filtered.len()) }
         out.push_byte(10u8)
     }
 

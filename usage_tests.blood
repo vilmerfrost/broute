@@ -156,12 +156,50 @@ test "usage CLI discovery precedence, policy pooling, status alias and compact p
         }
         // The age follows the snapshot reading. It never uses the newer cache file.
         std.sys.Clock.Test.advance(std.time.Duration { ns: 2000000000000i64 })
+        std.sys.Stdio.Capture.clear_stdout()
         assert dispatch_cli(["quota", "--instance", "a:claude:/a", "--json"]) == 0u8
+        let report = decode_quota_report(std.sys.Stdio.Capture.stdout_text()?)?
+        assert report.entries[0].quota_source == "snapshot"
+        assert report.entries[0].headroom_pct == 76.0
+        assert compact_quota(report.clone()).contains("ok 76.0%  rows=1")
         std.sys.Stdio.Capture.clear_stdout()
         assert dispatch_cli(["pick", "--role", "worker", "--lang", "blood", "--instance", "a:claude:/a", "--verbose", "--json"]) == 0u8
         let old = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
         assert old.quota_source == "snapshot" && old.quota_cache_age_s == .Some(2000i64)
         assert old.candidates[0].quota_age_s == .Some(2000i64) && old.guardrails.contains("refresh_quota")
+        assert old.status == "ok" && old.quota_headroom_pct == .Some(report.entries[0].headroom_pct)
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["quota", "--compact", "--instance", "a:claude:/a"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("ok 76.0%")
+    }
+}
+
+test "fenced picks use the same unexpired account windows as quota" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1700002000000000000i64 })
+        let usage = std.json.decode<UsageSnapshot>(usage_fixture())?
+        let policy = PolicyConfig {}
+        policy.account_pools.insert("cl", "shared")
+        let rows: Vec<QuotaEntry> = [
+            QuotaEntry { instance_id: "cl", provider: "claude", model: "claude-opus-5-6", headroom_pct: 0.0, quota_source: "estimate" },
+            QuotaEntry { instance_id: "codex", provider: "codex", model: "gpt-6.3-astra", headroom_pct: 0.0, quota_source: "estimate" },
+        ]
+        overlay_usage(usage, .Some(policy.clone()), std.time.wall_ns(), mut rows)
+        let fleet: Vec<InstanceConfig> = [
+            InstanceConfig { id: "cl-fenced", provider: "claude", dir: "" },
+            InstanceConfig { id: "codex-fenced", provider: "codex", dir: "" },
+        ]
+        let p = route_fleet(.None, "change", ["a.vue", "b.py"], .None, .Some(policy), fleet, "",
+            SkillMatrix {}, RouteRequest { usage: usage.clone() })
+        assert p.candidates.len() == 2 && p.guardrails.contains("refresh_quota")
+        for i in 0..2 {
+            assert p.candidates[i].model == rows[i].model
+            assert p.candidates[i].status == "ok" && p.candidates[i].quota_source == "snapshot"
+            assert p.candidates[i].quota_headroom_pct == .Some(rows[i].headroom_pct)
+        }
+        let r = QuotaReading { pct: 0.0, limited: true, cooldown: true }
+        apply_usage(usage, "shared", "claude", "", std.time.wall_ns(), "claude-opus-5-6", mut r)
+        assert r.cooldown && r.pct == 41.0
     }
 }
 

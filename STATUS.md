@@ -1,7 +1,13 @@
 # broute Status
 
 - **Toolchain:** Blood `0.0.26`
-- **Status:** **1.5.1** (`broute models`, `broute learn`, `broute spin-check`, `broute pick --live-quota`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, policy-aware version filtering, and Antigravity [P0] / Factory Droid / Muse support)
+- **Status:** **1.5.2** (`broute models`, `broute learn`, `broute spin-check`, `broute pick --live-quota`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, policy-aware version filtering, and Antigravity [P0] / Factory Droid / Muse support)
+
+## 1.5.2
+
+- Picks count file extensions, report all languages and recognize mixed code and access rules.
+- Quality leads across available models. Fenced launchers inherit account mappings and Codex plan matching. Unexpired windows survive the refresh threshold.
+- Text picks show two fallbacks. MCP picks accept `compact`. Use `quota --compact` for account summaries.
 
 ## 1.5.1
 
@@ -17,7 +23,7 @@
 
 ## 1.5.0
 
-- Quota JSON groups models by account. Local token estimates alone give null headroom. Unknown accounts follow known available accounts. Exhausted accounts cannot be fallbacks.
+- Quota JSON groups models by account. Local token estimates alone give null headroom. Version 1.5.2 changed how the picker ranks unknown quota. Exhausted accounts cannot be fallbacks.
 - `filter_reasons` records each filtered model, its replacement and the applicable rule.
 - `quota_cache_age_s` follows the reading that set the headroom. Verbose candidates add `quota_age_s`. The `refresh_quota` guardrail marks a snapshot reading older than 30 minutes. The quota table widens for long account IDs.
 

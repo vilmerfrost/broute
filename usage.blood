@@ -111,6 +111,10 @@ pub fn pool_override(policy: Option<PolicyConfig>, label: str, id: str) -> str {
     if policy is .Some(p) {
         if label != "" && p.account_pools.lookup(label) is .Some(v) { return v }
         if p.account_pools.lookup(id) is .Some(v) { return v }
+        // A fenced launcher shares its physical account's mapping unless overridden.
+        for key in [label.clone(), id.clone()] {
+            if key.ends_with("-fenced") && p.account_pools.lookup(key[0..key.len() - 7]) is .Some(v) { return v }
+        }
     }
     ""
 }
@@ -140,7 +144,7 @@ priv fn usage_index(data: UsageSnapshot, id: str, provider: str, mapped: str) ->
         }
         if kind is Provider.Codex {
             if id.contains("100") && a.id.contains("100") { plan = .Some(idx) }
-            if id == "codex" && !a.id.contains("100") && (plan.is_none() || a.id == "codex-200") {
+            if pool == "codex" && !a.id.contains("100") && (plan.is_none() || a.id == "codex-200") {
                 plan = .Some(idx)
             }
         }
@@ -187,6 +191,9 @@ priv fn window_applies(name: str, model: str) -> bool {
     bytes_contains_ci(model, ascii_lower_str(name))
 }
 
+// Age changes precedence and requests a refresh. Only the window reset expires it.
+priv const STALE_READING_S: i64 = 1800i64
+
 pub fn apply_usage(data: UsageSnapshot, id: str, provider: str, mapped: str,
     now: i64, model: str, mut reading: QuotaReading) {
     if data.schema != 1u64 { return }
@@ -196,7 +203,7 @@ pub fn apply_usage(data: UsageSnapshot, id: str, provider: str, mapped: str,
     let collected = usage_time(data.collected_at)
     let observed = usage_time(a.reading_at)
     let at = if observed > 0i64 { observed } else { collected }
-    let cutoff = now - 1800000000000i64
+    let cutoff = now - STALE_READING_S * 1000000000i64
     let stale = a.stale || at < cutoff || (collected > 0i64 && collected < cutoff)
     if stale && reading.source == "provider" && reading.at > at { return }
 

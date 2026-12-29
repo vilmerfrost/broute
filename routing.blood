@@ -10,21 +10,87 @@ pub struct RouteRequest {
     pub failures: u64 = 0u64,
 }
 
-pub fn infer_language(task: str, files: Vec<str>) -> str {
-    let source = ascii_lower_str(" ${task} ${std.text.join(files, " ")} ")
-    let words = source.replace(".", " ").replace(",", " ").replace("/", " ").replace("-", " ").replace(":", " ")
-    for lang in ["blood", "python", "ts", "vue", "sql", "shell", "bicep", "c", "docs"] {
-        if words.contains(" ${lang} ") { return lang.clone() }
+// Keep file evidence separate from prompt words. A path component such as
+// python/ must never vote for the language of the file inside it.
+priv fn extension_language(ext: str) -> str {
+    match ext {
+        "py" | "pyi" => "python",
+        "ts" | "tsx" => "ts",
+        "js" | "jsx" | "mjs" | "cjs" => "js",
+        "yml" | "yaml" => "yaml",
+        "sh" | "bash" | "zsh" => "shell",
+        "c" | "h" | "cc" | "cpp" => "c",
+        "css" | "scss" => "css",
+        "md" | "mdx" | "rst" | "txt" => "docs",
+        "blood" | "vue" | "json" | "toml" | "sql" | "bicep" | "rs" | "go" | "html" => ext.clone(),
+        _ => "",
     }
-    if words.contains(" py ") { return "python" }
-    if words.contains(" typescript ") || words.contains(" tsx ") { return "ts" }
-    if words.contains(" bash ") || words.contains(" sh ") || words.contains(" zsh ") { return "shell" }
-    if words.contains(" readme ") || words.contains(" md ") || words.contains(" markdown ") { return "docs" }
-    "general"
 }
 
-// Match whole words so "perform", "optimistic" and "user profile" keep their own routes.
-priv fn perf_task(task: str) -> bool {
+priv fn code_language(lang: str) -> bool {
+    lang != "" && lang != "docs" && lang != "yaml" && lang != "json" && lang != "toml"
+}
+
+priv fn file_language(file: str) -> str {
+    extension_language(ascii_lower_str(std.path.extension(file.trim()) ?? ""))
+}
+
+priv fn counted_languages(files: Vec<str>) -> Vec<str> {
+    let languages = Vec.new<str>()
+    let counts = Map.new<str, u64>()
+    for file in files {
+        let lang = file_language(file)
+        if lang == "" { continue }
+        let count = counts.lookup(lang) ?? 0u64
+        if count == 0u64 { languages.push(lang.clone()) }
+        counts.insert(lang, count + 1u64)
+    }
+    languages.sort_by(|a: str, b: str| -> std.Ordering {
+        let left = counts.lookup(a) ?? 0u64
+        let right = counts.lookup(b) ?? 0u64
+        if left > right { .Less } else if left < right { .Greater } else { std.bytes.cmp(a, b) }
+    })
+    languages
+}
+
+priv fn prompt_languages(task: str) -> Vec<str> {
+    let langs = Vec.new<str>()
+    for word in task_words(task).split(" ") {
+        let lang = match word {
+            "python" | "blood" | "shell" | "docs" => word.clone(),
+            "typescript" => "ts",
+            "javascript" => "js",
+            "rust" => "rs",
+            "golang" => "go",
+            "readme" | "markdown" | "documentation" => "docs",
+            "h" => "",
+            _ => extension_language(word),
+        }
+        if lang != "" && !langs.contains(lang) { langs.push(lang) }
+    }
+    langs
+}
+
+pub fn infer_languages(task: str, files: Vec<str>) -> Vec<str> {
+    let langs = counted_languages(files)
+    if langs.is_empty() { prompt_languages(task) } else { langs }
+}
+
+priv fn primary_language(languages: Vec<str>) -> str {
+    for lang in languages { if code_language(lang) { return lang.clone() } }
+    languages.get_cloned(0u64) ?? "general"
+}
+
+pub fn infer_language(task: str, files: Vec<str>) -> str {
+    if files.len() == 1u64 {
+        let lang = file_language(files[0])
+        if lang != "" { return lang }
+        return primary_language(prompt_languages(task))
+    }
+    primary_language(infer_languages(task, files))
+}
+
+priv fn task_words(task: str) -> str {
     let raw: [u8] = task
     let buf = std.bytes.Bytes.with_capacity(raw.len() + 2)
     buf.push_byte(32u8)
@@ -34,7 +100,12 @@ priv fn perf_task(task: str) -> bool {
         buf.push_byte(if upper { b + 32u8 } else if word { b } else { 32u8 })
     }
     buf.push_byte(32u8)
-    let words = bytes_to_str(buf)
+    bytes_to_str(buf)
+}
+
+// Match whole words so "perform", "optimistic" and "user profile" keep their own routes.
+priv fn perf_task(task: str) -> bool {
+    let words = task_words(task)
     // Security work keeps its usual route even when its target is a benchmark.
     for term in ["security", "vulnerab", "pentest", "penetration test"] { if words.contains(term) { return false } }
     for term in ["performance", "optimiz", "optimise", "optimisa", "optimising", "benchmark", "profiling", "profiler", "profiled",
@@ -99,15 +170,15 @@ pub fn load_active_streak(mut req: RouteRequest) -> bool needs { std.sys.Fs } {
 pub fn compare_routes(a: PickCandidate, b: PickCandidate, preferred: str) -> std.Ordering {
     if a.blocked != b.blocked { return if a.blocked { .Greater } else { .Less } }
     if a.cooldown_active != b.cooldown_active { return if a.cooldown_active { .Greater } else { .Less } }
-    if (a.status == "unknown") != (b.status == "unknown") { return if a.status == "unknown" { .Greater } else { .Less } }
-    // Prefer Neon for perf within an availability group. Do not inflate its measured score.
+    if a.score > b.score { return .Less }
+    if a.score < b.score { return .Greater }
+    // A role preference breaks score ties. A reading only breaks tier ties.
     if preferred != "" && (a.model == preferred) != (b.model == preferred) {
         return if a.model == preferred { .Less } else { .Greater }
     }
-    if a.score > b.score { return .Less }
-    if a.score < b.score { return .Greater }
     if a.tier < b.tier { return .Less }
     if a.tier > b.tier { return .Greater }
+    if (a.status == "unknown") != (b.status == "unknown") { return if a.status == "unknown" { .Greater } else { .Less } }
     if (a.quota_headroom_pct ?? 0.0) > (b.quota_headroom_pct ?? 0.0) { return .Less }
     if (a.quota_headroom_pct ?? 0.0) < (b.quota_headroom_pct ?? 0.0) { return .Greater }
     if a.recent_429 < b.recent_429 { return .Less }

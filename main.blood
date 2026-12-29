@@ -23,10 +23,12 @@ pick        --task TEXT | --role ROLE | --lang LANG
             [--effort LEVEL] [--files A,B] [--tag TAG] [--session PATH] [--stats PATH]
             [--verbose|--candidates] [--matrix PATH] [--outcomes PATH] [--no-auto-learn]
             [--quota-json PATH|--live-quota] [--no-quota-cache]
+            --files counts extensions. Two code languages or access rules imply multi-file work.
+            Text shows two fallbacks. --verbose expands lists. JSON includes language and languages.
             perf aliases: optimize, optimise, optimization, performance (roles ignore case)
 models      list [--usage-snapshot PATH] | add MODEL | pin MODEL | unpin MODEL
             [--policy PATH] [--json]  Example: broute models add gemini-5-neon
-quota       [--live] [--out PATH] [--cache PATH|--no-cache] [--window-hours 5]
+quota       [--compact] [--live] [--out PATH] [--cache PATH|--no-cache] [--window-hours 5]
             [--weekly-days 7] [--merge-quota A,B] [--remote HOST]... [--include-excluded]
 status      alias for quota
 watch       [--policy PATH] [--live] [--out PATH] [--interval-ms 1000] [--max-cycles N] [--once] [--alerts-dir PATH]
@@ -39,7 +41,8 @@ mcp         [--policy PATH] [--matrix PATH] [--stats PATH] [--alerts-dir PATH]
 Policy      --policy PATH overrides ~/.config/broute/policy.json, then ~/.config/broute/policy.toml.
             MCP reads the policy on each tool call.
 
-Run quota --live to refresh provider readings. Default pick reads the cached snapshot.
+Unknown quota never lowers model quality. Run quota --live to refresh readings older than 30 minutes.
+Use quota --compact for account summaries. JSON keeps all rows.
 "#
 }
 
@@ -649,11 +652,12 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std
         let json = pick_json(move res, verbose)
         return write_stdout("$json\n")
     }
-    write_stdout(format_pick_result(res))
+    write_stdout(if verbose { pick_text(res, true) } else { format_pick_result(res) })
 }
 
 priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let live = false
+    let compact = false
     let usage_path = ""
     let claude_dir: str = ""
     let codex_dir: str = ""
@@ -683,6 +687,8 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, st
             return write_stdout(usage_text())
         } else if take_opt_val(args, mut i, "--usage-snapshot") is .Some(v) {
             usage_path = v
+        } else if a == "--compact" {
+            compact = true
         } else if a == "--live" {
             live = true
         } else if a == "--json" {
@@ -795,7 +801,7 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, st
                 }
             }
             if as_json { return write_stdout("${std.json.encode(report)}\n") }
-            return write_stdout(live_text(report))
+            return write_stdout(live_text(report, compact))
         }
         let eff_cache: str = if no_cache {
             ""
@@ -832,7 +838,7 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, st
     if !as_json {
         for warning in rep.remote_errors { write_stderr("broute quota: ${warning}") }
     }
-    if !as_json && out_path == "" { return write_stdout(format_quota_table(rep)) }
+    if !as_json && out_path == "" { return write_stdout(if compact { compact_quota(move rep) } else { format_quota_table(rep) }) }
     if as_json && out_path == "" { return write_stdout("${quota_json(move rep)}\n") }
     let pretty = pretty_json(quota_json(rep.clone()))
 
@@ -861,7 +867,7 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, st
     if as_json {
         return write_stdout("${pretty}\n")
     }
-    write_stdout(format_quota_table(rep))
+    write_stdout(if compact { compact_quota(move rep) } else { format_quota_table(rep) })
 }
 
 priv fn cmd_watch(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
@@ -1089,7 +1095,7 @@ priv fn cli_early_exit(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio } {
             write_stderr("broute $cmd: repeated option $k")
             return .Some(2u8)
         }
-        if a == "${k}=" || (a == k && k != "--json" && k != "--verbose" && k != "--candidates"
+        if a == "${k}=" || (a == k && k != "--json" && k != "--verbose" && k != "--candidates" && k != "--compact"
             && k != "--live" && k != "--live-quota" && k != "--no-quota-cache" && k != "--no-auto-learn"
             && k != "--no-cache" && k != "--no-t3" && k != "--no-supersede" && k != "--include-excluded"
             && k != "--once" && (i + 1 >= args.len() || args[i+1].starts_with("--") || args[i+1].is_empty())) {
@@ -1215,7 +1221,7 @@ test "telemetry_labels_are_constant_and_stdout_bytes_exact" {
 }
 
 test "version_nonempty" {
-    assert(version() == "1.5.1")
+    assert(version() == "1.5.2")
 }
 
 @derive(std.Json)
@@ -1229,6 +1235,7 @@ priv struct PickSummary {
     bucket: str,
     role: str,
     language: str,
+    languages: Vec<str>,
     quality_score: f64,
     win_rate: f64,
     sample_n: u64,
@@ -1274,6 +1281,7 @@ priv fn pick_json(move result: PickResult, verbose: bool) -> str {
         bucket: result.bucket,
         role: result.role,
         language: result.language,
+        languages: result.languages,
         quality_score: result.quality_score,
         win_rate: result.win_rate,
         sample_n: result.sample_n,

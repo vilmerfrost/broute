@@ -400,14 +400,17 @@ priv fn refresh_live(instances: Vec<InstanceConfig>, policy: Option<PolicyConfig
     report
 }
 
-priv fn live_text(report: LiveReport) -> str {
+priv fn live_text(report: LiveReport, compact: bool) -> str {
     let out = "broute quota — live headroom\n"
     for e in report.entries {
         let pct = if e.headroom_pct is .Some(v) { "$v%" } else { e.status.clone() }
         let reset = e.resets_at.clone() ?? "-"
         let minutes = if e.resets_in_min is .Some(n) { "$n min" } else { "-" }
-        out.push("${e.instance_id}  $pct  ${e.quota_source}  shared_pool=${e.shared_pool}  $reset ($minutes)\n")
+        if compact { out.push("${e.instance_id}  $pct  ${e.quota_source}  $minutes\n") }
+        else { out.push("${e.instance_id}  $pct  ${e.quota_source}  shared_pool=${e.shared_pool}  $reset ($minutes)\n") }
     }
-    for p in report.probes { out.push("probe ${p.source} ${p.id} ${p.status}\n") }
+    for p in report.probes {
+        if !compact || p.status != "ok" { out.push("probe ${p.source} ${p.id} ${p.status}\n") }
+    }
     out
 }

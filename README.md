@@ -3,24 +3,29 @@
   <img src="logo/wordmark-light.svg" alt="broute" height="56">
 </picture>
 
-## Version 1.5.1
+## Version 1.5.2
 
 `pick` reads an existing T3 matrix without waiting for a refresh. Run `broute matrix` to refresh a stale matrix. `quota --json` groups models under `accounts[].models`. Read `shared_pool` once per account and treat null headroom as unknown.
 
 Use `broute COMMAND --help` for usage. Invalid flags, repeated single-value options and missing inputs exit 2 with an example.
 
-broute 1.5.1 recommends a model, account and effort for a task. It runs locally and only gives advice. Cost, subscription spend, estimated quota and historical rate limits have zero weight in the model score.
+broute 1.5.2 recommends a model, account and effort for a task. It runs locally and only gives advice. Cost, subscription spend, estimated quota and historical rate limits have zero weight in the model score.
 
 ## Pick a model
 
 ```sh
 ./broute pick --task "optimize CPU and peak RSS" --json
+./broute pick --task "Change API access rules" --files A.vue,B.vue,C.vue,api.py,ci.yml --json
 ./broute pick --task "Build a parser in Blood" --json
 ./broute pick --task "Security review of access control" --role audit --lang ts --live-quota
 ./broute pick --task "Fix the Python importer" --session active.jsonl --json
 ```
 
-broute ranks qualified models by quality within each availability group. Known available accounts rank ahead of unknown accounts. A blocked account cannot be picked or offered as a fallback.
+The example with five files returns `"language":"vue"` and `"languages":["vue","python","yaml"]`. Extensions count once per file. Ties sort by language name. Code takes priority over docs, YAML, JSON and TOML for the primary language. `--lang` overrides that choice. Without recognized extensions, the picker matches whole words in the task.
+
+Two code languages, four nonempty paths including a non-document file, or access-control work select `multi_file_impl`. Read-only reviews and documentation-only file lists keep their own routes.
+
+broute ranks eligible models by quality. Unknown quota is neutral across models. A blocked account cannot win or serve as a fallback.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/pick-dark.svg">
@@ -39,9 +44,9 @@ Supply a task, role or language. Without verified evidence, the following models
 
 Use `--role worker|subworker|reviewer|security_review|root|master|parent|audit|debug|docs|perf`. Coding effort is capped at `high`, including explicit `--effort` requests. Read-only security, access-control and deep audits default to `xhigh`. The language aliases `markdown`, `md`, `mdx`, `docs`, `rst` and `txt` select `docs` without a task. A reviewer gets `review_audit`. The alias `py` selects `python`.
 
-Use `pick --json` for one compact decision (up to 750 bytes on representative routes, plus about 60 for each `filter_reasons` entry). It includes the chosen `provider_instance_id` and `instance_id`, model, effort, fallback, quality, evidence, quota, guardrails and reason. The `latency_us` timer covers input loading and routing. It excludes process startup and JSON formatting. Add `--verbose` or `--candidates` to include `candidates`, `fallbacks`, `superseded_filtered`, `account_instance` and `elapsed_ms`. Only a live scan or explicit session opens transcripts.
+Text shows up to two fallbacks. Add `--verbose` for all names and filter reasons. Use `pick --json` for one compact decision (up to 750 bytes on representative routes, plus about 60 for each `filter_reasons` entry). It includes the chosen `provider_instance_id` and `instance_id`, model, effort, fallback, quality, evidence, quota, guardrails and reason. The `latency_us` timer covers input loading and routing. It excludes process startup and JSON formatting. Add `--verbose` or `--candidates` to include `candidates`, `fallbacks`, `superseded_filtered`, `account_instance` and `elapsed_ms`. Only a live scan or explicit session opens transcripts.
 
-The MCP tool `broute_pick` accepts `role`, `lang`, `effort` and `session` and preserves an explicit model choice. Start it with `broute mcp [--matrix PATH] [--policy PATH]`.
+The MCP tool `broute_pick` accepts `role`, `lang`, `effort` and `session` and preserves an explicit model choice. Set `compact: true` to return up to three candidates and two fallbacks. `candidate_count` and `fallback_count` give the full totals. Start it with `broute mcp [--matrix PATH] [--policy PATH]`.
 
 ## Policy lookup
 
@@ -55,7 +60,7 @@ The MCP server repeats this lookup for every `broute_pick`, `broute_quota` and `
 
 ## Track model releases
 
-`--role perf` also accepts `optimize`, `optimization`, `optimise`, `optimisation` and `performance`. Roles ignore case, and `security-review`, `security-audit` and `security` all select `security_review`. Tasks about performance, optimizations, benchmarks, profiling, latency, throughput, CPU, RSS, memory, speed or allocations infer `perf`. Words such as "optimistic", "user profile" and "RSS feed" do not. Explicit roles, review or audit requests and security work take precedence. Within the same availability group, performance work prefers the latest Neon. A bucket rule can supply its own qualifications.
+`--role perf` also accepts `optimize`, `optimization`, `optimise`, `optimisation` and `performance`. Roles ignore case, and `security-review`, `security-audit` and `security` all select `security_review`. Tasks about performance, optimizations, benchmarks, profiling, latency, throughput, CPU, RSS, memory, speed or allocations infer `perf`. Words such as "optimistic", "user profile" and "RSS feed" do not. Explicit roles, review or audit requests and security work take precedence. The latest Neon leads the performance prior. Higher measured quality wins. A bucket rule can supply its own qualifications.
 
 ```sh
 broute pick --role perf --json
@@ -138,7 +143,7 @@ A model with a recorded review decline cannot be the sole reviewer for a protect
 
 ## Account quota and burn rate
 
-`broute quota` reads local transcripts. It contacts another machine only when you pass `--remote`. A regular `pick` reads the default quota cache. The `quota_cache_age_s` field reports the age in seconds of the account reading behind `quota_headroom_pct`. Without a dated reading it reports the age of the cache file, or `null` without a cache. Verbose candidates report their own `quota_age_s`. A `refresh_quota` guardrail means the chosen snapshot reading is more than 30 minutes old, so run `broute quota --live`. Use `--no-quota-cache` to bypass cache reads and writes. Use `--live-quota` for a fresh transcript scan or `--quota-json` to route from a saved report.
+Use `quota --compact` for one line per pool, with details when model limits differ. `quota --live --compact` omits successful probe lines. JSON retains all rows. `broute quota` reads local transcripts. It contacts another machine only when you pass `--remote`. A regular `pick` reads the default quota cache. The `quota_cache_age_s` field reports the age in seconds of the account reading behind `quota_headroom_pct`. Without a dated reading it reports the age of the cache file, or `null` without a cache. Verbose candidates report their own `quota_age_s`. A `refresh_quota` guardrail means the chosen snapshot reading is more than 30 minutes old, so run `broute quota --live`. Use `--no-quota-cache` to bypass cache reads and writes. Use `--live-quota` for a fresh transcript scan or `--quota-json` to route from a saved report.
 
 ```sh
 ./broute quota --json
@@ -207,7 +212,7 @@ A schema 1 collector can include labels, notes, pace and run-out forecasts. The 
 }
 ```
 
-The largest active `used_percent` wins. A `model` window applies only when its model name occurs in the candidate ID, ignoring case. Failed accounts, empty windows and expired readings fall back to local data. If the collector marks a reading stale or either timestamp is over 30 minutes old, a newer provider reading takes priority.
+The largest active `used_percent` wins. A `model` window applies only when its model name occurs in the candidate ID, ignoring case. Failed accounts, empty windows and expired readings fall back to local data. A reading stays usable until its reset. If the collector marks a reading stale or either timestamp is over 30 minutes old, a newer provider reading takes priority.
 
 ### Read the numbers
 
@@ -227,7 +232,7 @@ Antigravity and Muse each share one pool across all launchers. Factory, Droid an
 {"usage_snapshot_path": "~/usage.json", "account_pools": {"claudeAgent": "primary", "claudeAgent_2": "secondary"}}
 ```
 
-Snapshot matching checks the explicit mapping, instance ID and default pool ID first. Next it tries the provider's only healthy account. With several Codex accounts, an instance ID containing `100` matches a plan with `100` in its ID. The primary `codex` instance prefers `codex-200`, then the first non-100 plan.
+Snapshot matching checks the explicit mapping, instance ID and default pool ID first. Fenced launchers inherit their physical account mapping unless explicitly mapped. Next it tries the provider's only healthy account. With several Codex accounts, an instance ID containing `100` matches a plan with `100` in its ID. The primary `codex` instance prefers `codex-200`, then the first non-100 plan.
 
 ### Filter models
 
@@ -275,7 +280,7 @@ blood build --release -o ./broute
 
 `--json` works on all three, and on `quota`. `BROUTE_OFF=1` turns `pick` off.
 
-Accounts without a provider or supplied reading have `status` set to `unknown` and null headroom. Unknown accounts rank after known available accounts. `unknown_fallbacks` identifies them. Zero headroom, active cooldowns and rate limits exclude candidates.
+Accounts without a provider or supplied reading have `status` set to `unknown` and null headroom. At equal score and tier, a known available sibling wins. `unknown_fallbacks` lists fallback models with unknown headroom. Zero headroom, active cooldowns and rate limits exclude candidates.
 
 ```sh
 # A minimal --quota-json file can also supply a single model estimate

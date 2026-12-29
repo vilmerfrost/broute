@@ -2,7 +2,7 @@ namespace broute
 
 // Shared types, constants, formatting helpers, and zero-copy byte utilities for broute.
 
-pub const VERSION: str = "1.5.1"
+pub const VERSION: str = "1.5.2"
 pub const STREAM_BUF_CAP: u64 = 262144u64
 pub const MAX_LINE_BYTES: u64 = 4194304u64
 pub const ZERO_EDIT_BURN_THRESHOLD: u64 = 40000u64
@@ -343,6 +343,7 @@ pub struct PickResult {
     pub cooldown_active: bool = false,
     pub role: str = "",
     pub language: str = "",
+    pub languages: Vec<str> = Vec.new<str>(),
     pub recommended_effort: str = "",
     pub account_instance: str = "",
     pub provider_instance_id: str = "",
