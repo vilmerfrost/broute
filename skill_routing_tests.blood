@@ -85,6 +85,27 @@ test "skill_recency_and_custom_weights" {
     assert composite(m.rows[0u64], QualityPolicy {}) < composite(m.rows[0u64], q)
 }
 
+test "declined reviewer with positive headroom rounded to zero" {
+    provide { std.sys.Env.Test, std.sys.Clock.Live } {
+        let m = SkillMatrix {}
+        let o = skill_sample("gpt-6.3-astra", true)
+        o.role = "reviewer"
+        o.declines = 1u64
+        add_outcome(mut m, o, 1.0)
+        let pol = parse_policy_toml("[[rules]]\nbucket = \"review_audit\"\nqualified_models = [\"gpt-6.3-astra\"]")
+        let req = RouteRequest { role: "security_review", language: "blood" }
+        for source in ["provider", "snapshot"] {
+            let snap = QuotaSnapshot { entries: [
+                QuotaEntry { model: o.model.clone(), quota_source: source.clone(), headroom_pct: 0.004 },
+            ] }
+            let p = route_fleet(.None, "", [], .Some(snap), .Some(pol.clone()), [], "", m, req)
+            assert p.status == "unavailable" && p.candidates.len() == 1u64
+            assert p.candidates[0].status == "ok" && (p.candidates[0].quota_headroom_pct ?? 100.0) == 0.0
+            assert p.reason.contains("(0 at 0%, 0 cooldown, 0 policy blocked, 1 declined)")
+        }
+    }
+}
+
 test "skill_declines_block_sole_security_reviewer_and_effort_is_scoped" {
     provide { std.sys.Env.Test, std.sys.Clock.Live } {
         let m = SkillMatrix {}

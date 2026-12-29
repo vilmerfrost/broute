@@ -291,7 +291,7 @@ sh torture.sh
 
 `--json` works on all three, and on `quota`. `BROUTE_OFF=1` turns `pick` off.
 
-Accounts without a provider or supplied reading have `status` set to `unknown` and null headroom. At equal score and tier, a known available sibling wins. `unknown_fallbacks` lists fallback models with unknown headroom. Zero headroom, active cooldowns and rate limits exclude candidates.
+Accounts without a provider or supplied reading have `status` set to `unknown` and null headroom. At equal score and tier, a known available sibling wins. `unknown_fallbacks` lists fallback models with unknown headroom. Zero headroom, active cooldowns and rate limits exclude candidates. Unavailable picks count cooldowns first and use unrounded headroom for exhaustion. A reviewer who declined with 0.004% remaining counts as declined even when the display shows 0%.
 
 ```sh
 # A minimal --quota-json file can also supply a single model estimate

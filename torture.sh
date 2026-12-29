@@ -48,6 +48,19 @@ for name in models quota sync-telemetry matrix watch spin-check learn mcp; do
 done
 printf 'CLI routing and diagnostics passed\n'
 
+# A declined reviewer with positive headroom that displays as 0% must count once.
+printf '%s\n' '{"rules":[{"bucket":"review_audit","qualified_models":["gpt-6.3-astra"]}]}' >config/broute/policy.json
+printf '[{"model":"gpt-6.3-astra","role":"reviewer","language":"blood","true_done":true,"declines":1,"recorded_at":"%s"}]\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >cache/broute/outcomes-snapshot.json
+printf '%s\n' '{"entries":[{"model":"gpt-6.3-astra","headroom_pct":0.004,"quota_source":"provider"}]}' >tiny.json
+"$bin" pick --role security_review --lang blood --quota-json tiny.json --json >cli
+printf '%s\n' '{"id":1,"method":"tools/call","params":{"name":"broute_pick","arguments":{"role":"security_review","lang":"blood","quota_json":"tiny.json"}}}' | "$bin" mcp >response
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('response'),'$.result.content[0].text');" >mcp
+for result_file in cli mcp; do
+    check_sql "json_extract(readfile('$result_file'),'$.status')='unavailable' AND instr(json_extract(readfile('$result_file'),'$.reason'),'(0 at 0%, 0 cooldown, 0 policy blocked, 1 declined)')>0"
+done
+rm config/broute/policy.json cache/broute/outcomes-snapshot.json
+printf 'CLI and MCP rounded headroom counts passed\n'
+
 sqlite3 -init /dev/null runs.db <<'SQL'
 CREATE TABLE projection_projects(project_id,workspace_root);
 CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id);

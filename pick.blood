@@ -308,13 +308,15 @@ priv fn unavailable_detail(rows: Vec<PickCandidate>, declined: u64) -> str {
     let blocked = 0u64
     let next: Option<i64> = .None
     for row in rows {
-        if (row.quota_headroom_pct ?? 100.0) <= 0.0 { empty = empty + 1 }
-        else if row.cooldown_active { cooling = cooling + 1 }
+        // Status uses the original reading. Positive headroom can round to 0% for display.
+        if row.cooldown_active { cooling = cooling + 1 }
+        else if row.status == "blocked" { empty = empty + 1 }
         else if row.blocked { blocked = blocked + 1 }
         if row.resets_in_min is .Some(m) && m >= 0 && (next ?? m) >= m { next = .Some(m) }
     }
     let reset = if next is .Some(m) { ", next reset in ${m}m" } else { "" }
-    " ($empty at 0%, $cooling cooldown, ${blocked - declined} policy blocked, $declined declined$reset)"
+    let policy_blocked = if blocked > declined { blocked - declined } else { 0u64 }
+    " ($empty at 0%, $cooling cooldown, $policy_blocked policy blocked, $declined declined$reset)"
 }
 
 pub fn route_fleet(
