@@ -644,7 +644,8 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std
         return 1u8
     }
     let res = route_fleet(report_opt, task, files, quota_opt, policy_opt, insts, tag, matrix, req)
-    res.quota_cache_age_s = cache_age_seconds(cache)
+    // Prefer the age of the reading that was used. The transcript cache can be much older.
+    if res.quota_cache_age_s.is_none() { res.quota_cache_age_s = cache_age_seconds(cache) }
     res.latency_us = timer.elapsed_ns() / 1000u64
     res.elapsed_ms = res.latency_us.to_f64() / 1000.0
     if as_json {

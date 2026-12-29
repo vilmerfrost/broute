@@ -40,6 +40,6 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - Only `quota --live` and `watch --live` may replace schema 1 usage snapshots. Stage them at mode `0600` outside the schema 4 local cache. Test source precedence and expiry in `pick`, `quota` and `status`. Apply model windows only to matching candidates. Keep Claude and Codex accounts separate unless explicitly pooled.
 - Test live probe failures independently. Keep account email matching in memory, reject redirects and non-loopback URLs, and preserve only unexpired last-good windows. Never call live probes from pick.
 
-For 1.5.0, verify compact `pick --json` stays within 750 bytes on representative routes. Request `--verbose` or `--candidates` for full lists. Keep coding at or below high effort. Test documentation aliases, the security review prior, Sonnet 5.6 and Sol 6.2.
+For 1.5.0, verify compact `pick --json` stays within 750 bytes on representative routes, plus about 60 for each `filter_reasons` entry. Keep `quota_cache_age_s` tied to the reading used and `refresh_quota` at 30 minutes. Request `--verbose` or `--candidates` for full lists. Keep coding at or below high effort. Test documentation aliases, the security review prior, Sonnet 5.6 and Sol 6.2.
 
-Build with `blood build --release -o broute` before the release test run. The `cli_contract_broute` test exercises that binary when present.
+Build with `blood build --release -o broute` before the release test run. The `cli_contract_broute` test exercises that binary when present. It checks `--help` and an unknown flag on every subcommand.

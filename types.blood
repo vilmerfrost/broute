@@ -309,6 +309,9 @@ pub struct PickCandidate {
     pub quota_source: str = "default",
     pub resets_at: Option<str> = .None,
     pub resets_in_min: Option<i64> = .None,
+    // Age of the account reading behind quota_headroom_pct, when it is known.
+    @std.Json(omit_empty)
+    pub quota_age_s: Option<i64> = .None,
     pub tier: u64 = 0u64,
     pub blocked: bool = false,
     pub instance_id: str = "",

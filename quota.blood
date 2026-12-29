@@ -1713,15 +1713,27 @@ pub fn format_quota_table(rep: QuotaReport) -> str {
         false
     }
 
-    if has_hosts {
-        out.push_str(pad_right("HOST", 18u64))
+    // Widen for long IDs so adjacent columns never run together.
+    let host_w = 18u64
+    let inst_w = 18u64
+    let label_w = 24u64
+    let model_w = 24u64
+    for e in rep.entries {
+        host_w = std.num.max(host_w, e.host.len() + 1u64)
+        inst_w = std.num.max(inst_w, e.instance_id.len() + 1u64)
+        label_w = std.num.max(label_w, e.provider_instance_id.len() + 1u64)
+        model_w = std.num.max(model_w, e.model.len() + 1u64)
     }
-    out.push_str(pad_right("INSTANCE", 18u64))
+
+    if has_hosts {
+        out.push_str(pad_right("HOST", host_w))
+    }
+    out.push_str(pad_right("INSTANCE", inst_w))
     if has_t3_labels {
-        out.push_str(pad_right("T3_INSTANCE", 24u64))
+        out.push_str(pad_right("T3_INSTANCE", label_w))
     }
     out.push_str(pad_right("PROVIDER", 14u64))
-    out.push_str(pad_right("MODEL", 24u64))
+    out.push_str(pad_right("MODEL", model_w))
     out.push_str(pad_left("HEADROOM", 9u64))
     out.push_str(pad_left("COOLDOWN", 9u64))
     out.push_str(pad_left("TOK_5H", 9u64))
@@ -1734,16 +1746,16 @@ pub fn format_quota_table(rep: QuotaReport) -> str {
     for e in rep.entries {
         if has_hosts {
             let h_disp: str = if e.host.len() > 0u64 { e.host.clone() } else { "-" }
-            out.push_str(pad_right(h_disp, 18u64))
+            out.push_str(pad_right(h_disp, host_w))
         }
         let inst_disp: str = if e.instance_id.len() > 0u64 { e.instance_id.clone() } else { e.provider.clone() }
-        out.push_str(pad_right(inst_disp, 18u64))
+        out.push_str(pad_right(inst_disp, inst_w))
         if has_t3_labels {
             let lbl_disp: str = if e.provider_instance_id.len() > 0u64 { e.provider_instance_id.clone() } else { "-" }
-            out.push_str(pad_right(lbl_disp, 24u64))
+            out.push_str(pad_right(lbl_disp, label_w))
         }
         out.push_str(pad_right(e.provider, 14u64))
-        out.push_str(pad_right(e.model, 24u64))
+        out.push_str(pad_right(e.model, model_w))
         let status = quota_status(e.quota_source, e.headroom_pct, e.cooldown_active)
         out.push_str(pad_left(if status == "unknown" { "unknown" } else { "${fmt_fixed1(e.headroom_pct)}%" }, 9u64))
         out.push_str(pad_left(if e.cooldown_active { "ACTIVE" } else { "ok" }, 9u64))

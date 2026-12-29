@@ -152,7 +152,27 @@ test "usage CLI discovery precedence, policy pooling, status alias and compact p
             assert raw.len() <= 750u64 && pick.quota_source == "snapshot"
             assert pick.quota_headroom_pct == .Some(if flag { 41.0 } else { 76.0 })
             assert pick.resets_in_min == .Some(61i64) && pick.resets_at == .Some("2023-11-14T23:13:51Z")
+            assert pick.quota_cache_age_s == .Some(0i64) && !pick.guardrails.contains("refresh_quota")
         }
+        // The age follows the snapshot reading. It never uses the newer cache file.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 2000000000000i64 })
+        assert dispatch_cli(["quota", "--instance", "a:claude:/a", "--json"]) == 0u8
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--role", "worker", "--lang", "blood", "--instance", "a:claude:/a", "--verbose", "--json"]) == 0u8
+        let old = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert old.quota_source == "snapshot" && old.quota_cache_age_s == .Some(2000i64)
+        assert old.candidates[0].quota_age_s == .Some(2000i64) && old.guardrails.contains("refresh_quota")
+    }
+}
+
+test "quota_table_separates_long_ids" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let q = run_quota_instances([], 5u64, 7u64, .None)
+        q.entries.push(QuotaEntry { instance_id: "codex_with_a_long_plan_name", provider_instance_id: "codex_with_a_long_plan_name",
+            provider: "codex", model: "a-model-name-longer-than-24-columns", host: "a-long-host-name.example", headroom_pct: 50.0 })
+        let table = format_quota_table(q)
+        assert table.contains("a-long-host-name.example codex_with_a_long_plan_name codex_with_a_long_plan_name codex ")
+        assert table.contains("a-model-name-longer-than-24-columns ")
     }
 }
 

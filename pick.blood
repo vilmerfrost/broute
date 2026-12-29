@@ -281,6 +281,14 @@ priv fn lookup_quota_for_instance(
     r
 }
 
+// Matches the 30 minute freshness window in apply_usage.
+priv const STALE_READING_S: i64 = 1800i64
+
+priv fn reading_age(at: i64, now: i64) -> Option<i64> {
+    if at <= 0i64 { return .None }
+    .Some(std.num.max(0i64, now - at) / 1000000000i64)
+}
+
 priv fn instance_has_quota_for_model(q: Option<QuotaSnapshot>, instance_id: str, model: str) -> bool {
     let target_base = base_model_name(model)
     if q is .Some(snap) {
@@ -507,6 +515,7 @@ pub fn route_fleet(
                 quota_headroom_pct: if status == "unknown" { .None } else { .Some(round2(reading.pct)) }, recent_429: reading.hits, cooldown_active: reading.cooldown, sessions: est.n,
                 quota_source: reading.source, resets_in_min: reset_minutes(usage_time(reading.reset), now),
                 resets_at: reading.reset,
+                quota_age_s: reading_age(reading.at, now),
             })
         }
         tier_idx = tier_idx + 1u64
@@ -548,6 +557,9 @@ pub fn route_fleet(
         guards.push("require_final_verification")
     }
     if !available && guards.contains("no_sole_security_review") { guards.push("require_dual_review") }
+    // An old snapshot still routes, but the caller should run quota --live.
+    if available && candidates[0u64].quota_source == "snapshot"
+        && (candidates[0u64].quota_age_s ?? 0i64) > STALE_READING_S { guards.push("refresh_quota") }
 
     let fallbacks: Vec<str> = Vec.new<str>()
     let unknown_fallbacks = Vec.new<str>()
@@ -594,6 +606,7 @@ pub fn route_fleet(
         resets_at: if available { candidates[0u64].resets_at.clone() } else { .None },
         resets_in_min: if available { candidates[0u64].resets_in_min } else { .None },
         quota_headroom_pct: if available { candidates[0u64].quota_headroom_pct } else { .None },
+        quota_cache_age_s: if available { candidates[0u64].quota_age_s } else { .None },
         status: if available { candidates[0].status.clone() } else { "unavailable" },
         shared_pool: if available { candidates[0].shared_pool.clone() } else { "" },
         unknown_fallbacks,

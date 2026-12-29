@@ -7,6 +7,7 @@
 
 - Quota JSON groups models by account. Local token estimates alone give null headroom. Unknown accounts follow known available accounts. Exhausted accounts cannot be fallbacks.
 - `filter_reasons` records each filtered model, its replacement and the applicable rule.
+- `quota_cache_age_s` follows the reading that set the headroom. Verbose candidates add `quota_age_s`. The `refresh_quota` guardrail marks a snapshot reading older than 30 minutes. The quota table widens for long account IDs.
 
 - `quota --live` and `watch --live` collect private schema 1 snapshots in Blood. Codex session tails, Vitals, Muse, Antigravity and optional loopback endpoints supply account windows. Each source can fail independently.
 - `live_quota_tests.blood` covers matching, timestamp conversion, loopback restrictions, stale recovery, file permissions and watch refreshes.

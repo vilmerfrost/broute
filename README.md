@@ -37,7 +37,7 @@ Supply a task, role or language. Without verified evidence, the following models
 
 Use `--role worker|subworker|reviewer|security_review|root|master|parent|audit|debug|docs`. Coding effort is capped at `high`, including explicit `--effort` requests. Read-only security, access-control and deep audits default to `xhigh`. The language aliases `markdown`, `md`, `mdx`, `docs`, `rst` and `txt` select `docs` without a task. A reviewer gets `review_audit`. The alias `py` selects `python`.
 
-Use `pick --json` for one compact decision (up to 750 bytes on representative routes). It includes the chosen `provider_instance_id` and `instance_id`, model, effort, fallback, quality, evidence, quota, guardrails and reason. The `latency_us` timer covers input loading and routing. It excludes process startup and JSON formatting. Add `--verbose` or `--candidates` to include `candidates`, `fallbacks`, `superseded_filtered`, `account_instance` and `elapsed_ms`. Only a live scan or explicit session opens transcripts.
+Use `pick --json` for one compact decision (up to 750 bytes on representative routes, plus about 60 for each `filter_reasons` entry). It includes the chosen `provider_instance_id` and `instance_id`, model, effort, fallback, quality, evidence, quota, guardrails and reason. The `latency_us` timer covers input loading and routing. It excludes process startup and JSON formatting. Add `--verbose` or `--candidates` to include `candidates`, `fallbacks`, `superseded_filtered`, `account_instance` and `elapsed_ms`. Only a live scan or explicit session opens transcripts.
 
 The MCP tool `broute_pick` accepts `role`, `lang`, `effort` and `session` and preserves an explicit model choice. Start it with `broute mcp [--matrix PATH] [--policy PATH]`.
 
@@ -97,7 +97,7 @@ A model with a recorded review decline cannot be the sole reviewer for a protect
 
 ## Account quota and burn rate
 
-`broute quota` reads local transcripts. It contacts another machine only when you pass `--remote`. A regular `pick` reads the default quota cache. The `quota_cache_age_s` field reports seconds since its modification or `null` without a cache. Use `--no-quota-cache` to bypass cache reads and writes. Use `--live-quota` for a fresh transcript scan or `--quota-json` to route from a saved report.
+`broute quota` reads local transcripts. It contacts another machine only when you pass `--remote`. A regular `pick` reads the default quota cache. The `quota_cache_age_s` field reports the age in seconds of the account reading behind `quota_headroom_pct`. Without a dated reading it reports the age of the cache file, or `null` without a cache. Verbose candidates report their own `quota_age_s`. A `refresh_quota` guardrail means the chosen snapshot reading is more than 30 minutes old, so run `broute quota --live`. Use `--no-quota-cache` to bypass cache reads and writes. Use `--live-quota` for a fresh transcript scan or `--quota-json` to route from a saved report.
 
 ```sh
 ./broute quota --json
