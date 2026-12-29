@@ -665,6 +665,31 @@ pub fn parse_policy_toml(text: str) -> PolicyConfig {
     }
 }
 
+// Resolve again after each edit. A missing default is also the JSON creation
+// target for models add, pin and unpin. Never shadow an existing TOML file.
+priv fn resolve_policy_path(explicit: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if explicit != "" { return expand_tilde(explicit) }
+    let json = expand_tilde("~/.config/broute/policy.json")
+    if std.sys.Fs.exists(json) ?? false { return json }
+    let toml = expand_tilde("~/.config/broute/policy.toml")
+    if std.sys.Fs.exists(toml) ?? false { return toml }
+    json
+}
+
+// Default files are optional. An explicit path must load successfully.
+priv fn read_opt_policy(explicit: str) -> Option<PolicyConfig> needs { std.sys.Env, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = resolve_policy_path(explicit)
+    let policy: Option<PolicyConfig> = if explicit != "" {
+        .Some(load_policy_config(path)?)
+    } else {
+        try { .Some(load_policy_config(path)?) } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None
+        }
+    }
+    with_catalog(policy)
+}
+
 pub fn load_policy_config(path: str) -> PolicyConfig needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let text = std.sys.Fs.read_text(path)?
     let trimmed = text.trim()

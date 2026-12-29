@@ -349,14 +349,22 @@ pub fn handle_mcp_request(
                     .None => "",
                 }
                 let args_opt = params.opt_field("arguments")?
+                // Embedded callers can supply a policy. The stdio server passes
+                // None so even a newly created default file takes effect here.
+                let policy = if policy_opt.is_some() { policy_opt.clone() } else {
+                    try { read_opt_policy(cfg.policy_path)? } catch {
+                        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } =>
+                            return .Some(mcp_jsonrpc_err(id_raw, -32603i64, "Cannot load --policy ${cfg.policy_path}"))
+                    }
+                }
                 if bytes_eq(tname, "broute_pick") {
-                    return .Some(handle_tool_pick(cfg, report_opt, policy_opt, args_opt, id_raw)?)
+                    return .Some(handle_tool_pick(cfg, report_opt, policy, args_opt, id_raw)?)
                 }
                 if bytes_eq(tname, "broute_spin_check") {
-                    return .Some(handle_tool_spin_check(cfg, policy_opt, args_opt, id_raw)?)
+                    return .Some(handle_tool_spin_check(cfg, policy, args_opt, id_raw)?)
                 }
                 if bytes_eq(tname, "broute_quota") {
-                    return .Some(handle_tool_quota(cfg, policy_opt, args_opt, id_raw)?)
+                    return .Some(handle_tool_quota(cfg, policy, args_opt, id_raw)?)
                 }
                 return .Some(mcp_jsonrpc_err(id_raw, -32602i64, "Unknown tool"))
             }
@@ -383,20 +391,9 @@ pub fn run_mcp_server(cfg: McpConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std
         .None
     }
 
-    let policy_opt: Option<PolicyConfig> = if cfg.policy_path.len() > 0u64 {
-        try {
-            .Some(load_policy_config(cfg.policy_path)?)
-        } catch {
-            std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
-                std.sys.Stdio.eprintln("broute mcp: warning: could not load --policy ${cfg.policy_path}; using defaults")
-                .None
-            }
-        }
-    } else {
-        .None
+    if cfg.policy_path != "" && load_opt_policy("mcp", cfg.policy_path).is_none() {
+        return 1u8
     }
-
-    let policy = with_catalog(policy_opt)
     let in_buf = std.bytes.Bytes.with_capacity(65536u64)
 
     loop {
@@ -413,7 +410,7 @@ pub fn run_mcp_server(cfg: McpConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std
             if nl >= blen { break }
             let end: u64 = if nl > pos && in_buf.view_of()[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
             if end > pos {
-                if handle_mcp_request(cfg, report_opt, policy, in_buf.view_of()[pos..end]) is .Some(resp) {
+                if handle_mcp_request(cfg, report_opt, .None, in_buf.view_of()[pos..end]) is .Some(resp) {
                     let line_out = "${resp}\n"
                     let ok: bool = try {
                         std.sys.Stdio.write_out(line_out)?
@@ -436,7 +433,7 @@ pub fn run_mcp_server(cfg: McpConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std
                 let end: u64 = in_buf.len()
                 if end > 0u64 && in_buf.view_of()[end - 1u64] == 13u8 { end = end - 1u64 }
                 if end > 0u64 {
-                    if handle_mcp_request(cfg, report_opt, policy, in_buf.view_of()[0..end]) is .Some(resp) {
+                    if handle_mcp_request(cfg, report_opt, .None, in_buf.view_of()[0..end]) is .Some(resp) {
                         let line_out = "${resp}\n"
                         try {
                             std.sys.Stdio.write_out(line_out)?

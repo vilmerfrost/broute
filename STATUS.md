@@ -5,6 +5,9 @@
 
 ## 1.5.1
 
+- All policy readers use `--policy PATH`, then `~/.config/broute/policy.json`, then `~/.config/broute/policy.toml`. Without a default file they keep the built-in policy. A missing explicit file fails at startup.
+- MCP resolves and reads the policy for each pick, quota and spin check. The release CLI test keeps one server open across `models add` and `models pin`. The next pick sees each edit.
+
 - Performance tasks and `--role perf` prefer the latest Gemini Neon. Security review, root and master also follow family releases.
 - Model discovery combines JSON or TOML policy, optional local catalog, usage snapshots, quota and learned IDs. Dotted and hyphenated versions compare numerically and keep their original spelling.
 - `models list` reports family aliases, pins and superseded models. `models add`, `pin` and `unpin` edit JSON policies atomically. Tests cover new provider releases across transcripts, outcomes, quota, routing and the release CLI.

@@ -43,6 +43,16 @@ Use `pick --json` for one compact decision (up to 750 bytes on representative ro
 
 The MCP tool `broute_pick` accepts `role`, `lang`, `effort` and `session` and preserves an explicit model choice. Start it with `broute mcp [--matrix PATH] [--policy PATH]`.
 
+## Policy lookup
+
+All policy readers use the same order, including `learn`, `sync-telemetry`, `matrix`, `watch`, `spin-check` and `mcp`.
+
+1. `--policy PATH` selects a specific file. A missing file is an error.
+2. Otherwise, broute looks for `~/.config/broute/policy.json` first and `~/.config/broute/policy.toml` second.
+3. With neither file present, broute uses its built-in policy. The optional model catalog still applies.
+
+The MCP server repeats this lookup for every `broute_pick`, `broute_quota` and `broute_spin_check` call. Run `broute models add gemini-5-neon` in another terminal. The next performance pick can use the new model without a server restart. Pins and unpins also take effect on the next call. If you started MCP with `--policy PATH`, pass the same path to `models`. If that file becomes unreadable, the tool call reports an error. Restore the file and retry in the same session.
+
 ## Track model releases
 
 `--role perf` also accepts `optimize`, `optimization`, `optimise`, `optimisation` and `performance`. Roles ignore case, and `security-review`, `security-audit` and `security` all select `security_review`. Tasks about performance, optimizations, benchmarks, profiling, latency, throughput, CPU, RSS, memory, speed or allocations infer `perf`. Words such as "optimistic", "user profile" and "RSS feed" do not. Explicit roles, review or audit requests and security work take precedence. Within the same availability group, performance work prefers the latest Neon. A bucket rule can supply its own qualifications.
@@ -99,7 +109,7 @@ Each local JSONL export replaces the cached snapshot. Subsequent syncs reuse it 
 
 ## Quality policy
 
-Pass `--policy policy.toml` to sync, matrix and pick. Rerun sync after changing the half-life. The other weights apply to the cached sums on each pick.
+To override the default policy, pass `--policy policy.toml` to `sync-telemetry`, `matrix` and `pick`. Rerun sync after changing the half-life. The other weights apply to the cached sums on each pick.
 
 ```toml
 excluded_models = ["claude-fable-*"]
@@ -173,7 +183,7 @@ The collector writes atomically at mode `0600`. Use nonpersonal machine IDs for 
 
 ### Supply a local usage snapshot
 
-By default, `pick`, `quota` and `status` (an alias for `quota`) read an optional JSON file without contacting a provider. Set `--usage-snapshot PATH`, `BROUTE_USAGE_SNAPSHOT`, or `usage_snapshot_path` in JSON policy, in that order. The last fallback is `~/.cache/broute/usage-snapshot.json`. These commands use `--policy PATH`, then `~/.config/broute/policy.json`, then `~/.config/broute/policy.toml`.
+By default, `pick`, `quota` and `status` (an alias for `quota`) read an optional JSON file without contacting a provider. Set `--usage-snapshot PATH`, `BROUTE_USAGE_SNAPSHOT`, or `usage_snapshot_path` in JSON policy, in that order. The last fallback is `~/.cache/broute/usage-snapshot.json`.
 
 ```sh
 ./broute pick --role worker --lang python --usage-snapshot ./usage.json --json

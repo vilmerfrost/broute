@@ -29,12 +29,15 @@ models      list [--usage-snapshot PATH] | add MODEL | pin MODEL | unpin MODEL
 quota       [--live] [--out PATH] [--cache PATH|--no-cache] [--window-hours 5]
             [--weekly-days 7] [--merge-quota A,B] [--remote HOST]... [--include-excluded]
 status      alias for quota
-watch       [--live] [--out PATH] [--interval-ms 1000] [--max-cycles N] [--once] [--alerts-dir PATH]
-spin-check  [--session PATH] [--hours N]
-learn       [--days N] [--limit N] [--out PATH] and sync-telemetry options
-sync-telemetry [--t3-db PATH|--no-t3] [--outcomes-jsonl PATH|-] [--cache PATH] [--matrix PATH]
-matrix      [--matrix PATH] [--outcomes PATH] [--no-auto-learn]
-mcp         [--matrix PATH] [--stats PATH] [--alerts-dir PATH]
+watch       [--policy PATH] [--live] [--out PATH] [--interval-ms 1000] [--max-cycles N] [--once] [--alerts-dir PATH]
+spin-check  [--policy PATH] [--session PATH] [--hours N]
+learn       [--policy PATH] [--days N] [--limit N] [--out PATH] and sync-telemetry options
+sync-telemetry [--policy PATH] [--t3-db PATH|--no-t3] [--outcomes-jsonl PATH|-] [--cache PATH] [--matrix PATH]
+matrix      [--policy PATH] [--matrix PATH] [--outcomes PATH] [--no-auto-learn]
+mcp         [--policy PATH] [--matrix PATH] [--stats PATH] [--alerts-dir PATH]
+
+Policy      --policy PATH overrides ~/.config/broute/policy.json, then ~/.config/broute/policy.toml.
+            MCP reads the policy on each tool call.
 
 Run quota --live to refresh provider readings. Default pick reads the cached snapshot.
 "#
@@ -144,24 +147,8 @@ priv fn resolve_cli_instances(
 }
 
 priv fn load_opt_policy(cmd_name: str, policy_path: str) -> Option<Option<PolicyConfig>> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let .Some(policy) = read_opt_policy(cmd_name, policy_path) else { return .None }
-    .Some(with_catalog(policy))
-}
-
-priv fn read_opt_policy(cmd_name: str, policy_path: str) -> Option<Option<PolicyConfig>> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    if policy_path.len() == 0u64 {
-        if cmd_name == "pick" || cmd_name == "quota" || cmd_name == "models" {
-            let path = expand_tilde("~/.config/broute/policy.json")
-            if !(std.sys.Fs.exists(path) ?? false) { path = expand_tilde("~/.config/broute/policy.toml") }
-            let policy: Option<PolicyConfig> = try { .Some(load_policy_config(path)?) } catch {
-                std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None
-            }
-            return .Some(policy)
-        }
-        return .Some(.None)
-    }
     try {
-        .Some(.Some(load_policy_config(policy_path)?))
+        .Some(read_opt_policy(policy_path)?)
     } catch {
         std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
             write_stderr("broute ${cmd_name}: failed to load --policy from ${policy_path}")
@@ -969,7 +956,7 @@ priv fn cmd_watch(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Process, st
         write_stderr("broute watch: --out requires --live")
         return 2u8
     }
-    let policy_opt: Option<PolicyConfig> = match load_opt_policy(if live { "quota" } else { "watch" }, policy_path) {
+    let policy_opt: Option<PolicyConfig> = match load_opt_policy("watch", policy_path) {
         .Some(p) => apply_exclusions(apply_cli_policy_overrides(p, pin_models, allow_models, no_supersede), exclusions),
         .None => return 1u8,
     }

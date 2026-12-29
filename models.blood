@@ -201,7 +201,7 @@ priv fn cmd_models(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
     while i < args.len() {
         let arg = args[i]
         if arg == "--json" { json = true }
-        else if take_opt_val(args, mut i, "--policy") is .Some(v) { path = expand_tilde(v) }
+        else if take_opt_val(args, mut i, "--policy") is .Some(v) { path = v }
         else if action == "list" && take_opt_val(args, mut i, "--usage-snapshot") is .Some(v) { snapshot = v }
         else if !arg.starts_with("-") && action != "list" && model == "" { model = arg.clone() }
         else {
@@ -214,15 +214,11 @@ priv fn cmd_models(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
         let .Some(policy) = load_opt_policy("models", path) else { return 1u8 }
         return write_stdout(list_models(policy, load_usage_snapshot(snapshot, policy), json))
     }
-    if path == "" {
-        path = expand_tilde("~/.config/broute/policy.json")
-        if !(std.sys.Fs.exists(path) ?? false) && (std.sys.Fs.exists(expand_tilde("~/.config/broute/policy.toml")) ?? false) {
-            write_stderr("broute models: specify --policy PATH.json to avoid shadowing policy.toml")
-            return 2u8
-        }
-    }
+    let use_default = path == ""
+    path = resolve_policy_path(path)
     if path.ends_with(".toml") {
-        write_stderr("broute models: --policy writes require JSON")
+        if use_default { write_stderr("broute models: specify --policy PATH.json to avoid shadowing policy.toml") }
+        else { write_stderr("broute models: --policy writes require JSON") }
         return 2u8
     }
     let alias = false
