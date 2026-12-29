@@ -246,6 +246,10 @@ Accounts without a provider or supplied reading have `status` set to `unknown` a
 
 The picker reports `docs` for the legacy `docs_lint` policy and transcript bucket. Both spellings work in policy rules. The kinds of job are `multi_file_impl`, `tight_fix`, `review_audit`, `blood_pkg`, `docs_lint` and `ops_debug`. The built-in lists are in [pick.blood](pick.blood).
 
+## Local usage log
+
+Each finished call appends one JSON line to `~/.cache/bloodtools/telemetry.jsonl` through [btelemetry](https://github.com/vilmerfrost/btelemetry): the subcommand, the repository folder name, duration, peak memory, stdout bytes and exit code. It never records arguments, task text, paths or output, and nothing leaves the machine. `watch` and `mcp` add their line when they exit. Set `BLOODTOOLS_TELEMETRY=0` to turn it off, or `BLOODTOOLS_TELEMETRY_FILE=PATH` to move it. This log is separate from `sync-telemetry`, which reads agent run history.
+
 [Design](DESIGN.md) · [Plan](PLAN.md) · [Status](STATUS.md)
 
 ## License

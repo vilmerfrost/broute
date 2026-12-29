@@ -1133,12 +1133,72 @@ pub fn dispatch_cli(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, 
     2u8
 }
 
+priv shareable service StdoutBytes {
+    fn add(n: u64);
+    fn total() -> u64;
+}
+
+priv layer StdoutBytes.Live: StdoutBytes {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn add(n: u64) { let _ = count.fetch_add(n, .Relaxed) }
+    fn total() -> u64 { count.load(.Relaxed) }
+}
+
+/// Counts the bytes of each successful stdout write. Everything else passes through unchanged.
+priv layer CountedStdio: std.sys.Stdio needs { std.sys.Stdio, StdoutBytes } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+        StdoutBytes.add(bytes.len())
+    }
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out_no_sigpipe(bytes)?
+        StdoutBytes.add(bytes.len())
+    }
+    ..
+}
+
+/// The telemetry label for the subcommand: always a constant, never the caller's text.
+priv fn telemetry_cmd(args: Vec<str>) -> str {
+    if args.is_empty() { return "" }
+    let first = args[0]
+    if first == "-h" || first == "--help" || first == "help" { return "help" }
+    if first == "-V" || first == "--version" || first == "version" { return "version" }
+    for known in ["pick", "quota", "status", "watch", "spin-check", "learn", "sync-telemetry", "matrix", "mcp"] {
+        if first == known { return known.clone() }
+    }
+    ""
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, btelemetry.TelemetrySys } {
         let args = std.os.args()
-        let code = dispatch_cli(args)
+        let span = btelemetry.begin("broute", telemetry_cmd(args))
+        let (code, out_bytes) = provide { StdoutBytes.Live, CountedStdio } {
+            let status = dispatch_cli(args)
+            (status, StdoutBytes.total())
+        }
         if code == 2u8 { write_stderr("Try broute pick --task code --json") }
+        btelemetry.finish_with_bytes(span, out_bytes, code)
         code
+    }
+}
+
+test "telemetry_labels_are_constant_and_stdout_bytes_exact" {
+    assert telemetry_cmd([]) == "" && telemetry_cmd(["pick", "--task", "a"]) == "pick"
+    assert telemetry_cmd(["-V"]) == "version" && telemetry_cmd(["/tmp/private"]) == ""
+    provide { std.sys.Stdio.Capture } {
+        provide { StdoutBytes.Live, CountedStdio } {
+            assert write_stdout("four") == 0u8 && write_stdout("é\n") == 0u8
+            write_stderr("not counted")
+            assert StdoutBytes.total() == 7
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == "fouré\n"
+    }
+    provide { std.sys.Stdio.BrokenPipe } {
+        provide { StdoutBytes.Live, CountedStdio } {
+            assert write_stdout("lost") == 1u8
+            assert StdoutBytes.total() == 0
+        }
     }
 }
 
