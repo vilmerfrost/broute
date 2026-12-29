@@ -26,6 +26,12 @@ pub fn infer_language(task: str, files: Vec<str>) -> str {
 pub fn infer_role(task: str, bucket: TaskBucket) -> str {
     if bytes_contains_ci(task, "audit") { return "audit" }
     if bucket is TaskBucket.ReviewAudit || bytes_contains_ci(task, "review") { return "reviewer" }
+    // Match standalone perf without turning "perform a migration" into tuning work.
+    let words = ascii_lower_str(" $task ").replace("-", " ").replace(":", " ").replace(",", " ").replace(".", " ")
+    if words.contains(" perf ") { return "perf" }
+    for term in ["performance", "optimi", "benchmark", "profil", "latency", "throughput", "cpu", "rss", "memory", "speed", "alloc"] {
+        if bytes_contains_ci(task, term) { return "perf" }
+    }
     if bytes_contains_ci(task, "parent") || bytes_contains_ci(task, "orchestrate") { return "parent" }
     if bucket is TaskBucket.OpsDebug || bytes_contains_ci(task, "debug") { return "debug" }
     if bucket is TaskBucket.DocsLint { return "docs" }
@@ -68,10 +74,14 @@ pub fn load_active_streak(mut req: RouteRequest) -> bool needs { std.sys.Fs } {
 
 // Availability is a hard constraint. Within the same model only, prefer
 // the healthiest account. No quota field participates in the quality score.
-pub fn compare_routes(a: PickCandidate, b: PickCandidate) -> std.Ordering {
+pub fn compare_routes(a: PickCandidate, b: PickCandidate, preferred: str) -> std.Ordering {
     if a.blocked != b.blocked { return if a.blocked { .Greater } else { .Less } }
     if a.cooldown_active != b.cooldown_active { return if a.cooldown_active { .Greater } else { .Less } }
     if (a.status == "unknown") != (b.status == "unknown") { return if a.status == "unknown" { .Greater } else { .Less } }
+    // Prefer Neon for perf within an availability group. Do not inflate its measured score.
+    if preferred != "" && (a.model == preferred) != (b.model == preferred) {
+        return if a.model == preferred { .Less } else { .Greater }
+    }
     if a.score > b.score { return .Less }
     if a.score < b.score { return .Greater }
     if a.tier < b.tier { return .Less }
@@ -92,19 +102,25 @@ pub fn skill_language(lang: str) -> str {
     key
 }
 
-// An explicit qualification list owns its order. Reorder only built-in tiers.
-pub fn route_models(bucket: TaskBucket, role: str, security: bool, policy: Option<PolicyConfig>) -> Vec<str> {
-    let models = raw_qualified_for_bucket(bucket, policy)
+priv fn has_qualification_rule(bucket: TaskBucket, policy: Option<PolicyConfig>) -> bool {
     if policy is .Some(p) {
         for rule in p.rules {
-            if rule.bucket == bucket_name(bucket) || (bucket is TaskBucket.DocsLint && rule.bucket == "docs") {
-                return models
-            }
+            if !rule.qualified_models.is_empty() && (rule.bucket == bucket_name(bucket)
+                || (bucket is TaskBucket.DocsLint && rule.bucket == "docs")) { return true }
         }
     }
-    let preferred = if security { "claude-opus-5-6" }
-        else if role == "root" || role == "master" { "gemini-4-neon" }
+    false
+}
+
+// An explicit qualification list owns its order. Reorder only built-in tiers.
+pub fn route_models(bucket: TaskBucket, role: str, security: bool, policy: Option<PolicyConfig>,
+    idx: SupersessionIndex) -> Vec<str> {
+    let models = raw_qualified_for_bucket(bucket, policy, idx)
+    if has_qualification_rule(bucket, policy) { return models }
+    let preferred = if security { latest_in_family(idx, "claude-opus") }
+        else if role == "root" || role == "master" || role == "perf" { latest_in_family(idx, "gemini-neon") }
         else { return models }
+    if preferred == "" { return models }
     let ordered = [preferred.clone()]
     for m in models { if m != preferred { ordered.push(m.clone()) } }
     ordered
@@ -116,7 +132,7 @@ priv fn fenced_instance(inst: InstanceConfig) -> bool {
 
 pub fn role_instances(move fleet: Vec<InstanceConfig>, role: str) -> Vec<InstanceConfig> {
     let root = role == "root" || role == "master" || role == "parent"
-    let worker = role == "worker" || role == "subworker" || review_role(role) || role == "docs" || role == "debug"
+    let worker = role == "perf" || role == "worker" || role == "subworker" || review_role(role) || role == "docs" || role == "debug"
     let fenced = Set.new<str>()
     for inst in fleet {
         if fenced_instance(inst) { fenced.insert(inst.provider.clone()) }

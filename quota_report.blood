@@ -90,6 +90,27 @@ pub fn quota_json(move rep: QuotaReport) -> str {
     std.json.encode(rep)
 }
 
+// A merged host or provider window may introduce a newer family version after
+// the local transcript scan. Keep the final rows, totals and reasons in sync.
+pub fn apply_report_usage(mut report: QuotaReport, usage: UsageSnapshot, policy: Option<PolicyConfig>, include_excluded: bool)
+    needs { std.sys.Clock } {
+    let names = usage_models(usage)
+    for row in report.entries { names.push(row.model.clone()) }
+    for name in report.superseded_filtered { names.push(name.clone()) }
+    let idx = build_supersession_index(policy, names)
+    let visible = Vec.new<QuotaEntry>()
+    for row in report.entries {
+        if is_model_superseded(idx, row.model) {
+            if !report.superseded_filtered.contains(row.model) { report.superseded_filtered.push(row.model.clone()) }
+        } else { visible.push(row.clone()) }
+    }
+    report.entries = visible
+    report.superseded_filtered.sort_by(|a: str, b: str| -> std.Ordering { std.bytes.cmp(a, b) })
+    report.filter_reasons = filter_explanations(idx, report.superseded_filtered, policy)
+    overlay_usage(usage, policy, std.time.wall_ns(), mut report.entries)
+    filter_quota_models(mut report, if include_excluded { [] } else { exclusion_patterns(policy) })
+}
+
 // Accept both grouped reports and the original flat format for --merge-quota.
 pub fn decode_quota_report(text: str) -> QuotaReport fails { std.json.Bad } {
     let root = std.json.Cursor.new(text)

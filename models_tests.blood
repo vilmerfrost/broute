@@ -1,0 +1,228 @@
+namespace broute
+
+priv fn frontier_usage() -> UsageSnapshot {
+    UsageSnapshot { schema: 1, accounts: [UsageAccount {
+        id: "fixture", status: "ok", windows: [
+            UsageWindow { kind: "model", model: .Some("gemini-5-neon") },
+            UsageWindow { kind: "model", model: .Some("claude-opus-6-0") },
+            UsageWindow { kind: "model", model: .Some("gpt-6.4-sol") },
+            UsageWindow { kind: "model", model: .Some("gpt-6.4-astra") },
+        ],
+    }] }
+}
+
+test "perf keywords and aliases respect reviews and explicit roles" {
+    provide { std.sys.Env.Test, std.sys.Clock.Live } {
+        for role in ["perf", "optimize", "optimization", "performance"] {
+            let pick = cold_pick(role, "blood", "")
+            assert pick.role == "perf" && pick.model == "gemini-4-neon"
+        }
+        for word in ["perf", "performance", "optimize", "benchmark", "profile", "latency", "throughput",
+            "CPU", "RSS", "memory", "speed", "allocation"] {
+            assert infer_role(word, TaskBucket.OpsDebug) == "perf"
+        }
+        assert infer_role("perform a migration", TaskBucket.MultiFileImpl) == "worker"
+        assert cold_pick("", "", "review memory allocation").role == "reviewer"
+        assert cold_pick("", "", "security audit of CPU usage").role == "audit"
+        assert cold_pick("security", "", "optimize latency").model == "claude-opus-5-6"
+        assert cold_pick("worker", "", "optimize latency").role == "worker"
+    }
+}
+
+test "perf preference respects account blocks and bucket qualifications" {
+    provide { std.sys.Env.Test, std.sys.Clock.Live } {
+        let req = RouteRequest { role: "perf" }
+        let matrix = SkillMatrix {}
+        for _i in 0..30 {
+            add_outcome(mut matrix, Outcome { model: "gpt-6.3-astra", role: "perf", language: "general",
+                recorded_at: "", true_done: true, gate_passed: true }, 1.0)
+        }
+        let pick = route_fleet(.None, "", [], .None, .None, [], "", matrix, req)
+        assert pick.model == "gemini-4-neon" && pick.candidates[1].score > pick.quality_score
+        let q = QuotaSnapshot { entries: [QuotaEntry { model: "gemini-4-neon", headroom_pct: 0.0, rate_limited: true }] }
+        let blocked = route_fleet(.None, "", [], .Some(q), .None, [], "", matrix, req)
+        assert blocked.model == "gpt-6.3-astra" && !blocked.fallbacks.contains("gemini-4-neon")
+        let p = PolicyConfig { rules: [PolicyRule { bucket: "tight_fix", qualified_models: ["gpt-sol:latest"] }] }
+        let restricted = route_fleet(.None, "", [], .None, .Some(p), [], "", matrix, req)
+        assert restricted.model == "gpt-6.2-sol" && restricted.fallbacks.is_empty()
+    }
+}
+
+test "snapshot promotes each family and preserves exact pins" {
+    provide { std.sys.Env.Test, std.sys.Clock.Live } {
+        let data = frontier_usage()
+        let p = PolicyConfig { pinned_models: ["gpt-6.2-sol", "gemini-neon:latest"] }
+        let idx = build_supersession_index(.Some(p.clone()), usage_models(data))
+        assert superseded_by_of(idx, "claude-opus-5-6") == .Some("claude-opus-6-0")
+        assert superseded_by_of(idx, "gemini-4-neon") == .Some("gemini-5-neon")
+        assert superseded_by_of(idx, "gpt-6.3-astra") == .Some("gpt-6.4-astra")
+        assert superseded_by_of(idx, "gpt-6.3-sol") == .Some("gpt-6.4-sol")
+        assert idx.pinned_models.contains("gemini-5-neon") && is_model_eligible(idx, "gpt-6.2-sol")
+        for role in ["perf", "root", "master", "security_review"] {
+            let pick = route_fleet(.None, "", [], .None, .Some(p.clone()), [], "", SkillMatrix {},
+                RouteRequest { role: role.clone(), usage: data.clone() })
+            assert pick.model == (if role == "security_review" { "claude-opus-6-0" } else { "gemini-5-neon" })
+            assert pick.superseded_filtered.contains("gemini-4-neon")
+            assert !pick.superseded_filtered.contains("gpt-6.2-sol")
+            assert pick.fallbacks.contains("gpt-6.4-sol") && pick.fallbacks.contains("gpt-6.2-sol")
+        }
+    }
+}
+
+test "qualified and fallback aliases follow quota rows and TOML catalog additions" {
+    provide { std.sys.Env.Test, std.sys.Clock.Live } {
+        let p = parse_policy_toml(r#"catalog_models = ["gpt-6.9-sol"]
+latest_models = ["gpt-6.10-sol"]
+fallback_order = ["gpt-sol:latest", "gemini-neon:latest"]
+[[rules]]
+bucket = "tight_fix"
+qualified_models = ["gemini-neon:latest"]
+"#)
+        let quota = QuotaSnapshot { entries: [QuotaEntry { model: "gemini-5-neon", headroom_pct: 75.0 }] }
+        let pick = pick_model(.None, "change", [], .Some(quota), .Some(p.clone()))
+        assert pick.model == "gemini-5-neon" && pick.fallback_model == "gpt-6.10-sol"
+        assert pick.candidates.len() == 2 && !std.json.encode(pick).contains(":latest")
+        assert suggest_qualified_fallback_with_policy(TaskBucket.TightFix, "gemini-5-neon", .Some(p)) == "gpt-6.10-sol"
+    }
+}
+
+test "invalid observations do not promote an alias and no supersede retains latest resolution" {
+    let bad: Vec<str> = ["gemini--99-neon", "gemini-99-neon!", "gemini-99.0.0.0-neon",
+        "gemini-18446744073709551616-neon", "unknown", "gemini-neon:latest"]
+    let idx = build_supersession_index(.None, bad)
+    assert resolve_model(idx, "gemini-neon:latest") == "gemini-4-neon"
+    assert resolve_model(idx, "unseen:latest") == ""
+    let p = PolicyConfig { no_supersede: true, latest_models: ["claude-sonnet-6-0", "muse-ember-2.0"] }
+    let keep = build_supersession_index(.Some(p), [])
+    assert resolve_model(keep, "claude-sonnet:latest") == "claude-sonnet-6-0"
+    assert resolve_model(keep, "muse-ember:latest") == "muse-ember-2.0"
+    assert is_model_eligible(keep, "muse-ember-1.1")
+}
+
+test "catalog file and snapshot update an offline policy without changing it" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        std.sys.Env.Test.set("HOME", "/fixture")
+        let path = "/fixture/.config/broute/catalog.json"
+        write_fixture(path, r#"["gemini-5-neon"]"#)?
+        let policy = with_catalog(.None)
+        assert resolve_model(build_supersession_index(policy, []), "gemini-neon:latest") == "gemini-5-neon"
+        write_fixture(path, r#"{"catalog_models":["gpt-6.5-astra"],"latest_models":["gemini-6-neon"]}"#)?
+        let idx = build_supersession_index(with_catalog(.None), usage_models(frontier_usage()))
+        assert latest_in_family(idx, "gpt-astra") == "gpt-6.5-astra" && latest_in_family(idx, "gemini-neon") == "gemini-6-neon"
+        let report = run_quota_instances([], 5, 7, .None)
+        report.entries.push(QuotaEntry { model: "gemini-4-neon", headroom_pct: 90.0, tokens_5h: 50 })
+        apply_report_usage(mut report, frontier_usage(), .None, false)
+        assert report.entries.is_empty() && report.total_tokens_5h == 0
+        assert report.filter_reasons[0].contains("gemini-5-neon")
+    }
+}
+
+test "numeric major minor patch and exact provider IDs" {
+    let releases: Vec<(str, str, u64, u64, u64)> = [
+        ("gemini-4-neon", "gemini-neon", 4, 0, 0), ("gemini-4.1-neon", "gemini-neon", 4, 1, 0),
+        ("gemini-4-1-neon", "gemini-neon", 4, 1, 0), ("gemini-5-neon", "gemini-neon", 5, 0, 0),
+        ("claude-opus-5-6", "claude-opus", 5, 6, 0), ("claude-opus-5-7", "claude-opus", 5, 7, 0),
+        ("claude-opus-5.7", "claude-opus", 5, 7, 0), ("claude-opus-6", "claude-opus", 6, 0, 0),
+        ("claude-opus-6-0", "claude-opus", 6, 0, 0), ("gpt-6.3-astra", "gpt-astra", 6, 3, 0),
+        ("gpt-6.4-astra", "gpt-astra", 6, 4, 0), ("gpt-7-astra", "gpt-astra", 7, 0, 0),
+        ("gpt-6.1-sol", "gpt-sol", 6, 1, 0), ("gpt-6.1.1-sol", "gpt-sol", 6, 1, 1),
+        ("gpt-6.2-sol", "gpt-sol", 6, 2, 0), ("gpt-6.3-sol", "gpt-sol", 6, 3, 0),
+        ("muse-ember-1.1", "muse-ember", 1, 1, 0), ("muse-ember-1.2", "muse-ember", 1, 2, 0),
+        ("muse-ember-2", "muse-ember", 2, 0, 0),
+    ]
+    let prev = parse_model_family_version("")
+    for (name, family, major, minor, patch) in releases {
+        let v = parse_model_family_version(name)
+        assert v.valid && v.family == family && v.major == major && v.minor == minor && v.patch == patch
+        if prev.family == family {
+            assert !ver_gt(prev, v)
+            assert ver_gt(v, prev) == (prev.major != major || prev.minor != minor || prev.patch != patch)
+        }
+        prev = v
+    }
+    for id in ["gemini-4-1-neon", "gemini-4.1-neon", "Gemini-4.1-Neon", "gemini-4.1-neon-20261201"] {
+        let idx = build_supersession_index(.None, [id.clone()])
+        assert latest_in_family(idx, "gemini-neon") == id
+        assert superseded_by_of(idx, "gemini-4-neon") == .Some(id.clone())
+    }
+}
+
+test "live provider catalogs and snapshot model lists preserve exact minor versions" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        std.sys.Env.Test.set("HOME", "/fixture")
+        write_fixture("/fixture/.config/broute/catalog.json",
+            r#"{"providers":{"claude":{"models":[{"id":"claude-opus-5.7"}]},"muse":{"available_models":["muse-ember-1.2"]}}}"#)?
+        write_fixture("/usage.json", r#"{"schema":1,"available_models":["gpt-6.4-astra"],"models":["gpt-6.4-sol"],"accounts":[{"available_models":[{"id":"gemini-4.1-neon"}],"models":["muse-ember-1.2"]}]}"#)?
+        let usage = load_usage_snapshot("/usage.json", .None)
+        let policy = with_catalog(.None)
+        let names = usage_models(usage)
+        let idx = build_supersession_index(policy, names)
+        for id in ["gemini-4.1-neon", "claude-opus-5.7", "gpt-6.4-astra", "gpt-6.4-sol", "muse-ember-1.2"] {
+            assert latest_in_family(idx, parse_model_family_version(id).family) == id
+        }
+        let pick = route_fleet(.None, "", [], .None, policy, [], "", SkillMatrix {},
+            RouteRequest { role: "perf", usage: usage })
+        assert pick.model == "gemini-4.1-neon"
+        let now = std.time.wall_ns()
+        let account = live_account("fixture", "antigravity", now)
+        parse_antigravity(r#"{"command":{"data":{"groups":[{"name":"Gemini Models","models":["gemini-4-1-neon","ignore this"],"buckets":[{"window":"5h","remaining_fraction":0.65}]}]}}}"#, mut account)?
+        let clean = unexpired(account, now)
+        assert clean.available_models.len() == 1 && clean.available_models[0] == "gemini-4-1-neon"
+        assert !std.json.encode(clean).contains("ignore this")
+    }
+}
+
+test "minor releases flow through transcript learning quota outcomes models and perf routing" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/fixture")
+        let now = std.time.wall_ns()
+        let at = ts_ago(now, 60)
+        let us = now / 1000
+        write_fixture("/ag/transcript.jsonl", "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"$at\",\"model\":\"gemini-4.1-neon\",\"input_tokens\":100,\"output_tokens\":20,\"tool_calls\":[]}\n")?
+        write_fixture("/cc/chat.jsonl", "{\"type\":\"assistant\",\"timestamp\":\"$at\",\"message\":{\"id\":\"a\",\"model\":\"claude-opus-5-7\",\"usage\":{\"input_tokens\":200,\"output_tokens\":10},\"content\":[]}}\n")?
+        write_fixture("/cx/run.jsonl", "{\"timestamp\":\"$at\",\"type\":\"token_usage_record\",\"payload\":{\"model\":\"gpt-6.4-sol\",\"usage\":{\"input_tokens\":300,\"output_tokens\":10}}}\n")?
+        write_fixture("/mu/run.jsonl", "{\"schema_version\":1,\"recorded_at\":$us,\"payload_type\":\"runtime.session\",\"payload\":{\"kind\":\"run\",\"event\":{\"kind\":\"model_completed\",\"model\":\"muse-ember-1.2\",\"usage\":{\"input_tokens\":400,\"output_tokens\":20}}}}\n")?
+        let ids: Vec<str> = ["gemini-4.1-neon", "claude-opus-5-7", "gpt-6.4-sol", "muse-ember-1.2"]
+        let outcomes = ""
+        for id in ids {
+            let item = Outcome { model: id.clone(), role: "performance", language: "general", recorded_at: at.clone(), true_done: true }
+            outcomes.push("${std.json.encode(item)}\n")
+        }
+        write_fixture("/outcomes.jsonl", outcomes)?
+        let sources: Vec<str> = ["--instance", "ag:antigravity:/ag", "--instance", "cc:claude:/cc",
+            "--instance", "cx:codex:/cx", "--instance", "mu:muse:/mu"]
+        for command in ["quota", "learn"] {
+            let args: Vec<str> = [command.clone(), "--json"]
+            for arg in sources { args.push(arg.clone()) }
+            if command == "learn" {
+                args.push("--no-t3")
+                args.push("--outcomes-jsonl")
+                args.push("/outcomes.jsonl")
+            }
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(args) == 0
+            let raw = std.sys.Stdio.Capture.stdout_text()?
+            if command == "learn" {
+                let report = std.json.decode<LearnReport>(raw)?
+                assert report.stats.len() == 4
+                for row in report.stats { assert ids.contains(row.model) && !row.superseded && row.sessions == 1 }
+            } else {
+                let report = decode_quota_report(raw)?
+                assert report.entries.len() == 4
+                for row in report.entries { assert ids.contains(row.model) && row.tokens_5h > 0 }
+            }
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["models", "list"]) == 0
+            let listing = std.sys.Stdio.Capture.stdout_text()?
+            for id in ids { assert listing.contains("-> $id") }
+        }
+        let matrix = read_matrix("")?
+        assert matrix.rows.len() == 4
+        for row in matrix.rows { assert ids.contains(row.model) && row.sample_n == 1 && row.role == "perf" }
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--role", "perf", "--json"]) == 0
+        let result = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert result.model == "gemini-4.1-neon" && result.sample_n == 1
+        assert result.filter_reasons[0].contains("->")
+    }
+}

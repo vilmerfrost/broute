@@ -72,8 +72,10 @@ priv fn fetch_local(req: LocalRequest) -> str needs { std.sys.Net, std.sys.Clock
 priv fn parse_endpoint(body: str, mut account: UsageAccount) fails { std.json.Bad } {
     let root = std.json.Cursor.new(body)
     if root.field("version")?.as_u64()? != 1u64 { return }
+    collect_model_lists(root, mut account.available_models)?
     let accounts = root.field("accounts")?
     while accounts.next_elem()? is .Some(item) {
+        collect_model_lists(item, mut account.available_models)?
         let windows = item.field("windows")?
         while windows.next_elem()? is .Some(w) {
             let kind = w.str_or("kind", "")?

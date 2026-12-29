@@ -3,17 +3,18 @@
   <img src="logo/wordmark-light.svg" alt="broute" height="56">
 </picture>
 
-## Version 1.5.0
+## Version 1.5.1
 
 `pick` reads an existing T3 matrix without waiting for a refresh. Run `broute matrix` to refresh a stale matrix. `quota --json` groups models under `accounts[].models`. Read `shared_pool` once per account and treat null headroom as unknown.
 
 Use `broute COMMAND --help` for usage. Invalid flags, repeated single-value options and missing inputs exit 2 with an example.
 
-broute 1.5.0 recommends a model, account and effort for a task. It runs locally and only gives advice. Cost, subscription spend, estimated quota and historical rate limits have zero weight in the model score.
+broute 1.5.1 recommends a model, account and effort for a task. It runs locally and only gives advice. Cost, subscription spend, estimated quota and historical rate limits have zero weight in the model score.
 
 ## Pick a model
 
 ```sh
+./broute pick --task "optimize CPU and peak RSS" --json
 ./broute pick --task "Build a parser in Blood" --json
 ./broute pick --task "Security review of access control" --role audit --lang ts --live-quota
 ./broute pick --task "Fix the Python importer" --session active.jsonl --json
@@ -33,13 +34,43 @@ Supply a task, role or language. Without verified evidence, the following models
 | Security review or access-control audit | Opus 5.6 | xhigh |
 | Other review, Python, SQL or tight fix | Astra 6.3 | high |
 | Blood, UI or greenfield multi-file work | Opus 5.6 | high |
+| Performance and optimization | Latest Neon (initially Gemini 4) | high |
 | Documentation, root or master | Neon 4, then Astra 6.3 | high |
 
-Use `--role worker|subworker|reviewer|security_review|root|master|parent|audit|debug|docs`. Coding effort is capped at `high`, including explicit `--effort` requests. Read-only security, access-control and deep audits default to `xhigh`. The language aliases `markdown`, `md`, `mdx`, `docs`, `rst` and `txt` select `docs` without a task. A reviewer gets `review_audit`. The alias `py` selects `python`.
+Use `--role worker|subworker|reviewer|security_review|root|master|parent|audit|debug|docs|perf`. Coding effort is capped at `high`, including explicit `--effort` requests. Read-only security, access-control and deep audits default to `xhigh`. The language aliases `markdown`, `md`, `mdx`, `docs`, `rst` and `txt` select `docs` without a task. A reviewer gets `review_audit`. The alias `py` selects `python`.
 
 Use `pick --json` for one compact decision (up to 750 bytes on representative routes, plus about 60 for each `filter_reasons` entry). It includes the chosen `provider_instance_id` and `instance_id`, model, effort, fallback, quality, evidence, quota, guardrails and reason. The `latency_us` timer covers input loading and routing. It excludes process startup and JSON formatting. Add `--verbose` or `--candidates` to include `candidates`, `fallbacks`, `superseded_filtered`, `account_instance` and `elapsed_ms`. Only a live scan or explicit session opens transcripts.
 
 The MCP tool `broute_pick` accepts `role`, `lang`, `effort` and `session` and preserves an explicit model choice. Start it with `broute mcp [--matrix PATH] [--policy PATH]`.
+
+## Track model releases
+
+`--role perf` also accepts `optimize`, `optimization` and `performance`. Tasks about performance, optimizations, benchmarks, profiling, latency, throughput, CPU, RSS, memory, speed or allocations infer `perf`. Explicit roles and review or audit requests take precedence. Within the same availability group, performance work prefers the latest Neon. A bucket rule can supply its own qualifications.
+
+```sh
+broute pick --role perf --json
+broute models list --usage-snapshot usage.json --json
+broute models add gemini-4.1-neon --policy policy.json
+broute models pin gemini-4-neon --policy policy.json
+broute models unpin gemini-4-neon --policy policy.json
+```
+
+`models list` shows each family, its current ID, policy pins and superseded IDs. It reads the local matrix and quota cache without scanning transcripts. The picker uses the matrix, selected quota rows and usage snapshot. Run `quota --live` to refresh the snapshot. No rebuild or policy edit is needed when a provider reports a higher version. Versions compare numerically by major, minor and patch. Both `gemini-4.1-neon` and `gemini-4-1-neon` mean 4.1.0. The returned ID keeps the provider's spelling.
+
+Use `<family>:latest` in `rules[].qualified_models`, `fallback_order` or `pinned_models`. Built-in families include `gemini-neon`, `claude-opus`, `claude-sonnet`, `claude-haiku`, `gpt-astra`, `gpt-sol` and `muse-ember`. A concrete pin keeps that ID eligible alongside the new release. An alias pin moves with the family. Exact qualifications and fallback IDs retain their existing protection.
+
+```json
+{
+  "latest_models": ["gemini-4.1-neon", "claude-opus-5-7"],
+  "rules": [{"bucket": "tight_fix", "qualified_models": ["gemini-neon:latest"]}],
+  "fallback_order": ["gpt-astra:latest", "gpt-sol:latest"],
+  "pinned_models": ["claude-opus-5-6"]
+}
+```
+
+JSON and TOML policies accept `latest_models` and `catalog_models` arrays. The optional `~/.config/broute/catalog.json` accepts an array of IDs or an object with those keys, `models` or `available_models`. A `providers` object or array can also hold provider-specific lists. Schema 1 usage snapshots accept model lists at the top level and on accounts, plus individual model windows. Lists can contain strings or objects with an `id`.
+
+`models add` updates `latest_models`. `pin` and `unpin` update `pinned_models`. These commands write JSON atomically at mode `0600`, preserve unrelated fields and skip unchanged writes. The default destination is `~/.config/broute/policy.json`. If only a TOML policy exists, choose a JSON destination explicitly with `--policy`.
 
 ## Refresh the skill matrix
 

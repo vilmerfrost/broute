@@ -182,6 +182,7 @@ priv fn handle_tool_pick(
         std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } =>
             return mcp_jsonrpc_err(id_raw, -32602i64, "Cannot load skill matrix")
     }
+    req.usage = load_usage_snapshot("", policy_opt)
     if !load_active_streak(mut req) { return mcp_jsonrpc_err(id_raw, -32602i64, "Cannot read session") }
     let picked = route_fleet(
         report_opt,
@@ -291,7 +292,7 @@ priv fn handle_tool_quota(
     }
 
     let rep = run_quota_instances(clone_instances(cfg.instances), window_hours, weekly_days, policy_opt)
-    overlay_usage(load_usage_snapshot("", policy_opt), policy_opt, std.time.wall_ns(), mut rep.entries)
+    apply_report_usage(mut rep, load_usage_snapshot("", policy_opt), policy_opt, false)
     mcp_tool_result(id_raw, quota_json(move rep), false)
 }
 
@@ -395,6 +396,7 @@ pub fn run_mcp_server(cfg: McpConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std
         .None
     }
 
+    let policy = with_catalog(policy_opt)
     let in_buf = std.bytes.Bytes.with_capacity(65536u64)
 
     loop {
@@ -411,7 +413,7 @@ pub fn run_mcp_server(cfg: McpConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std
             if nl >= blen { break }
             let end: u64 = if nl > pos && in_buf.view_of()[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
             if end > pos {
-                if handle_mcp_request(cfg, report_opt, policy_opt, in_buf.view_of()[pos..end]) is .Some(resp) {
+                if handle_mcp_request(cfg, report_opt, policy, in_buf.view_of()[pos..end]) is .Some(resp) {
                     let line_out = "${resp}\n"
                     let ok: bool = try {
                         std.sys.Stdio.write_out(line_out)?
@@ -434,7 +436,7 @@ pub fn run_mcp_server(cfg: McpConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std
                 let end: u64 = in_buf.len()
                 if end > 0u64 && in_buf.view_of()[end - 1u64] == 13u8 { end = end - 1u64 }
                 if end > 0u64 {
-                    if handle_mcp_request(cfg, report_opt, policy_opt, in_buf.view_of()[0..end]) is .Some(resp) {
+                    if handle_mcp_request(cfg, report_opt, policy, in_buf.view_of()[0..end]) is .Some(resp) {
                         let line_out = "${resp}\n"
                         try {
                             std.sys.Stdio.write_out(line_out)?

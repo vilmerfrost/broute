@@ -117,6 +117,9 @@ pub struct ScoreLine {
 pub fn scoreboard(matrix: SkillMatrix, policy: Option<PolicyConfig>, json: bool) -> str {
     let q = quality_policy(policy)
     let scores = Vec.new<ScoreLine>()
+    let observed = Vec.new<str>()
+    for r in matrix.rows { observed.push(r.model.clone()) }
+    let idx = build_supersession_index(policy, observed)
     for r in matrix.rows {
         let bucket = if review_role(r.role) { TaskBucket.ReviewAudit }
             else if r.role == "debug" { TaskBucket.OpsDebug }
@@ -124,7 +127,7 @@ pub fn scoreboard(matrix: SkillMatrix, policy: Option<PolicyConfig>, json: bool)
             else if r.language == "blood" { TaskBucket.BloodPkg }
             else if r.language == "ui" || r.language == "vue" || r.language == "tsx" { TaskBucket.MultiFileImpl }
             else { TaskBucket.TightFix }
-        let models = route_models(bucket, r.role, r.role == "security_review", policy)
+        let models = route_models(bucket, r.role, r.role == "security_review", policy, idx)
         let tier = 0u64
         while tier < models.len() && models[tier] != r.model { tier = tier + 1u64 }
         let est = estimate_skill(matrix, r.role, r.language, r.model, tier, q)

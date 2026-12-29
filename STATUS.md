@@ -1,7 +1,13 @@
 # broute Status
 
 - **Toolchain:** Blood `0.0.26`
-- **Status:** **1.5.0** (`broute learn`, `broute spin-check`, `broute pick --live-quota`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, policy-aware version filtering, and Antigravity [P0] / Factory Droid / Muse support)
+- **Status:** **1.5.1** (`broute models`, `broute learn`, `broute spin-check`, `broute pick --live-quota`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, policy-aware version filtering, and Antigravity [P0] / Factory Droid / Muse support)
+
+## 1.5.1
+
+- Performance tasks and `--role perf` prefer the latest Gemini Neon. Security review, root and master also follow family releases.
+- Model discovery combines JSON or TOML policy, optional local catalog, usage snapshots, quota and learned IDs. Dotted and hyphenated versions compare numerically and keep their original spelling.
+- `models list` reports family aliases, pins and superseded models. `models add`, `pin` and `unpin` edit JSON policies atomically. Tests cover new provider releases across transcripts, outcomes, quota, routing and the release CLI.
 
 ## 1.5.0
 

@@ -8,51 +8,22 @@ namespace broute
 //      (e.g. claude-1 -> claude-2 on claude-opus-5-6) before switching providers.
 //   4. Role/fence tag routing (--tag fenced -> fenced instances only).
 
-pub fn default_qualified_models(bucket: TaskBucket) -> Vec<str> {
-    match bucket {
-        TaskBucket.MultiFileImpl => [
-            "claude-opus-5-6",
-            "gpt-6.3-astra",
-            "gemini-4-neon",
-        ],
-        TaskBucket.BloodPkg => [
-            "claude-opus-5-6",
-            "gpt-6.3-astra",
-            "gemini-4-neon",
-        ],
-        TaskBucket.ReviewAudit => [
-            "gpt-6.3-astra",
-            "claude-opus-5-6",
-            "claude-sonnet-5-6",
-            "gpt-6.2-sol",
-            "gemini-4-neon",
-        ],
-        TaskBucket.OpsDebug => [
-            "gpt-6.3-astra",
-            "claude-opus-5-6",
-            "claude-sonnet-5-6",
-            "gpt-6.2-sol",
-            "gemini-4-neon",
-            "muse-ember-1.1",
-        ],
-        TaskBucket.TightFix => [
-            "gpt-6.3-astra",
-            "claude-opus-5-6",
-            "claude-sonnet-5-6",
-            "gpt-6.2-sol",
-            "gemini-4-neon",
-            "muse-ember-1.1",
-        ],
-        TaskBucket.DocsLint => [
-            "gemini-4-neon",
-            "gpt-6.3-astra",
-            "gpt-6.2-sol",
-            "claude-sonnet-5-6",
-            "claude-haiku-5-5",
-            "claude-opus-5-6",
-            "muse-ember-1.1",
-        ],
+// Built-in tiers track families. Concrete policy entries keep their exact IDs.
+pub fn default_qualified_models(bucket: TaskBucket, idx: SupersessionIndex) -> Vec<str> {
+    let families: Vec<str> = match bucket {
+        TaskBucket.MultiFileImpl | TaskBucket.BloodPkg => ["claude-opus", "gpt-astra", "gemini-neon"],
+        TaskBucket.ReviewAudit => ["gpt-astra", "claude-opus", "claude-sonnet", "gpt-sol", "gemini-neon"],
+        TaskBucket.OpsDebug | TaskBucket.TightFix =>
+            ["gpt-astra", "claude-opus", "claude-sonnet", "gpt-sol", "gemini-neon", "muse-ember"],
+        TaskBucket.DocsLint =>
+            ["gemini-neon", "gpt-astra", "gpt-sol", "claude-sonnet", "claude-haiku", "claude-opus", "muse-ember"],
     }
+    let models = Vec.new<str>()
+    for family in families {
+        let model = latest_in_family(idx, family)
+        if model != "" { models.push(model) }
+    }
+    models
 }
 
 pub fn suggest_qualified_fallback(bucket: TaskBucket, current_model: str) -> str {
@@ -64,11 +35,8 @@ pub fn suggest_qualified_fallback_with_policy(
     current_model: str,
     policy: Option<PolicyConfig>,
 ) -> str {
-    let raw_tier = raw_qualified_for_bucket(bucket, policy)
-    let extra: Vec<str> = Vec.new<str>()
-    extra.push(current_model.clone())
-    for m in raw_tier { extra.push(m.clone()) }
-    let sup_idx = build_supersession_index(policy, extra)
+    let sup_idx = build_supersession_index(policy, [current_model.clone()])
+    let raw_tier = raw_qualified_for_bucket(bucket, policy, sup_idx)
     let cur_base = base_model_name(current_model)
 
     for m in raw_tier {
@@ -77,13 +45,13 @@ pub fn suggest_qualified_fallback_with_policy(
             return m.clone()
         }
     }
-    for m in default_qualified_models(bucket) {
+    for m in default_qualified_models(bucket, sup_idx) {
         if !is_model_eligible(sup_idx, m) { continue }
         if m != current_model && base_model_name(m) != cur_base {
             return m.clone()
         }
     }
-    for m in default_qualified_models(bucket) {
+    for m in default_qualified_models(bucket, sup_idx) {
         if is_model_eligible(sup_idx, m) {
             return m.clone()
         }
@@ -207,41 +175,28 @@ pub fn classify_task(task: str, files: Vec<str>) -> TaskBucket {
     TaskBucket.TightFix
 }
 
-pub fn raw_qualified_for_bucket(bucket: TaskBucket, policy: Option<PolicyConfig>) -> Vec<str> {
-    let bname = bucket_name(bucket)
-    let out: Vec<str> = Vec.new<str>()
-    let seen: Set<str> = Set.new<str>()
-    let used_rule: bool = false
+priv fn append_resolved(mut out: Vec<str>, names: Vec<str>, idx: SupersessionIndex) {
+    for name in names {
+        let model = resolve_model(idx, name)
+        if model != "" && !out.contains(model) { out.push(model) }
+    }
+}
+
+pub fn raw_qualified_for_bucket(bucket: TaskBucket, policy: Option<PolicyConfig>, idx: SupersessionIndex) -> Vec<str> {
+    let out = default_qualified_models(bucket, idx)
     if policy is .Some(p) {
-        for r in p.rules {
-            if (r.bucket == bname || (r.bucket == "docs" && bname == "docs_lint")) && r.qualified_models.len() > 0u64 {
-                used_rule = true
-                for m in r.qualified_models {
-                    if seen.insert(m.clone()) { out.push(m.clone()) }
-                }
+        let bname = bucket_name(bucket)
+        for rule in p.rules {
+            if (rule.bucket == bname || (rule.bucket == "docs" && bname == "docs_lint")) && !rule.qualified_models.is_empty() {
+                out.clear()
+                append_resolved(mut out, rule.qualified_models, idx)
                 break
             }
         }
-        if !used_rule {
-            for dm in default_qualified_models(bucket) {
-                if seen.insert(dm.clone()) { out.push(dm.clone()) }
-            }
-        }
-        for fm in p.fallback_order {
-            let t = fm.trim()
-            if t.len() > 0u64 && seen.insert(t.clone()) {
-                out.push(t)
-            }
-        }
-        for pm in p.pinned_models {
-            let t = pm.trim()
-            if t.len() > 0u64 && seen.insert(t.clone()) {
-                out.push(t)
-            }
-        }
-        return out
+        append_resolved(mut out, p.fallback_order, idx)
+        append_resolved(mut out, p.pinned_models, idx)
     }
-    default_qualified_models(bucket)
+    out
 }
 
 priv fn find_bucket_stat(rep: LearnReport, bname: str, model: str) -> Option<BucketModelStat> {
@@ -416,20 +371,24 @@ pub fn route_fleet(
     if request.failures >= 5u64 { guards.push("reroute") }
     else if request.failures >= 3u64 { guards.push("pivot_diagnostic") }
     let bname = bucket_name(bucket)
-    let raw_qualified = route_models(bucket, role, protected_review, policy)
-
-    // Collect every known model across catalog, policy, history, and quota to compute strict supersession.
-    let all_known: Vec<str> = Vec.new<str>()
-    for m in raw_qualified { all_known.push(m.clone()) }
+    // Discover the frontier before constructing tiers, including quota-only releases.
+    let all_known = Vec.new<str>()
+    for r in matrix.rows { all_known.push(quota_model(r.model)) }
     if report is .Some(rep) {
-        for s in rep.stats { all_known.push(s.model.clone()) }
+        for s in rep.stats { all_known.push(quota_model(s.model)) }
     }
     if quota is .Some(snap) {
         for e in snap.entries { all_known.push(e.model.clone()) }
         for sf in snap.superseded_filtered { all_known.push(sf.clone()) }
+        for name in snap.available_models { all_known.push(name.clone()) }
     }
-    for r in matrix.rows { all_known.push(r.model.clone()) }
+    for model in usage_models(request.usage) { all_known.push(model.clone()) }
     let sup_idx = build_supersession_index(policy, all_known)
+    let raw_qualified = route_models(bucket, role, protected_review, policy, sup_idx)
+    for m in raw_qualified { all_known.push(m.clone()) }
+    for m in default_latest_catalog() {
+        if sup_idx.superseded_by.contains(m) { all_known.push(m.clone()) }
+    }
 
     // Filter superseded & disallowed models strictly (100% guarantee).
     let sup_seen: Set<str> = Set.new<str>()
@@ -448,8 +407,8 @@ pub fn route_fleet(
             qualified.push(m.clone())
         }
     }
-    if qualified.len() == 0u64 {
-        for dm in default_qualified_models(bucket) {
+    if qualified.len() == 0u64 && !has_qualification_rule(bucket, policy) {
+        for dm in default_qualified_models(bucket, sup_idx) {
             if is_model_eligible(sup_idx, dm) && q_seen.insert(dm.clone()) {
                 qualified.push(dm.clone())
             }
@@ -521,7 +480,12 @@ pub fn route_fleet(
         tier_idx = tier_idx + 1u64
     }
 
-    candidates.sort_by(compare_routes)
+    let preferred = if role == "perf" && !has_qualification_rule(bucket, policy) {
+        latest_in_family(sup_idx, "gemini-neon")
+    } else { "" }
+    candidates.sort_by(|a: PickCandidate, b: PickCandidate| -> std.Ordering {
+        compare_routes(a, b, preferred)
+    })
     let available = candidates.len() > 0u64 && !candidates[0u64].blocked && !candidates[0u64].cooldown_active
     let top_instance = if available { candidates[0u64].instance_id.clone() } else { "" }
     let top_provider = if available { candidates[0u64].provider.clone() } else { "" }
@@ -642,6 +606,7 @@ pub fn load_mapped_quota(path: str, policy: Option<PolicyConfig>) -> QuotaSnapsh
     let snap = if std.json.Cursor.new(text).opt_field("accounts")?.is_some() {
         quota_snapshot_from_report(decode_quota_report(text)?)
     } else { std.json.decode<QuotaSnapshot>(text)? }
+    collect_model_lists(std.json.Cursor.new(text), mut snap.available_models)?
     let i = 0u64
     while i < snap.entries.len() {
         let mapped = pool_override(policy, snap.entries[i].provider_instance_id, snap.entries[i].instance_id)

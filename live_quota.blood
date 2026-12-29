@@ -44,6 +44,7 @@ priv fn epoch_ms(ms: u64) -> Option<str> {
 priv fn parse_muse(raw: str, mut a: UsageAccount) fails { std.json.Bad } {
     let root = std.json.Cursor.new(raw)
     if root.field("schemaVersion")?.as_u64()? != 1u64 { return }
+    collect_model_lists(root, mut a.available_models)?
     let allowance = root.field("allowance")?
     if allowance.kind()? is .Null { a.status = "no_reading"; return }
     if epoch_ms(allowance.u64_or("asOfMs", 0u64)?) is .Some(at) { a.reading_at = .Some(at) }
@@ -59,9 +60,14 @@ priv fn parse_muse(raw: str, mut a: UsageAccount) fails { std.json.Bad } {
 
 priv fn parse_antigravity(raw: str, mut a: UsageAccount) fails { std.json.Bad } {
     if raw.contains("Please sign in") { return }
-    let groups = std.json.Cursor.new(raw).field("command")?.field("data")?.field("groups")?
+    let root = std.json.Cursor.new(raw)
+    collect_model_lists(root, mut a.available_models)?
+    let data = root.field("command")?.field("data")?
+    collect_model_lists(data, mut a.available_models)?
+    let groups = data.field("groups")?
     while groups.next_elem()? is .Some(g) {
         if g.str_or("name", "")? != "Gemini Models" { continue }
+        collect_model_lists(g, mut a.available_models)?
         let buckets = g.field("buckets")?
         while buckets.next_elem()? is .Some(w) {
             let key = w.str_or("window", "")?
@@ -105,6 +111,7 @@ priv fn vitals_plan(plan: std.json.Cursor, id: str, provider: str, email: str, m
     let age = plan.u64_or("asked_minutes_ago", 0u64)?
     if age > 10080u64 { return a }
     a.reading_at = .Some(format_ns_rfc3339(measured - age.to_i64() * 60000000000i64))
+    collect_model_lists(plan, mut a.available_models)?
     let windows = plan.field("limits")?
     while windows.next_elem()? is .Some(w) {
         add_window(mut a, w.str_or("kind", "")?, w.field("used_percent")?.as_f64()?,
@@ -147,6 +154,8 @@ priv fn codex_event(line: str, now: i64, mut best: UsageAccount) fails { std.jso
     if payload.str_or("type", "")? != "token_count" { return }
     let limits = payload.field("rate_limits")?
     let a = live_account(best.id, "codex", at)
+    collect_model_lists(payload, mut a.available_models)?
+    collect_model_lists(limits, mut a.available_models)?
     for key in ["primary", "secondary"] {
         let (used, reset) = codex_window(limits, key)?
         if used < 0.0 || (reset != 0i64 && reset <= now) { continue }
@@ -250,6 +259,8 @@ priv struct LiveEntry {
     headroom_pct: Option<f64> = .None,
     resets_at: Option<str> = .None,
     resets_in_min: Option<i64> = .None,
+    @std.Json(omit_empty)
+    available_models: Vec<str>,
     windows: Vec<UsageWindow>,
 }
 
@@ -269,6 +280,9 @@ priv fn record_probe(mut report: LiveReport, source: str, a: UsageAccount) {
 priv fn unexpired(a: UsageAccount, now: i64) -> UsageAccount {
     let clean = live_account(a.id, a.provider, usage_time(a.reading_at))
     clean.status = if a.status == "ok" { "no_reading" } else { a.status.clone() }
+    for name in a.available_models {
+        if safe_id(name) && parse_model_family_version(name).valid { clean.available_models.push(name.clone()) }
+    }
     if a.status != "ok" { return clean }
     for w in a.windows {
         if w.resets_at.is_some() && usage_time(w.resets_at) <= now { continue }
@@ -287,6 +301,7 @@ priv fn last_good(a: UsageAccount, previous: UsageSnapshot, now: i64) -> UsageAc
         if usage_time(saved.reading_at) == 0i64 {
             saved.reading_at = .Some(format_ns_rfc3339(usage_time(previous.collected_at)))
         }
+        if !current.available_models.is_empty() { saved.available_models = current.available_models.clone() }
         saved.stale = true
         return saved
     }
@@ -298,6 +313,7 @@ priv fn publish_account(a: UsageAccount, source: str, previous: UsageSnapshot, n
     let chosen = last_good(a, previous, now)
     let e = LiveEntry { shared_pool: default_pool(chosen.id, chosen.provider), instance_id: chosen.id.clone(), provider: chosen.provider.clone(),
         status: chosen.status.clone(), stale: chosen.stale, windows: chosen.windows.clone(),
+        available_models: chosen.available_models.clone(),
         quota_source: if chosen.stale { "last_good" } else { source.clone() } }
     let peak = -1.0
     for w in chosen.windows {
@@ -341,6 +357,9 @@ priv fn refresh_live(instances: Vec<InstanceConfig>, policy: Option<PolicyConfig
             let local = probe_codex(inst.dir, id, now)
             record_probe(mut report, "codex_jsonl", local)
             if prefer_codex_event(local, a) {
+                for name in a.available_models {
+                    if !local.available_models.contains(name) { local.available_models.push(name.clone()) }
+                }
                 a = move local
                 source = "codex_jsonl"
             }

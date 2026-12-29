@@ -120,6 +120,8 @@ pub fn review_role(role: str) -> bool {
 }
 
 pub fn canonical_role(role: str) -> str {
+    if role == "optimize" || role == "optimization" || role == "performance" { return "perf" }
+    if role == "security" { return "security_review" }
     if role == "review" || role == "review_audit" { return "reviewer" }
     role.clone()
 }

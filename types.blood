@@ -2,7 +2,7 @@ namespace broute
 
 // Shared types, constants, formatting helpers, and zero-copy byte utilities for broute.
 
-pub const VERSION: str = "1.5.0"
+pub const VERSION: str = "1.5.1"
 pub const STREAM_BUF_CAP: u64 = 262144u64
 pub const MAX_LINE_BYTES: u64 = 4194304u64
 pub const ZERO_EDIT_BURN_THRESHOLD: u64 = 40000u64
@@ -204,6 +204,8 @@ pub struct QuotaEntry {
 
 @derive(std.Eq, std.Json)
 pub struct QuotaSnapshot {
+    @std.Json(omit_empty)
+    pub available_models: Vec<str> = Vec.new<str>(),
     pub entries: Vec<QuotaEntry>,
     pub superseded_filtered: Vec<str> = Vec.new<str>(),
 }
@@ -288,6 +290,8 @@ pub struct PolicyRule {
 
 @derive(std.Eq, std.Json)
 pub struct PolicyConfig {
+    pub latest_models: Vec<str> = Vec.new<str>(),
+    pub catalog_models: Vec<str> = Vec.new<str>(),
     pub usage_snapshot_path: str = "",
     pub antigravity_usage_home: str = "",
     pub quota_endpoints: Vec<QuotaEndpoint> = Vec.new<QuotaEndpoint>(),

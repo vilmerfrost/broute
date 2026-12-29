@@ -25,11 +25,11 @@ priv fn cli_probe(args: Vec<str>, expected: u8) -> str needs { std.sys.Env, std.
 test "cli_contract_broute" {
     provide { std.sys.Host } {
         if std.sys.Fs.exists("./broute")? {
-            assert cli_probe(["--version"], 0u8)?.trim() == "broute 1.5.0"
+            assert cli_probe(["--version"], 0u8)?.trim() == "broute 1.5.1"
             let help = cli_probe(["--help"], 0u8)?
             assert help.contains("guessing models/accounts") && help.contains("pick --task 'review a change'")
             for line in help.split("\n") { assert line.len() < 120u64 }
-            for sub in "pick learn sync-telemetry spin-check watch quota status mcp matrix version".split(" ") {
+            for sub in "pick learn sync-telemetry spin-check watch quota status mcp matrix models version".split(" ") {
                 assert !cli_probe([sub.clone(), "--help"], 0u8)?.is_empty()
                 assert cli_probe([sub.clone(), "--bogus"], 2u8)?.contains("--bogus")
             }
@@ -48,6 +48,85 @@ test "cli_contract_broute" {
     }
 }
 
+priv fn models_probe(home: str, args: Vec<str>, code: u8) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let output = cli_run(args, home, ["BLOODTOOLS_TELEMETRY=0"])?
+    assert cli_code(output) == code
+    if code == 0 { std.text.from_utf8_lossy(output.stdout) } else { std.text.from_utf8_lossy(output.stderr) }
+}
+
+test "cli_models_round_trip_preserves_policy_and_routes_new_ids" {
+    provide { std.sys.Host } {
+        if std.sys.Fs.exists("./broute")? {
+            let tmp = std.r#test.TempDir.with_prefix("broute-models")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let home = tmp.path()
+            let path = tmp.join("policy.json")?
+            let snapshot = tmp.join("usage.json")?
+            let original = r#"{"quota_endpoints":[{"id":"fixture","provider":"custom"}],"nested":{"preserve":[1.00,true]},"fallback_order":["gpt-sol:latest"],"pinned_models":["muse-ember:latest"]}"#
+            write_fixture(path, original)?
+            write_fixture(snapshot, std.json.encode(frontier_usage()))?
+            for (flag, value) in [("--role", "perf"), ("--task", "optimize CPU and peak RSS")] {
+                let cmd: Vec<str> = ["pick", flag.clone(), value.clone(), "--json"]
+                let raw = models_probe(home, cmd, 0)?
+                let pick = std.json.decode<PickResult>(raw)?
+                assert pick.model == "gemini-4-neon" && pick.role == "perf"
+                cmd.push("--usage-snapshot")
+                cmd.push(snapshot.clone())
+                assert std.json.decode<PickResult>(models_probe(home, cmd, 0)?)?.model == "gemini-5-neon"
+            }
+            let listing = models_probe(home, ["models", "list", "--usage-snapshot", snapshot.clone(), "--json"], 0)?
+            assert listing.contains("claude-opus-6-0") && listing.contains("gpt-6.4-sol") && listing.contains("gemini-5-neon")
+            for action in ["add", "pin", "unpin"] {
+                let model = if action == "add" { "gemini-5-neon" } else { "gemini-4-neon" }
+                let cmd: Vec<str> = ["models", action.clone(), model.clone(), "--policy", path.clone(), "--json"]
+                let change = models_probe(home, cmd, 0)?
+                assert std.json.Cursor.new(change).field("changed")?.as_bool()?
+                let saved = std.sys.Fs.read_text(path)?
+                assert saved.contains(r#""nested":{"preserve":[1.00,true]}"#)
+                let config = std.json.decode<PolicyConfig>(saved)?
+                assert config.quota_endpoints[0].id == "fixture" && config.fallback_order[0] == "gpt-sol:latest"
+                assert config.pinned_models.contains("muse-ember:latest") && config.latest_models.len() == 1
+                assert config.pinned_models.contains("gemini-4-neon") == (action == "pin")
+                let second = models_probe(home, cmd, 0)?
+                assert !std.json.Cursor.new(second).field("changed")?.as_bool()?
+                assert std.sys.Fs.read_text(path)? == saved
+                let rows = models_probe(home, ["models", "list", "--policy", path.clone()], 0)?
+                assert rows.contains("gemini-neon:latest -> gemini-5-neon")
+                assert rows.contains("superseded: gemini-4-neon") == (action != "pin")
+                if action == "add" {
+                    assert change.contains("gemini-4-neon")
+                    let pick = models_probe(home, ["pick", "--role", "perf", "--policy", path.clone(), "--json"], 0)?
+                    assert std.json.decode<PickResult>(pick)?.model == "gemini-5-neon"
+                }
+            }
+            assert models_probe(home, ["models", "add", "gemini-5-neon"], 0)?.contains("supersedes gemini-4-neon")
+            let pick = models_probe(home, ["pick", "--role", "optimization", "--json"], 0)?
+            assert std.json.decode<PickResult>(pick)?.model == "gemini-5-neon"
+        }
+    }
+}
+
+test "cli_models_errors_do_not_modify_the_policy" {
+    provide { std.sys.Host } {
+        if std.sys.Fs.exists("./broute")? {
+            let tmp = std.r#test.TempDir.with_prefix("broute-models-errors")?
+            defer std.r#test.TempDir.close(move tmp)?
+            let path = tmp.join("policy.json")?
+            let original = r#"{"latest_models":false}"#
+            write_fixture(path, original)?
+            for action in ["list", "add", "pin", "unpin"] {
+                assert models_probe(tmp.path(), ["models", action.clone(), "--help"], 0)?.contains("models")
+                assert models_probe(tmp.path(), ["models", action.clone(), "--bogus", "value"], 2)?.contains("--bogus")
+            }
+            assert models_probe(tmp.path(), ["models", "list", "--json", "--json"], 2)?.contains("--json")
+            assert models_probe(tmp.path(), ["models", "add", "--policy"], 2)?.contains("--policy")
+            assert models_probe(tmp.path(), ["models", "add", "unversioned"], 2)?.contains("versioned")
+            assert models_probe(tmp.path(), ["models", "pin", "gemini-4-neon", "--policy", path.clone()], 1)?.contains("--policy")
+            assert std.sys.Fs.read_text(path)? == original
+        }
+    }
+}
+
 test "cli_telemetry_broute" {
     provide { std.sys.Host } {
         if std.sys.Fs.exists("./broute")? {
@@ -56,6 +135,7 @@ test "cli_telemetry_broute" {
             let cases: Vec<(Vec<str>, str, u8)> = [
                 ([], "", 0u8),
                 (["--version"], "version", 0u8),
+                (["models", "list", "--json"], "models", 0u8),
                 (["pick", "--task", "private task", "--json", "--no-auto-learn"], "pick", 0u8),
                 (["/private/name"], "", 2u8),
             ]

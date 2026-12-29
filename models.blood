@@ -1,0 +1,213 @@
+namespace broute
+
+// The optional catalog supplies IDs only. It cannot change account or routing policy.
+priv fn catalog_ids(text: str) -> Vec<str> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(text)
+    let names = Vec.new<str>()
+    if root.kind()? is .Array { collect_ids(root, mut names)? }
+    else {
+        collect_model_lists(root, mut names)?
+        for key in ["latest_models", "catalog_models"] {
+            if root.opt_field(key)? is .Some(items) { collect_ids(items, mut names)? }
+        }
+        if root.opt_field("providers")? is .Some(group) {
+            let providers = group
+            if providers.kind()? is .Array {
+                while providers.next_elem()? is .Some(provider) { collect_model_lists(provider, mut names)? }
+            } else if providers.kind()? is .Object {
+                while providers.next_field()? is .Some(field) { collect_model_lists(field.value, mut names)? }
+            }
+        }
+    }
+    names
+}
+
+priv fn with_catalog(policy: Option<PolicyConfig>) -> Option<PolicyConfig> needs { std.sys.Env, std.sys.Fs } {
+    let extra = try {
+        let data = std.sys.Fs.read_text(expand_tilde("~/.config/broute/catalog.json"))?
+        catalog_ids(data)?
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => return policy.clone() }
+    let p = policy.clone() ?? PolicyConfig {}
+    for model in extra { p.catalog_models.push(model.clone()) }
+    .Some(p)
+}
+
+@derive(std.Json)
+priv struct FamilyListing {
+    family: str,
+    alias: str,
+    latest: str,
+    pinned_models: Vec<str> = Vec.new<str>(),
+    superseded_models: Vec<str> = Vec.new<str>(),
+}
+
+// Reuse existing local evidence without starting a scan or querying a provider.
+priv fn cached_model_ids(usage: UsageSnapshot) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let names = Vec.new<str>()
+    let matrix = try { read_matrix("")? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => SkillMatrix {}
+    }
+    for row in matrix.rows { names.push(quota_model(row.model)) }
+    for file in read_quota_files(default_quota_cache_path(), 5, 7, true) {
+        for row in file.models { names.push(quota_model(row.model)) }
+    }
+    for model in usage_models(usage) { names.push(model.clone()) }
+    names
+}
+
+priv fn list_models(policy: Option<PolicyConfig>, usage: UsageSnapshot, json: bool) -> str needs { std.sys.Env, std.sys.Fs } {
+    let idx = build_supersession_index(policy, cached_model_ids(usage))
+    let families = Vec.new<FamilyListing>()
+    idx.latest.for_each(|family: str, latest: str| {
+        let row = FamilyListing { family: family.clone(), alias: "${family}:latest", latest: latest.clone() }
+        if policy is .Some(p) {
+            for pin in p.pinned_models {
+                let name = resolve_model(idx, pin)
+                if parse_model_family_version(name).family == family && !row.pinned_models.contains(name) {
+                    row.pinned_models.push(name)
+                }
+            }
+        }
+        idx.superseded_by.for_each(|name: str, _replacement: str| {
+            if parse_model_family_version(name).family == family { row.superseded_models.push(name.clone()) }
+        })
+        row.superseded_models.sort_by(|a: str, b: str| -> std.Ordering { std.bytes.cmp(a, b) })
+        families.push(move row)
+    })
+    families.sort_by(|a: FamilyListing, b: FamilyListing| -> std.Ordering { std.bytes.cmp(a.family, b.family) })
+    if json { return "${std.json.encode(families)}\n" }
+    let out = ""
+    for row in families {
+        out.push("${row.alias} -> ${row.latest}")
+        if !row.pinned_models.is_empty() { out.push("  pinned: ${std.text.join(row.pinned_models, ", ")}") }
+        if !row.superseded_models.is_empty() { out.push("  superseded: ${std.text.join(row.superseded_models, ", ")}") }
+        out.push("\n")
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct ModelChange {
+    action: str,
+    model: str,
+    changed: bool,
+    supersedes: Option<str> = .None,
+}
+
+// Splice just the selected array. Even unknown nested values and number spellings
+// survive exactly. The enclosing policy is validated before reaching this point.
+priv fn replace_model_array(text: str, key: str, values: Vec<str>) -> Option<str> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(text)
+    let start = 0u64
+    let end = 0u64
+    let comma = ""
+    while root.next_field()? is .Some(field) {
+        comma = ","
+        if !field.key_eq(key) { continue }
+        if end != 0 { return .None }
+        end = root.offset()
+        start = end - field.value.raw()?.len()
+    }
+    let encoded = std.json.encode(values)
+    if end != 0 { return .Some("${text[0..start]}$encoded${text[end..text.len()]}") }
+    let prefix = text[0..root.offset() - 1].trim()
+    .Some("$prefix$comma\n  \"${key}\": $encoded\n}\n")
+}
+
+priv fn update_models(path: str, action: str, name: str) -> Option<ModelChange>
+    needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "{}" }
+    let p = std.json.decode<PolicyConfig>(text)?
+    let adding = action == "add"
+    let key = if adding { "latest_models" } else { "pinned_models" }
+    let values = if adding { p.latest_models.clone() } else { p.pinned_models.clone() }
+    let result = ModelChange { action: action.clone(), model: name.clone(), changed: false }
+    if action == "unpin" {
+        if !values.contains(name) { return .Some(result) }
+        let kept = Vec.new<str>()
+        for item in values { if item != name { kept.push(item.clone()) } }
+        values = kept
+    } else {
+        if values.contains(name) { return .Some(result) }
+        if adding {
+            let policy = with_catalog(.Some(p))
+            let family = parse_model_family_version(name).family
+            let observed = cached_model_ids(load_usage_snapshot("", policy))
+            let before = latest_in_family(build_supersession_index(policy, observed), family)
+            observed.push(name.clone())
+            let after = build_supersession_index(policy, observed)
+            if before != "" && superseded_by_of(after, before) == .Some(name.clone()) {
+                result.supersedes = .Some(before)
+            }
+        }
+        values.push(name.clone())
+    }
+    let .Some(updated) = replace_model_array(text, key, values)? else { return .None }
+    if std.path.parent_view(path) is .Some(parent) && parent.len() > 0 {
+        std.sys.Fs.make_dir_all(parent.to_owned())?
+    }
+    write_private_atomic(path, updated)?
+    result.changed = true
+    .Some(result)
+}
+
+priv fn cmd_models(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let action = if args.len() > 1 { args[1].clone() } else { "" }
+    if action != "list" && action != "add" && action != "pin" && action != "unpin" {
+        write_stderr("broute models: expected list, add, pin or unpin, got '$action'")
+        return 2u8
+    }
+    let path = ""
+    let snapshot = ""
+    let json = false
+    let model = ""
+    let i = 2u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--json" { json = true }
+        else if take_opt_val(args, mut i, "--policy") is .Some(v) { path = expand_tilde(v) }
+        else if action == "list" && take_opt_val(args, mut i, "--usage-snapshot") is .Some(v) { snapshot = v }
+        else if !arg.starts_with("-") && action != "list" && model == "" { model = arg.clone() }
+        else {
+            write_stderr("broute models $action: unexpected argument $arg")
+            return 2u8
+        }
+        i = i + 1
+    }
+    if action == "list" {
+        let .Some(policy) = load_opt_policy("models", path) else { return 1u8 }
+        return write_stdout(list_models(policy, load_usage_snapshot(snapshot, policy), json))
+    }
+    if path == "" {
+        path = expand_tilde("~/.config/broute/policy.json")
+        if !(std.sys.Fs.exists(path) ?? false) && (std.sys.Fs.exists(expand_tilde("~/.config/broute/policy.toml")) ?? false) {
+            write_stderr("broute models: specify --policy PATH.json to avoid shadowing policy.toml")
+            return 2u8
+        }
+    }
+    if path.ends_with(".toml") {
+        write_stderr("broute models: --policy writes require JSON")
+        return 2u8
+    }
+    let alias = false
+    if action != "add" && model.ends_with(":latest") && model.len() > 7 {
+        let family = model[0..model.len() - 7]
+        alias = parse_model_family_version("$family-1").family == family
+    }
+    if !alias && (!safe_id(model) || !parse_model_family_version(model).valid) {
+        write_stderr("broute models $action: expected a versioned model ID")
+        return 2u8
+    }
+    let change = try { update_models(path, action, model)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None
+    }
+    let .Some(result) = change else {
+        write_stderr("broute models $action: cannot update JSON --policy $path")
+        return 1u8
+    }
+    if json { return write_stdout("${std.json.encode(result)}\n") }
+    let verb = if !result.changed { "unchanged" } else if action == "add" { "added" }
+        else if action == "pin" { "pinned" } else { "unpinned" }
+    let note = if result.supersedes is .Some(old) { " (supersedes $old)" } else { "" }
+    write_stdout("$verb $model$note\n")
+}

@@ -1,6 +1,6 @@
 namespace broute
 
-// CLI entrypoint for broute: learn, spin-check, pick, quota, watch, mcp.
+// CLI entrypoint for broute: learn, spin-check, pick, models, quota, watch, mcp.
 // Supports repeatable --instance <id>:<provider>:<path>[:tags], --instances PATH (instances.toml),
 // zero-config local multi-account auto-discovery, --policy policy.toml, and --tag routing.
 
@@ -12,7 +12,8 @@ priv fn usage_text() -> str {
     r#"Use this instead of guessing models/accounts
   broute pick --task 'review a change' --json
   broute quota --live
-  broute pick --role worker --lang blood --verbose
+  broute pick --role perf --json
+  broute models list --json
 
 Common      --json  --policy PATH  --instances PATH  --instance ID:PROVIDER:PATH
 Routing     --pin-model ID  --allow-model ID  --exclude-model PATTERN  --no-supersede
@@ -22,6 +23,9 @@ pick        --task TEXT | --role ROLE | --lang LANG
             [--effort LEVEL] [--files A,B] [--tag TAG] [--session PATH] [--stats PATH]
             [--verbose|--candidates] [--matrix PATH] [--outcomes PATH] [--no-auto-learn]
             [--quota-json PATH|--live-quota] [--no-quota-cache]
+            perf aliases: optimize, optimization, performance
+models      list [--usage-snapshot PATH] | add MODEL | pin MODEL | unpin MODEL
+            [--policy PATH] [--json]  Example: broute models add gemini-5-neon
 quota       [--live] [--out PATH] [--cache PATH|--no-cache] [--window-hours 5]
             [--weekly-days 7] [--merge-quota A,B] [--remote HOST]... [--include-excluded]
 status      alias for quota
@@ -140,8 +144,13 @@ priv fn resolve_cli_instances(
 }
 
 priv fn load_opt_policy(cmd_name: str, policy_path: str) -> Option<Option<PolicyConfig>> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(policy) = read_opt_policy(cmd_name, policy_path) else { return .None }
+    .Some(with_catalog(policy))
+}
+
+priv fn read_opt_policy(cmd_name: str, policy_path: str) -> Option<Option<PolicyConfig>> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if policy_path.len() == 0u64 {
-        if cmd_name == "pick" || cmd_name == "quota" {
+        if cmd_name == "pick" || cmd_name == "quota" || cmd_name == "models" {
             let path = expand_tilde("~/.config/broute/policy.json")
             if !(std.sys.Fs.exists(path) ?? false) { path = expand_tilde("~/.config/broute/policy.toml") }
             let policy: Option<PolicyConfig> = try { .Some(load_policy_config(path)?) } catch {
@@ -829,12 +838,7 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, st
             }
         }
     }
-    overlay_usage(load_usage_snapshot(usage_path, policy_opt), policy_opt, std.time.wall_ns(), mut rep.entries)
-    if !include_excluded { filter_quota_models(mut rep, exclusion_patterns(policy_opt)) }
-    if !rep.superseded_filtered.is_empty() && rep.filter_reasons.is_empty() {
-        let idx = build_supersession_index(policy_opt, rep.superseded_filtered)
-        rep.filter_reasons = filter_explanations(idx, rep.superseded_filtered, policy_opt)
-    }
+    apply_report_usage(mut rep, load_usage_snapshot(usage_path, policy_opt), policy_opt, include_excluded)
     rep.elapsed_ms = round2(timer.elapsed_ns().to_f64() / 1000000.0)
     if !as_json {
         for warning in rep.remote_errors { write_stderr("broute quota: ${warning}") }
@@ -1110,6 +1114,7 @@ pub fn dispatch_cli(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, 
     if cmd == "--help" || cmd == "-h" || cmd == "help" {
         return write_stdout(usage_text())
     }
+    if cmd == "models" { return cmd_models(args) }
     if cmd == "matrix" { return cmd_matrix(args) }
     if cmd == "learn" || cmd == "sync-telemetry" {
         return cmd_learn(args)
@@ -1163,7 +1168,7 @@ priv fn telemetry_cmd(args: Vec<str>) -> str {
     let first = args[0]
     if first == "-h" || first == "--help" || first == "help" { return "help" }
     if first == "-V" || first == "--version" || first == "version" { return "version" }
-    for known in ["pick", "quota", "status", "watch", "spin-check", "learn", "sync-telemetry", "matrix", "mcp"] {
+    for known in ["pick", "quota", "status", "watch", "spin-check", "learn", "sync-telemetry", "matrix", "mcp", "models"] {
         if first == known { return known.clone() }
     }
     ""
@@ -1203,7 +1208,7 @@ test "telemetry_labels_are_constant_and_stdout_bytes_exact" {
 }
 
 test "version_nonempty" {
-    assert(version() == "1.5.0")
+    assert(version() == "1.5.1")
 }
 
 @derive(std.Json)

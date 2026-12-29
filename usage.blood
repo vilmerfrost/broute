@@ -13,6 +13,8 @@ pub struct UsageWindow {
 
 @derive(std.Json)
 pub struct UsageAccount {
+    @std.Json(omit_empty)
+    pub available_models: Vec<str> = Vec.new<str>(),
     pub id: str = "",
     pub provider: str = "",
     pub status: str = "",
@@ -23,9 +25,51 @@ pub struct UsageAccount {
 
 @derive(std.Json)
 pub struct UsageSnapshot {
+    @std.Json(omit_empty)
+    pub available_models: Vec<str> = Vec.new<str>(),
     pub schema: u64 = 0u64,
     pub collected_at: Option<str> = .None,
     pub accounts: Vec<UsageAccount> = Vec.new<UsageAccount>(),
+}
+
+// Providers send model lists as IDs or small records. Only machine IDs cross
+// the private snapshot boundary. Never persist labels, URLs or account metadata.
+priv fn collect_ids(list: std.json.Cursor, mut names: Vec<str>) fails { std.json.Bad } {
+    if !(list.kind()? is .Array) { return }
+    let items = list
+    while items.next_elem()? is .Some(item) {
+        let name = match item.kind()? {
+            .Str => item.as_str()?,
+            .Object => {
+                let key = item.opt_field("id")? ?? item.opt_field("model")? ?? item
+                if !(key.kind()? is .Str) { continue }
+                key.as_str()?
+            },
+            _ => continue,
+        }
+        if safe_id(name) && parse_model_family_version(name).valid && !names.contains(name) {
+            names.push(name)
+        }
+    }
+}
+
+priv fn collect_model_lists(root: std.json.Cursor, mut names: Vec<str>) fails { std.json.Bad } {
+    for key in ["available_models", "models"] {
+        if root.opt_field(key)? is .Some(items) { collect_ids(items, mut names)? }
+    }
+}
+
+// Decode optional catalogs separately from readings so record-shaped model
+// lists do not discard valid quota windows on the same account.
+priv fn snapshot_account(item: std.json.Cursor) -> UsageAccount fails { std.json.Bad } {
+    let a = UsageAccount {
+        id: item.str_or("id", "")?, provider: item.str_or("provider", "")?,
+        status: item.str_or("status", "")?, reading_at: item.opt_str("reading_at")?,
+        stale: item.bool_or("stale", false)?,
+    }
+    if item.get_field("windows")? is .Some(windows) { a.windows = windows.decode<Vec<UsageWindow>>()? }
+    collect_model_lists(item, mut a.available_models)?
+    a
 }
 
 pub fn load_usage_snapshot(flag: str, policy: Option<PolicyConfig>) -> UsageSnapshot
@@ -42,10 +86,11 @@ pub fn load_usage_snapshot(flag: str, policy: Option<PolicyConfig>) -> UsageSnap
         if root.opt_field("collected_at")? is .Some(t) && t.kind()? is .Str {
             data.collected_at = .Some(t.as_str()?)
         }
-        let accounts = root.field("accounts")?
+        collect_model_lists(root, mut data.available_models)?
+        let .Some(accounts) = root.opt_field("accounts")? else { return data }
         while accounts.next_elem()? is .Some(item) {
             // A malformed account must not discard other providers' valid readings.
-            let a = try { item.decode<UsageAccount>()? } catch { std.json.Bad { .. } => continue }
+            let a = try { snapshot_account(item)? } catch { std.json.Bad { .. } => continue }
             data.accounts.push(move a)
         }
         data
