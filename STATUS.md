@@ -1,12 +1,16 @@
 # broute Status
 
 - **Toolchain:** Blood `0.0.28`
-- **Status:** **1.6.0** (`broute models`, `broute learn`, `broute spin-check`, `broute pick --live-quota`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, policy-aware version filtering, and Antigravity [P0] / Factory Droid / Muse support)
+- **Status:** **1.6.1** (`broute models`, `broute learn`, `broute spin-check`, `broute pick --live-quota`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, policy-aware version filtering, and Antigravity [P0] / Factory Droid / Muse support)
+
+## 1.6.1
+
+- `btelemetry` 0.3.0 records `ok` or `error` with optional session and worktree labels.
 
 ## 1.6.0
 
 - Sync uses `bsqlite` in process. Read-only statements include committed WAL changes. Run `./broute torture-check --all` to test sync with an empty `PATH`.
-- The package uses Blood 0.0.28 and pins `btelemetry` 0.2.0.
+- Version 1.6.0 used Blood 0.0.28 and pinned `btelemetry` 0.2.0.
 
 ### T3 sync timings on macOS arm64
 

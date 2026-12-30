@@ -1284,7 +1284,7 @@ priv fn run_measured(args: Vec<str>) -> u8
     }
     if code == 2u8 { write_stderr("Try broute ${usage_example(span.cmd)}") }
     if span.cmd != "mcp" || args.contains("--help") || args.contains("-h") {
-        btelemetry.finish_with_bytes(span, out_bytes, code)
+        btelemetry.finish_with_bytes_and_outcome(span, out_bytes, code, if code == 0 { .Ok } else { .Error })
     }
     code
 }
@@ -1309,7 +1309,7 @@ test "telemetry_labels_are_constant_and_stdout_bytes_exact" {
 }
 
 test "version_nonempty" {
-    assert(version() == "1.6.0")
+    assert(version() == "1.6.1")
 }
 
 @derive(std.Json)
