@@ -191,6 +191,9 @@ INSERT INTO orchestration_v2_projection_runs VALUES
         let conflicting = SyncOptions { database: db.clone(), matrix: db.clone(), snapshot: dir.join("cache")? }
         let rejected: Option<SkillMatrix> = try sync_skills(conflicting, QualityPolicy {})
         assert rejected.is_none()
+        let sidecar = SyncOptions { database: db.clone(), matrix: "$db-wal", snapshot: dir.join("cache")? }
+        let side_result: Option<SkillMatrix> = try sync_skills(sidecar, QualityPolicy {})
+        assert side_result.is_none() && !std.sys.Fs.exists("$db-wal")?
         let m = SkillMatrix {}
         ingest_t3(mut m, db, std.time.wall_ns(), QualityPolicy {})?
         assert std.sys.Fs.stat(db)? == before

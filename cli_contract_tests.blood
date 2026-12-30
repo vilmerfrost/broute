@@ -25,11 +25,12 @@ priv fn cli_probe(args: Vec<str>, expected: u8) -> str needs { std.sys.Env, std.
 test "cli_contract_broute" {
     provide { std.sys.Host } {
         if std.sys.Fs.exists("./broute")? {
-            assert cli_probe(["--version"], 0u8)?.trim() == "broute 1.5.3"
+            assert cli_probe(["--version"], 0u8)?.trim() == "broute 1.6.0"
             let help = cli_probe(["--help"], 0u8)?
             assert help.contains("guessing models/accounts") && help.contains("pick --task 'review a change'")
+            assert help.contains("read-only bsqlite") && help.contains("torture-check --all")
             for line in help.split("\n") { assert line.len() < 120u64 }
-            for sub in "pick learn sync-telemetry spin-check watch quota status mcp matrix models version".split(" ") {
+            for sub in "pick learn sync-telemetry spin-check watch quota status mcp matrix models torture-check version".split(" ") {
                 assert !cli_probe([sub.clone(), "--help"], 0u8)?.is_empty()
                 assert cli_probe([sub.clone(), "--bogus"], 2u8)?.contains("--bogus")
             }

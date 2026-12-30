@@ -75,16 +75,16 @@ INSERT INTO orchestration_v2_projection_runs VALUES
 (1,'running','2026-01-01T10:00:00Z',NULL,'{"model":"gpt-6.3-astra"}'),
 (1,'failed','2026-01-01T10:00:00Z',NULL,'{"model":"auto"}');
 SQL
-"$bin" sync-telemetry --t3-db runs.db --json >cold
+PATH="" "$bin" sync-telemetry --t3-db runs.db --json >cold
 check_sql "json_extract(readfile('cold'),'$.t3_runs')=48883 AND json_extract(readfile('cold'),'$.native_excluded')=1"
 sqlite3 -init /dev/null runs.db "UPDATE orchestration_v2_projection_runs SET status='completed' WHERE status='running';"
-"$bin" sync-telemetry --t3-db runs.db --compact --json >warm
+PATH="" "$bin" sync-telemetry --t3-db runs.db --compact --json >warm
 check_sql "json_extract(readfile('warm'),'$.t3_runs')=48884 AND json_array_length(readfile('warm'),'$.rows')=1 AND instr(CAST(readfile('warm') AS TEXT),'by_effort')=0"
-"$bin" sync-telemetry --t3-db runs.db --json >again
+PATH="" "$bin" sync-telemetry --t3-db runs.db --json >again
 check_sql "json_extract(readfile('again'),'$.t3_runs')=48884 AND instr(CAST(readfile('again') AS TEXT),'by_effort')>0"
 "$bin" matrix --compact --json >small
 check_sql "json_array_length(readfile('small'))=1 AND instr(CAST(readfile('small') AS TEXT),'by_effort')=0"
-printf '48,882 terminal runs, pending completion and compact output passed\n'
+printf '48,882 terminal runs, pending completion and compact output passed with empty PATH\n'
 
 printf '%s\n' '{"usage_snapshot_path":"~/policy-usage.json"}' >config/broute/policy.json
 "$bin" quota --live --json >out
@@ -131,7 +131,7 @@ printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"token_count","ra
 check_sql "json_extract(readfile('blocked'),'$.model')='' AND instr(json_extract(readfile('blocked'),'$.reason'),'at 0%')>0 AND instr(json_extract(readfile('blocked'),'$.reason'),'next reset')>0"
 rm cache/broute/usage-snapshot.json
 for source in snapshot estimate; do
-    printf '{"version":"1.5.3","window_hours":5,"weekly_days":7,"generated_at":"","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1.0,"entries":[{"model":"gpt-6.3-astra","instance_id":"one","provider":"codex","headroom_pct":40,"quota_source":"%s","reading_ns":10}]}\n' "$source" >"$source"
+    printf '{"version":"1.6.0","window_hours":5,"weekly_days":7,"generated_at":"","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1.0,"entries":[{"model":"gpt-6.3-astra","instance_id":"one","provider":"codex","headroom_pct":40,"quota_source":"%s","reading_ns":10}]}\n' "$source" >"$source"
 done
 for order in estimate,snapshot snapshot,estimate; do
     "$bin" quota --merge-quota "$order" --json >merged

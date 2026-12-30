@@ -3,7 +3,7 @@
   <img src="logo/wordmark-light.svg" alt="broute" height="56">
 </picture>
 
-## Version 1.5.3
+## Version 1.6.0
 
 `pick` reads an existing T3 matrix without waiting for a refresh. Run `broute matrix` to refresh a stale matrix. `quota --json` groups models under `accounts[].models`. Read `shared_pool` once per account and treat null headroom as unknown.
 
@@ -11,7 +11,7 @@ Use `broute COMMAND --help` for usage. Invalid flags, repeated single-value opti
 
 Use `--lang go`, `--lang c`, `golang` or a filename to identify Go or C. Plain words such as “go”, “props”, “author” and “format” no longer trigger unrelated routes. TSX and JSX files select UI work while keeping their TypeScript or JavaScript language.
 
-broute 1.5.3 recommends a model, account and effort for a task. It runs locally and only gives advice. Cost, subscription spend, estimated quota and historical rate limits have zero weight in the model score.
+broute 1.6.0 recommends a model, account and effort for a task. It runs locally and only gives advice. Cost, subscription spend, estimated quota and historical rate limits have zero weight in the model score.
 
 ## Pick a model
 
@@ -110,7 +110,9 @@ Use `matrix --compact --json` or `sync-telemetry --compact --json` to skip super
 
 Learn also scans provider transcripts and exports the legacy clean-session report. Use `--stats` to supply that proxy for buckets without verified outcomes. A clean transcript ends without an unresolved tool error, compaction or spin.
 
-When present, `~/.t3/userdata/statev2.sqlite` is read by the local `sqlite3` CLI with `-readonly`, `mode=ro` and `immutable=1`. This reads checkpointed data and can lag a live WAL. On sync or learn, set `--t3-db PATH` or skip this step with `--no-t3`. Missing databases are skipped. The projection query separates delegated child threads from parents and excludes native helper threads. It keeps exact model IDs, observed efforts, durations and terminal status counts. Use `matrix --json` for terminal rates and the `by_effort` breakdown. Completions and speed inform the prior. Only exported outcomes count as verified samples.
+`broute` reads `~/.t3/userdata/statev2.sqlite` in process with Blood’s `bsqlite`. It needs no SQLite executable for routing or sync. One read transaction includes committed write-ahead log (WAL) rows and excludes uncommitted changes. SQLite shared-memory read marks coordinate with writers. The reader leaves the database and WAL contents unchanged. Busy reads retry for up to 250 ms. A failed read leaves the previous matrix in place.
+
+On sync or learn, set `--t3-db PATH` or skip this step with `--no-t3`. Missing databases are skipped. The projection query separates delegated child threads from parents and excludes native helper threads. It keeps exact model IDs, observed efforts, durations and terminal status counts. Use `matrix --json` for terminal rates and the `by_effort` breakdown. Completions and speed inform the prior. Only exported outcomes count as verified samples.
 
 Supply one JSON object per line, or use `-` for standard input.
 
@@ -275,10 +277,13 @@ At three consecutive identical failures, `action` is `pivot_diagnostic`. Change 
 
 ## Build
 
+Run these commands from the checkout. The tests use `sqlite3` to create independent fixtures and check JSON. The release suite runs `torture.sh` beside the binary and clears `PATH` for the T3 sync checks.
+
 ```sh
-blood check && blood lint && blood test  # Blood 0.0.26 and sqlite3 with JSON support
+blood check && blood lint  # Blood 0.0.28
 blood build --release -o ./broute
-sh torture.sh
+blood test
+./broute torture-check --all
 ```
 
 ## Use

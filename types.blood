@@ -2,7 +2,7 @@ namespace broute
 
 // Shared types, constants, formatting helpers, and zero-copy byte utilities for broute.
 
-pub const VERSION: str = "1.5.3"
+pub const VERSION: str = "1.6.0"
 pub const STREAM_BUF_CAP: u64 = 262144u64
 pub const MAX_LINE_BYTES: u64 = 4194304u64
 pub const ZERO_EDIT_BURN_THRESHOLD: u64 = 40000u64

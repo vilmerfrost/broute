@@ -1,12 +1,14 @@
 Package {
     name: "broute"
-    version: "1.5.3"
+    version: "1.6.0"
     entry: "broute.main"
     ffi: Ffi {}
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep {
             name: "btelemetry"
-            source: .Git { url: "https://github.com/vilmerfrost/btelemetry.git", rev: "eadbecc12be38da4d1345de07addf2e2ac8194b0" }
+            source: .Git { url: "https://github.com/vilmerfrost/btelemetry.git", rev: "ad4e056526c23d89d77528fbc64b3ecd3861dc85" }
             caps: [.Clock, .Env, .Fs]
             allow_ffi: true
         }

@@ -125,26 +125,20 @@ test "field verified outcome overlay default override and no double count" {
     }
 }
 
-priv layer FixtureSqlite: std.sys.Process {
-    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
-        if cmd.program != "sqlite3" || !cmd.args.contains("-readonly")
-            || !cmd.args.contains("file:/fixture/.t3/userdata/statev2.sqlite?mode=ro&immutable=1") {
-            fail std.sys.io(std.sys.IoKind.Invalid, "")
-        }
-        let line = r#"{"model":"gpt-6.3-astra","effort":"high","role":"worker","language":"general","status":"completed","recorded_at":"2026-12-28T10:00:00Z","duration_s":10.0}"#
-        std.sys.Output { status: .Code { code: 0u8 }, stdout: "0\n$line\n", stderr: "" }
-    }
-    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
-    fn pid() -> u32 { 1u32 }
-    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
-    fn ignore_sigpipe() { () }
-    fn exit(_code: u8) { () }
-}
-
 test "field lazy T3 refresh honors opt out and separates completion from verified outcomes" {
-    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, FixtureSqlite } {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.SystemProcess } {
         std.sys.Env.Test.set("HOME", "/fixture")
-        write_fixture(default_t3_path(), "fixture")?
+        std.sys.Fs.make_dir_all("/fixture/.t3/userdata")?
+        let db = bsqlite.Database.open_writer(default_t3_path(), "")?
+        let seeded = try db.exec(r#"CREATE TABLE projection_projects(project_id,workspace_root);
+CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id);
+CREATE TABLE orchestration_v2_projection_runs(thread_id,status,requested_at,completed_at,payload_json);
+CREATE TABLE orchestration_v2_projection_subagents(child_thread_id,origin);
+INSERT INTO orchestration_v2_projection_subagents VALUES (1,'app_owned');
+INSERT INTO orchestration_v2_projection_runs VALUES
+(1,'completed','2026-12-28T10:00:00Z',NULL,'{"model":"gpt-6.3-astra","effort":"high"}');"#)
+        bsqlite.Database.close(move db)
+        assert seeded.is_ok()
         assert dispatch_cli(["matrix", "--no-auto-learn", "--json"]) == 0u8
         assert !std.sys.Fs.exists(matrix_file(""))?
         std.sys.Stdio.Capture.clear_stdout()

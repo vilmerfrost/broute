@@ -185,8 +185,7 @@ INSERT INTO orchestration_v2_projection_runs VALUES
         sync_t3(mut cold, db, start, q, .None, 42)?
         let .Some(cursor) = cold.t3_cursor else { assert false; return }
         assert cold.t3_runs == 1 && cursor.max_rowid == 4 && cursor.pending_rowids.len() == 1
-        assert t3_query(cold.t3_cursor).contains("r.rowid > 4 OR r.rowid IN (1)")
-        assert !t3_output(db, cold.t3_cursor)?.contains("gpt")
+        assert cursor.pending_rowids[0] == 1
         seed.args[3] = r#"UPDATE orchestration_v2_projection_runs SET status='failed' WHERE rowid=1;
 INSERT INTO orchestration_v2_projection_runs VALUES
 (1,'cancelled','2026-01-02T00:00:00Z',NULL,'{"model":"gpt-6.3-astra","effort":"medium"}');"#
@@ -261,5 +260,61 @@ test "release MCP cached picks, live scans, mapped quota, compact pools and inva
         let report = std.json.decode<QuotaReport>(text)?
         assert report.cache_hits == 1 && report.accounts.len() == 1
         assert report.accounts[0].models.is_empty() && report.accounts[0].tokens_5h == 500
+    }
+}
+
+test "T3 reads committed WAL only and leaves database and WAL bytes unchanged" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join("live.sqlite")?
+        let cmd = std.sys.command("sqlite3")
+        cmd.args = ["-batch", "-bail", "-init", "/dev/null", path.clone()]
+        let writer = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true,
+        })?
+        defer { assert cli_code(std.sys.IoChild.close(move writer)?) == 0 }
+        writer.write_all(r#"PRAGMA journal_mode=WAL;
+CREATE TABLE projection_projects(project_id,workspace_root);
+CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id);
+CREATE TABLE orchestration_v2_projection_runs(thread_id,status,requested_at,completed_at,payload_json);
+CREATE TABLE orchestration_v2_projection_subagents(child_thread_id,origin);
+INSERT INTO orchestration_v2_projection_runs VALUES
+('p','completed','2026-01-01T10:00:00Z','2026-01-01T10:01:00Z','{"model":"fallback","modelSelection":{"model":"exact","options":{"reasoningEffort":"high"}},"startedAt":"2026-01-01T10:00:55Z","language":"py"}'),
+('p','failed','2026-01-01T10:00:00Z',NULL,'{bad'),
+('p',NULL,NULL,NULL,NULL);
+BEGIN IMMEDIATE;
+UPDATE orchestration_v2_projection_runs SET status='failed' WHERE rowid=1;
+SELECT 'ready';
+"#)?
+        let reply = std.bytes.Bytes.new()
+        while !bytes_to_str(reply).contains("ready") {
+            assert writer.read_stdout_within(mut reply, 5000000000)? > 0
+        }
+        let main = std.sys.Fs.read(path)?
+        let wal = std.sys.Fs.read("$path-wal")?
+        let m = SkillMatrix {}
+        ingest_t3(mut m, path, std.time.wall_ns(), QualityPolicy {})?
+        assert m.t3_runs == 1 && m.rows[0].completed == 1
+        assert m.rows[0].model == "exact" && m.rows[0].efforts.contains("high")
+        assert m.rows[0].language == "python" && m.rows[0].duration_s == 5.0
+        assert m.t3_cursor is .Some(c) && c.pending_rowids == [3i64]
+        assert main == std.sys.Fs.read(path)? && wal == std.sys.Fs.read("$path-wal")?
+    }
+}
+
+test "T3 skips missing files and preserves the last good matrix on corrupt input" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let db = tmp.join("missing")?
+        let opts = SyncOptions { database: db.clone(), matrix: tmp.join("matrix")?, snapshot: tmp.join("snapshot")? }
+        assert sync_skills(opts, QualityPolicy {})?.t3_runs == 0
+        assert !std.sys.Fs.exists(db)?
+        let previous = std.sys.Fs.read(opts.matrix)?
+        std.sys.write_text(db, "corrupt")?
+        let failed: Option<SkillMatrix> = try sync_skills(opts, QualityPolicy {})
+        assert failed.is_none() && std.sys.Fs.read(opts.matrix)? == previous
+        assert std.sys.Fs.read_text(db)? == "corrupt"
     }
 }

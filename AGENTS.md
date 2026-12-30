@@ -9,9 +9,9 @@ Before writing or editing Blood code, run:
 Never guess Rust, Zig, or Go syntax.
 
 ## Engineering Skill
-Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.26` engineering laws and shipping gate.
+Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.28` engineering laws and shipping gate.
 
-## Blood `0.0.26` Hard Laws
+## Blood `0.0.28` Hard Laws
 - Keep new or edited functions `<= 450` lines with minimal `needs` (convention; only `btest`'s torture suite checks it mechanically, at `<= 500` lines for `fn`/`pub fn` in its own top-level files; prevents cold `--release` OOM).
 - Keep `provide { std.sys.Host }` strictly in `main.blood` and `test` blocks — never inside exported library functions.
 - Run `blood check && blood lint && blood test` (`0` lint findings) after edits (auto-syncs disk).
@@ -25,9 +25,9 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 
 ## Repo-Specific Notes (`broute`)
 
-- Run `blood show broute.route_fleet` and `blood map --hotspots` before editing the picker. Use Blood 0.0.26 and SQLite with JSON functions for tests.
+- Run `blood show broute.route_fleet` and `blood map --hotspots` before editing the picker. Use Blood 0.0.28 and the SQLite CLI with JSON functions for test fixtures only.
 - Rank exact models by role and language. Never use cost, token spend, remaining quota or historical 429 counts in quality scores. Compare quality before quota. Prefer known accounts only after score and tier. Keep blocked and cooling accounts out of fallbacks.
-- Keep T3 projection reads in `t3_ingest.blood` read-only and immutable. Exclude native helper threads. Keep verified outcomes separate from run status. Only sync and learn may replace the local JSONL outcome snapshot. CLI pick can build a missing matrix. Matrix also refreshes it after 30 minutes. Never persist the optional JSON outcomes overlay. Keep explicit matrices read-only and test both opt-outs.
+- Use read-only `bsqlite` statements in `t3_reader.blood` and `t3_ingest.blood`. Keep the cursor and evidence in one read transaction. Test committed WAL visibility, uncommitted updates, unchanged database and WAL bytes, corrupt inputs and empty `PATH`. Keep `.Random` in the root and `bsqlite` capabilities. Exclude native helper threads. Keep verified outcomes separate from run status. Only sync and learn may replace the local JSONL outcome snapshot. CLI pick can build a missing matrix. Matrix also refreshes it after 30 minutes. Never persist the optional JSON outcomes overlay. Keep explicit matrices read-only and test both opt-outs.
 - Test pivots at three and reroutes at five identical failures. Include a reset case and an incremental watch escalation. Measure the 2 ms offline routing target separately from process startup. Timing assertions must allow at least 5000 ms.
 - Preserve multi-provider account-shift-first routing (`--live-quota`), zero superseded-model selection, incremental `pread` spin detection, and `BROUTE_OFF=1` scoping (`pick` and MCP only; does NOT stop `spin-check`/`quota`).
 - The quota cache lists local transcript paths: keep it and its staging file at mode `0600` (`write_private_atomic`), never `std.sys.Fs.write_atomic` (always `0644`). `--merge-quota` counts byte-identical snapshots once.
@@ -41,10 +41,10 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - Only `quota --live` and `watch --live` may replace schema 1 usage snapshots. Stage them at mode `0600` outside the schema 4 local cache. Test source precedence and expiry in `pick`, `quota` and `status`. Apply model windows only to matching candidates. Keep Claude and Codex accounts separate unless explicitly pooled.
 - Test live probe failures independently. Keep account email matching in memory, reject redirects and non-loopback URLs, and preserve only unexpired last-good windows. Never call live probes from pick.
 
-For 1.5.3, test file counts, code priority over sidecars, multi-language tasks and access rules. Keep unexpired readings usable on fenced launchers. Check two text fallbacks, compact MCP counts and `quota --compact`. Also verify compact `pick --json` stays within 750 bytes on representative routes, plus about 60 for each `filter_reasons` entry. Keep `quota_cache_age_s` tied to the reading used and `refresh_quota` at 30 minutes. Request `--verbose` or `--candidates` for full lists. Keep coding at or below high effort. Test documentation aliases, the security review prior, Sonnet 5.6 and Sol 6.2.
+For 1.6.0, test file counts, code priority over sidecars, multi-language tasks and access rules. Keep unexpired readings usable on fenced launchers. Check two text fallbacks, compact MCP counts and `quota --compact`. Also verify compact `pick --json` stays within 750 bytes on representative routes, plus about 60 for each `filter_reasons` entry. Keep `quota_cache_age_s` tied to the reading used and `refresh_quota` at 30 minutes. Request `--verbose` or `--candidates` for full lists. Keep coding at or below high effort. Test documentation aliases, the security review prior, Sonnet 5.6 and Sol 6.2.
 
 Use `models_tests.blood` to verify numeric major, minor and patch comparisons, provider ID spelling, live model lists and new transcript IDs. Give the latest Neon the first `perf` prior. Higher measured quality wins. Resolve `:latest` after merging built-ins, JSON or TOML additions, the optional catalog and observations. Use temporary policies for `models` CLI tests. Only update the target array, hold the policy directory lock from read to rename, write through symlinks and keep mode `0600`. Keep `frontier_tests.blood` passing for ID variants, exclusions, role spelling, perf lookalikes and model windows. The quota cache must stay compact JSON because `models list` scans it for the `model` key. Keep warm `pick --role perf --json` routing below 1 ms.
 
 Build with `blood build --release -o broute` before the release test run. The `cli_contract_broute` test exercises that binary when present. It checks `--help` and an unknown flag on every subcommand.
 
-For 1.5.3, run `blood test` and `sh torture.sh` after building the release binary. The script isolates HOME, XDG directories and probe programs under a temporary directory. Check pending T3 completions against a cold sync, CLI and MCP quota parity, disabled and shared launchers, remote concurrency, snapshot ordering and the 30-minute projection limit. Keep the private T3 cursor out of CLI output. Test compact views separately from the persisted matrix.
+For 1.6.0, run `blood test` and `./broute torture-check --all` after building the release binary. The script isolates HOME, XDG directories and probe programs under a temporary directory. Check pending T3 completions against a cold sync, CLI and MCP quota parity, disabled and shared launchers, remote concurrency, snapshot ordering and the 30-minute projection limit. Keep the private T3 cursor out of CLI output. Test compact views separately from the persisted matrix.

@@ -1,0 +1,122 @@
+namespace broute
+
+// Keep statements on their creating connection. Always finish, including on
+// step/decoding failures, before releasing the read transaction.
+@inline
+priv fn t3_rows(mut db: bsqlite.Database, sql: str, bound: Option<i64>,
+    consume: |bsqlite.Statement| -> () fails E)
+    needs { std.sys.Fs } fails { bsqlite.Error, E } {
+    let st = db.prepare(sql)?
+    defer t3_finish(move st, mut db)?
+    if bound is .Some(n) { st.bind(1, .Int(n))? }
+    while st.step(mut db)? is .Row { consume(st)? }
+}
+
+priv fn t3_finish(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // The statement never leaves its creating connection.
+    loop (child = move st) {
+        let end = bsqlite.Statement.finish(move child, mut db)
+        assert !(end is .WrongOwner)
+        match move end {
+            .Closed => return,
+            .Failed(e) => fail e,
+            .WrongOwner(other) => continue(move other),
+        }
+    }
+}
+
+priv fn t3_id(v: bsqlite.OwnedVal) -> i64 fails { bsqlite.Error } {
+    if v is .Int(n) { return n }
+    fail bsqlite.Error.Mismatch
+}
+
+priv fn t3_text(v: bsqlite.OwnedVal) -> str fails { bsqlite.Error } {
+    if v is .Null { return "" }
+    if v is .Int(n) { return "$n" }
+    if v is .Text(s) {
+        return try { std.text.from_utf8_slice(s)? } catch { _ => fail bsqlite.Error.Mismatch }
+    }
+    fail bsqlite.Error.Mismatch
+}
+
+priv struct T3Threads {
+    workers: Set<str> = Set.new<str>(),
+    native: Set<str> = Set.new<str>(),
+    languages: Map<str, str> = Map.new<str, str>(),
+}
+
+priv fn t3_threads(mut db: bsqlite.Database, include_languages: bool) -> T3Threads
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let threads = T3Threads {}
+    t3_rows(mut db, "SELECT child_thread_id,origin FROM orchestration_v2_projection_subagents WHERE child_thread_id IS NOT NULL",
+        .None, { st =>
+            let origin = t3_text(st.column(1)?)?
+            if origin == "provider_native" { let _ = threads.native.insert(t3_text(st.column(0)?)?) }
+            if origin == "app_owned" { let _ = threads.workers.insert(t3_text(st.column(0)?)?) }
+        })?
+    if include_languages {
+        // Only retain the language, never the workspace path.
+        t3_rows(mut db, r#"SELECT t.thread_id,
+            CASE WHEN lower(p.workspace_root) LIKE '%/blood/%' THEN 'blood'
+                 WHEN lower(p.workspace_root) LIKE '%python%' THEN 'python'
+                 WHEN lower(p.workspace_root) LIKE '%typescript%' THEN 'ts'
+                 WHEN lower(p.workspace_root) LIKE '%vue%' THEN 'vue'
+                 ELSE 'general' END
+            FROM orchestration_v2_projection_threads t
+            JOIN projection_projects p ON p.project_id=t.project_id"#,
+            .None, { st => threads.languages.insert(t3_text(st.column(0)?)?, t3_text(st.column(1)?)?) })?
+    }
+    threads
+}
+
+priv struct T3Payload {
+    model: str = "",
+    effort: str = "",
+    language: Option<str> = .None,
+    started: Option<str> = .None,
+}
+
+priv fn t3_option(item: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if item.kind()? is .Object {
+        let id = item.opt_str("id")? ?? ""
+        if id == "reasoningEffort" || id == "effort" || id == "thought_level" {
+            return item.opt_str("value")?
+        }
+    }
+    .None
+}
+
+priv fn t3_effort(options: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let items = options
+    if options.kind()? is .Array {
+        while items.next_elem()? is .Some(item) {
+            if t3_option(item)? is .Some(v) { return .Some(v) }
+        }
+    } else if options.kind()? is .Object {
+        while items.next_field()? is .Some(field) {
+            if t3_option(field.value)? is .Some(v) { return .Some(v) }
+        }
+        if options.opt_str("reasoningEffort")? is .Some(v) { return .Some(v) }
+        return options.opt_str("effort")?
+    }
+    .None
+}
+
+// Decode only T3's original payload. A malformed document contributes no run.
+priv fn t3_payload(raw: [u8]) -> T3Payload fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(raw)
+    let .Some(c) = docs.next_doc()? else { return T3Payload {} }
+    if docs.next_doc()?.is_some() || !(c.kind()? is .Object) { return T3Payload {} }
+    let model: Option<str> = .None
+    let effort: Option<str> = .None
+    if c.opt_field("modelSelection")? is .Some(sel) && sel.kind()? is .Object {
+        model = sel.opt_str("model")?
+        if sel.opt_field("options")? is .Some(options) { effort = t3_effort(options)? }
+    }
+    T3Payload {
+        model: model ?? (c.opt_str("model")? ?? ""),
+        effort: effort ?? (c.opt_str("effort")? ?? ""),
+        language: c.opt_str("language")?,
+        started: c.opt_str("startedAt")?,
+    }
+}

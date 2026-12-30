@@ -1,7 +1,25 @@
 # broute Status
 
-- **Toolchain:** Blood `0.0.26`
-- **Status:** **1.5.3** (`broute models`, `broute learn`, `broute spin-check`, `broute pick --live-quota`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, policy-aware version filtering, and Antigravity [P0] / Factory Droid / Muse support)
+- **Toolchain:** Blood `0.0.28`
+- **Status:** **1.6.0** (`broute models`, `broute learn`, `broute spin-check`, `broute pick --live-quota`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, policy-aware version filtering, and Antigravity [P0] / Factory Droid / Muse support)
+
+## 1.6.0
+
+- Sync uses `bsqlite` in process. Read-only statements include committed WAL changes. Run `./broute torture-check --all` to test sync with an empty `PATH`.
+- The package uses Blood 0.0.28 and pins `btelemetry` 0.2.0.
+
+### T3 sync timings on macOS arm64
+
+We alternated the 1.5.3 and 1.6.0 release binaries on the 48,885-row fixture in `torture.sh` before the pending update. Each ran `sync-telemetry --compact --json` with its own matrix. All samples returned 48,883 terminal runs and excluded one native helper. The table shows medians. A full scan starts without a matrix. A warm sync reuses it and checks one pending run.
+
+| Measurement | Trials per version | 1.5.3 | 1.6.0 | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Full scan, command timer | 11 | 135.37 ms | 25.33 ms | 5.34× |
+| Warm sync, command timer | 31 | 5.71 ms | 1.05 ms | 5.46× |
+| Full scan, wall time | 11 | 140.23 ms | 29.06 ms | 4.83× |
+| Warm sync, wall time | 31 | 9.63 ms | 4.77 ms | 2.02× |
+
+The command timer uses the local telemetry event’s `us` field. Wall time includes process startup and telemetry recording. With 256 worker threads and nested model options, the command timer showed 2.59× for a full scan and 6.13× for warm sync.
 
 ## 1.5.3
 
@@ -51,7 +69,7 @@
 
 ## 1.1.0
 
-- `snapshot.blood`, `t3_ingest.blood` and `skills_score.blood` implement offline skill learning, read-only SQLite projections, private outcome snapshots and the role/language scoreboard.
+- `snapshot.blood`, `t3_ingest.blood`, `t3_reader.blood` and `skills_score.blood` implement offline skill learning, read-only SQLite projections, private outcome snapshots and the role/language scoreboard.
 - `routing.blood` and `pick.blood` share role, language, effort, review protections, active streak handling and account failover between the CLI and MCP.
 - `skill_routing_tests.blood` covers the quality prior, decay, three accounts, decline detection, effort, cache permissions, read-only SQLite and CLI/MCP parity.
 

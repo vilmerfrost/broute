@@ -37,6 +37,8 @@ spin-check  [--policy PATH] [--session PATH] [--hours N]
 learn       [--policy PATH] [--days N] [--limit N] [--out PATH] and sync-telemetry options
 sync-telemetry [--compact] [--policy PATH] [--t3-db PATH|--no-t3] [--outcomes-jsonl PATH|-]
             [--cache PATH] [--matrix PATH]
+            Reads T3 in process with read-only bsqlite, including committed WAL rows. Missing files are skipped.
+torture-check --all   Run the release checks from the checkout (requires sh and sqlite3 for fixtures).
 matrix      [--compact] [--policy PATH] [--matrix PATH] [--outcomes PATH] [--no-auto-learn]
 mcp         [--policy PATH] [--matrix PATH] [--stats PATH] [--alerts-dir PATH]
 
@@ -185,7 +187,7 @@ priv fn apply_exclusions(policy: Option<PolicyConfig>, patterns: Vec<str>) -> Op
     .Some(move p)
 }
 
-priv fn cmd_learn(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn cmd_learn(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let opts = SyncOptions {}
     let compact = false
     let sync_only = args[0u64] == "sync-telemetry"
@@ -286,12 +288,12 @@ priv fn cmd_learn(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, st
         let matrix = try {
             sync_skills(opts, quality_policy(policy_opt))?
         } catch {
-            std.sys.Nonzero { .. } => {
-                write_stderr("broute: SQLite projection query failed")
+            std.sys.IoError { kind: .TimedOut, .. } => {
+                write_stderr("broute: T3 database busy, retry sync")
                 return 1u8
             },
             std.sys.IoError { .. } => {
-                write_stderr("broute: cannot read telemetry, run sqlite3 or publish cache")
+                write_stderr("broute: cannot read T3 projections, load telemetry or publish cache")
                 return 1u8
             },
             std.Malformed { .. } | std.json.Bad { .. } => {
@@ -438,7 +440,7 @@ priv fn cmd_spin_check(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
     write_stdout(format_spin_report(rep))
 }
 
-priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let usage_path = ""
     let timer = std.time.Timer.start()
     let req = RouteRequest {}
@@ -1062,7 +1064,7 @@ priv fn cmd_mcp(args: Vec<str>, serve: McpConfig -> u8) -> u8 needs { std.sys.En
     serve(cfg)
 }
 
-priv fn cmd_matrix(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+priv fn cmd_matrix(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let auto_learn = true
     let outcomes = ""
     let path = ""
@@ -1121,6 +1123,7 @@ priv fn usage_example(cmd: str) -> str {
         "spin-check" => "spin-check --hours 2 --json",
         "watch" => "watch --once",
         "mcp" => "mcp --help",
+        "torture-check" => "torture-check --all",
         _ => "--help",
     }
 }
@@ -1157,12 +1160,30 @@ priv fn cli_early_exit(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio } {
         if a == "${k}=" || (a == k && k != "--json" && k != "--verbose" && k != "--candidates" && k != "--compact"
             && k != "--live" && k != "--live-quota" && k != "--no-quota-cache" && k != "--no-auto-learn"
             && k != "--no-cache" && k != "--no-t3" && k != "--no-supersede" && k != "--include-excluded"
-            && k != "--once" && (i + 1 >= args.len() || args[i+1].starts_with("--") || args[i+1].is_empty())) {
+            && k != "--once" && !(cmd == "torture-check" && k == "--all") && (i + 1 >= args.len() || args[i+1].starts_with("--") || args[i+1].is_empty())) {
             write_stderr("broute $cmd: unknown flag or missing value for $k")
             return .Some(2u8)
         }
     }
     .None
+}
+
+// Only run the suite next to this binary. Never search the caller's directory.
+priv fn release_checks() -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    try {
+        let cmd = std.sys.command("/bin/sh")
+        cmd.cwd = std.path.parent(std.sys.Process.self_path()?)?
+        cmd.args = ["./torture.sh"]
+        cmd.stderr = .Inherit
+        let result = std.sys.Process.run_status(cmd)?
+        std.sys.Stdio.write_out(result.stdout)?
+        match result.status { .Code { code } => code, _ => 1u8 }
+    } catch {
+        std.sys.IoError { .. } | std.NotFound { .. } => {
+            write_stderr("broute: cannot run release checks beside this binary")
+            1u8
+        }
+    }
 }
 
 pub fn dispatch_cli(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
@@ -1174,6 +1195,14 @@ pub fn dispatch_cli(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, 
     }
     if cmd == "--help" || cmd == "-h" || cmd == "help" {
         return write_stdout(usage_text())
+    }
+    if cmd == "torture-check" {
+        if args.len() != 2 || args[1] != "--all" {
+            let got = args.get_cloned(1) ?? ""
+            write_stderr("broute torture-check: expected --all, got $got")
+            return 2u8
+        }
+        return release_checks()
     }
     if cmd == "models" { return cmd_models(args) }
     if cmd == "matrix" { return cmd_matrix(args) }
@@ -1229,7 +1258,7 @@ priv fn telemetry_cmd(args: Vec<str>) -> str {
     let first = args[0]
     if first == "-h" || first == "--help" || first == "help" { return "help" }
     if first == "-V" || first == "--version" || first == "version" { return "version" }
-    for known in ["pick", "quota", "status", "watch", "spin-check", "learn", "sync-telemetry", "matrix", "mcp", "models"] {
+    for known in ["pick", "quota", "status", "watch", "spin-check", "learn", "sync-telemetry", "matrix", "mcp", "models", "torture-check"] {
         if first == known { return known.clone() }
     }
     ""
@@ -1280,7 +1309,7 @@ test "telemetry_labels_are_constant_and_stdout_bytes_exact" {
 }
 
 test "version_nonempty" {
-    assert(version() == "1.5.3")
+    assert(version() == "1.6.0")
 }
 
 @derive(std.Json)
