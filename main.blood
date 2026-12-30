@@ -1309,7 +1309,7 @@ test "telemetry_labels_are_constant_and_stdout_bytes_exact" {
 }
 
 test "version_nonempty" {
-    assert(version() == "1.6.1")
+    assert(version() == "1.7.0")
 }
 
 @derive(std.Json)

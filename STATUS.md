@@ -1,11 +1,11 @@
 # broute Status
 
 - **Toolchain:** Blood `0.0.28`
-- **Status:** **1.6.1** (`broute models`, `broute learn`, `broute spin-check`, `broute pick --live-quota`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, policy-aware version filtering, and Antigravity [P0] / Factory Droid / Muse support)
+- **Status:** **1.7.0** (`broute models`, `broute learn`, `broute spin-check`, `broute pick --live-quota`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, policy-aware version filtering, and Antigravity [P0] / Factory Droid / Muse support)
 
-## 1.6.1
+## 1.7.0
 
-- `btelemetry` 0.3.0 records `ok` or `error` with optional session and worktree labels.
+- `btelemetry` 0.4.0 records `ok` or `error` with optional session and worktree labels.
 
 ## 1.6.0
 

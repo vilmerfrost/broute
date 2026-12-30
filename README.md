@@ -3,9 +3,9 @@
   <img src="logo/wordmark-light.svg" alt="broute" height="56">
 </picture>
 
-## Version 1.6.1
+## Version 1.7.0
 
-`btelemetry` 0.3.0 records `ok` or `error` and accepts optional model, account, provider, session and worktree labels.
+`btelemetry` 0.4.0 records `ok` or `error` and accepts optional model, account, provider, session and worktree labels.
 
 `pick` reads an existing T3 matrix without waiting for a refresh. Run `broute matrix` to refresh a stale matrix. `quota --json` groups models under `accounts[].models`. Read `shared_pool` once per account and treat null headroom as unknown.
 
@@ -13,7 +13,7 @@ Use `broute COMMAND --help` for usage. Invalid flags, repeated single-value opti
 
 Use `--lang go`, `--lang c`, `golang` or a filename to identify Go or C. Plain words such as “go”, “props”, “author” and “format” no longer trigger unrelated routes. TSX and JSX files select UI work while keeping their TypeScript or JavaScript language.
 
-broute 1.6.1 recommends a model, account and effort for a task. It runs locally and only gives advice. Cost, subscription spend, estimated quota and historical rate limits have zero weight in the model score.
+broute 1.7.0 recommends a model, account and effort for a task. It runs locally and only gives advice. Cost, subscription spend, estimated quota and historical rate limits have zero weight in the model score.
 
 ## Pick a model
 

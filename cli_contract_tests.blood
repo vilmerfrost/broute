@@ -25,7 +25,7 @@ priv fn cli_probe(args: Vec<str>, expected: u8) -> str needs { std.sys.Env, std.
 test "cli_contract_broute" {
     provide { std.sys.Host } {
         if std.sys.Fs.exists("./broute")? {
-            assert cli_probe(["--version"], 0u8)?.trim() == "broute 1.6.1"
+            assert cli_probe(["--version"], 0u8)?.trim() == "broute 1.7.0"
             let help = cli_probe(["--help"], 0u8)?
             assert help.contains("guessing models/accounts") && help.contains("pick --task 'review a change'")
             assert help.contains("read-only bsqlite") && help.contains("torture-check --all")
