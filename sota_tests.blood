@@ -636,25 +636,29 @@ test "audit_4_5_6_7_redaction_plan_json_mcp_errors_explain_quota_matrix" {
         } else { false }
         assert has_quoted_fu
 
-        // Polish 1: per_model pool with ANY unknown model row emits WARN + broute quota --live.
+        // Polish 1: per_model pool with ANY unknown model row emits WARN + broute quota --live (fresh 0m timestamp, not stale).
+        let fresh_ns = std.time.wall_ns()
         let pm_rep = QuotaReport {
             version: VERSION,
             window_hours: 5u64,
             weekly_days: 7u64,
-            generated_at: "2026-12-31T12:00:00Z",
+            generated_at: format_ns_rfc3339(fresh_ns),
             files_scanned: 1u64,
             bytes_scanned: 100u64,
             elapsed_ms: 1.0,
             entries: [
-                QuotaEntry { instance_id: "claude-1", provider: "claude", model: "claude-opus-5-6", quota_source: "snapshot", headroom_pct: 82.0 },
-                QuotaEntry { instance_id: "claude-1", provider: "claude", model: "claude-sonnet-5-6", quota_source: "estimate", headroom_pct: 100.0 },
+                QuotaEntry { instance_id: "claude-1", provider: "claude", model: "claude-opus-5-6", quota_source: "snapshot", headroom_pct: 90.0, reading_ns: fresh_ns },
+                QuotaEntry { instance_id: "claude-1", provider: "claude", model: "claude-sonnet-5-6", quota_source: "unknown", headroom_pct: 100.0, reading_ns: fresh_ns },
             ],
         }
-        let pm_dec = std.json.decode<QuotaReport>(quota_json(pm_rep.clone()))?
+        let pm_merged = merge_quota_reports([pm_rep], ["local"])
+        let pm_dec = std.json.decode<QuotaReport>(quota_json(pm_merged.clone()))?
         assert pm_dec.accounts.len() == 1u64 && pm_dec.accounts[0u64].status == "per_model"
+        assert !pm_dec.snapshot_stale
         assert pm_dec.follow_ups.contains("broute quota --live")
-        let pm_txt = compact_quota(pm_rep)
-        assert pm_txt.contains("WARN:") && pm_txt.contains("broute quota --live")
+        let pm_txt = compact_quota(pm_merged)
+        assert pm_txt.contains("WARN:") && pm_txt.contains("1 unknown model row(s)") && pm_txt.contains("broute quota --live")
+        assert !pm_txt.contains("stale")
 
         // Polish 3: matrix --top N sorts by quality descending (tie-break runs desc), not role alpha!
         let mat = SkillMatrix {}
@@ -674,5 +678,133 @@ test "audit_4_5_6_7_redaction_plan_json_mcp_errors_explain_quota_matrix" {
         let top1 = score_lines_filtered(mat, .None, MatrixFilter { top: 1u64 })
         assert top1.len() == 1u64
         assert top1[0u64].role == "worker" && top1[0u64].model == "claude-opus-5-6"
+    }
+}
+
+test "qa_recheck_1_batch_edits_then_passing_pytest_no_edit_oscillation" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        // 1. Batch-edit -> batch-verify: 6 distinct successful edits to src/app.py in a row,
+        //    followed by 6 passing pytest runs -> MUST return 0 spin alerts!
+        let batch = std.bytes.Bytes.with_capacity(4096u64)
+        batch.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Implement 6 features in app.py\"}}\n")
+        for i in 1u64..7u64 {
+            batch.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"be_${i}\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":300,\"output_tokens\":80},\"content\":[{\"type\":\"tool_use\",\"id\":\"bed_${i}\",\"name\":\"Edit\",\"input\":{\"file_path\":\"src/app.py\",\"old_string\":\"a${i}\",\"new_string\":\"b${i}\"}}]}}\n")
+            batch.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"bed_${i}\",\"is_error\":false,\"content\":\"ok\"}]}}\n")
+        }
+        for i in 1u64..7u64 {
+            batch.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"bt_${i}\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":200,\"output_tokens\":40},\"content\":[{\"type\":\"tool_use\",\"id\":\"bpt_${i}\",\"name\":\"Bash\",\"input\":{\"command\":\"pytest -k test_${i}\"}}]}}\n")
+            batch.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"bpt_${i}\",\"is_error\":false,\"content\":\"1 passed\"}]}}\n")
+        }
+        write_fixture("/spin_qa/batch_ok.jsonl", bytes_to_str(batch))?
+        let r_batch = run_spin_check_instances([], 0u64, "/spin_qa/batch_ok.jsonl", .None)
+        assert r_batch.alerts.is_empty()
+
+        // 2. 6 distinct edits that NEVER verify cleanly -> MUST still fire edit_oscillation!
+        let unv = std.bytes.Bytes.with_capacity(2048u64)
+        unv.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Refactor app.py\"}}\n")
+        for i in 1u64..7u64 {
+            unv.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"unv_${i}\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":300,\"output_tokens\":80},\"content\":[{\"type\":\"tool_use\",\"id\":\"ue_${i}\",\"name\":\"Edit\",\"input\":{\"file_path\":\"src/app.py\",\"old_string\":\"a${i}\",\"new_string\":\"b${i}\"}}]}}\n")
+            unv.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"ue_${i}\",\"is_error\":false,\"content\":\"ok\"}]}}\n")
+        }
+        write_fixture("/spin_qa/unverified_6.jsonl", bytes_to_str(unv))?
+        let r_unv = run_spin_check_instances([], 0u64, "/spin_qa/unverified_6.jsonl", .None)
+        let unv_osc = for a in r_unv.alerts { if a.spin_mode == "edit_oscillation" { break true } } else { false }
+        assert unv_osc
+
+        // 3. 6 distinct edits followed by a FAILING pytest, then a passing pytest -> MUST fire edit_oscillation!
+        let fail_then_ok = std.bytes.Bytes.with_capacity(4096u64)
+        fail_then_ok.push_str(bytes_to_str(unv))
+        fail_then_ok.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"fto_1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":200,\"output_tokens\":40},\"content\":[{\"type\":\"tool_use\",\"id\":\"fp_1\",\"name\":\"Bash\",\"input\":{\"command\":\"pytest\"}}]}}\n")
+        fail_then_ok.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"fp_1\",\"is_error\":true,\"content\":\"FAILED\"}]}}\n")
+        fail_then_ok.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"fto_2\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":200,\"output_tokens\":40},\"content\":[{\"type\":\"tool_use\",\"id\":\"fp_2\",\"name\":\"Bash\",\"input\":{\"command\":\"pytest\"}}]}}\n")
+        fail_then_ok.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"fp_2\",\"is_error\":false,\"content\":\"passed\"}]}}\n")
+        write_fixture("/spin_qa/fail_then_ok.jsonl", bytes_to_str(fail_then_ok))?
+        let r_fto = run_spin_check_instances([], 0u64, "/spin_qa/fail_then_ok.jsonl", .None)
+        let fto_osc = for a in r_fto.alerts { if a.spin_mode == "edit_oscillation" { break true } } else { false }
+        assert fto_osc
+
+        // 4. Reverted/flip-flop edits (a->b, b->a, a->b) followed by passing pytest -> MUST fire edit_oscillation!
+        let rev = std.bytes.Bytes.with_capacity(2048u64)
+        rev.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Fix parser\"}}\n")
+        rev.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"rv_1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":200,\"output_tokens\":40},\"content\":[{\"type\":\"tool_use\",\"id\":\"re_1\",\"name\":\"Edit\",\"input\":{\"file_path\":\"src/app.py\",\"old_string\":\"alpha\",\"new_string\":\"beta\"}}]}}\n")
+        rev.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"re_1\",\"is_error\":false,\"content\":\"ok\"}]}}\n")
+        rev.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"rv_2\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":200,\"output_tokens\":40},\"content\":[{\"type\":\"tool_use\",\"id\":\"re_2\",\"name\":\"Edit\",\"input\":{\"file_path\":\"src/app.py\",\"old_string\":\"beta\",\"new_string\":\"alpha\"}}]}}\n")
+        rev.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"re_2\",\"is_error\":false,\"content\":\"ok\"}]}}\n")
+        rev.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"rv_3\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":200,\"output_tokens\":40},\"content\":[{\"type\":\"tool_use\",\"id\":\"re_3\",\"name\":\"Edit\",\"input\":{\"file_path\":\"src/app.py\",\"old_string\":\"alpha\",\"new_string\":\"beta\"}}]}}\n")
+        rev.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"re_3\",\"is_error\":false,\"content\":\"ok\"}]}}\n")
+        rev.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"rv_4\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":200,\"output_tokens\":40},\"content\":[{\"type\":\"tool_use\",\"id\":\"rt_1\",\"name\":\"Bash\",\"input\":{\"command\":\"pytest\"}}]}}\n")
+        rev.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"rt_1\",\"is_error\":false,\"content\":\"1 passed\"}]}}\n")
+        write_fixture("/spin_qa/reverted.jsonl", bytes_to_str(rev))?
+        let r_rev = run_spin_check_instances([], 0u64, "/spin_qa/reverted.jsonl", .None)
+        let rev_osc = for a in r_rev.alerts { if a.spin_mode == "edit_oscillation" { break true } } else { false }
+        assert rev_osc
+    }
+}
+
+test "qa_recheck_2_fresh_merged_quota_unknown_model_emits_warn_not_stale" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1798722380000000000i64 })
+        let now_ns = std.time.wall_ns()
+        let now_s = format_ns_rfc3339(now_ns)
+
+        // Check both "unknown" and "estimate" Sonnet alongside fresh 90% snapshot Opus in same pool.
+        for unk_src in ["unknown", "estimate"] {
+            let rep = QuotaReport {
+                version: VERSION,
+                window_hours: 5u64,
+                weekly_days: 7u64,
+                generated_at: now_s.clone(),
+                files_scanned: 1u64,
+                bytes_scanned: 128u64,
+                elapsed_ms: 1.0,
+                entries: [
+                    QuotaEntry {
+                        instance_id: "pm-1", provider: "claude", model: "claude-opus-5-6",
+                        quota_source: "snapshot", headroom_pct: 90.0, reading_ns: now_ns,
+                    },
+                    QuotaEntry {
+                        instance_id: "pm-1", provider: "claude", model: "claude-sonnet-5-6",
+                        quota_source: unk_src.clone(), headroom_pct: 100.0, reading_ns: now_ns,
+                    },
+                ],
+            }
+            let merged = merge_quota_reports([rep], ["local"])
+            let dec = std.json.decode<QuotaReport>(quota_json(merged.clone()))?
+            assert !dec.snapshot_stale
+            assert (dec.snapshot_age_min ?? 99i64) == 0i64
+            assert dec.accounts.len() == 1u64
+            assert dec.accounts[0u64].status == "per_model"
+            assert dec.accounts[0u64].headroom_pct.is_none()
+            assert dec.follow_ups.contains("broute quota --live")
+
+            let saw_opus = false
+            let saw_sonnet = false
+            for m in dec.accounts[0u64].models {
+                if m.model == "claude-opus-5-6" {
+                    assert m.status == "ok" && m.headroom_pct == .Some(90.0)
+                    saw_opus = true
+                }
+                if m.model == "claude-sonnet-5-6" {
+                    assert m.status == "unknown" && m.headroom_pct.is_none()
+                    saw_sonnet = true
+                }
+            }
+            assert saw_opus && saw_sonnet
+
+            let compact = compact_quota(merged)
+            assert compact.contains("WARN:")
+            assert compact.contains("1 unknown model row(s)")
+            assert compact.contains("broute quota --live")
+            assert !compact.contains("stale")
+        }
+
+        // Grouped per_model report round-trip through decode_quota_report + merge_quota_reports
+        // must also keep explicit unknown Sonnet as unknown (even if Opus is provider or snapshot).
+        let grouped_json = "{\"version\":\"1.7.0\",\"window_hours\":5,\"weekly_days\":7,\"generated_at\":\"${now_s}\",\"files_scanned\":1,\"bytes_scanned\":1,\"elapsed_ms\":1.0,\"accounts\":[{\"shared_pool\":\"pm-2\",\"status\":\"per_model\",\"headroom_pct\":null,\"quota_source\":\"per_model\",\"tokens_5h\":0,\"tokens_7d\":0,\"billed_5h\":null,\"billed_7d\":null,\"burn_tokens_per_min\":0.0,\"models\":[{\"model\":\"claude-opus-5-6\",\"instance_id\":\"pm-2\",\"provider_instance_id\":\"\",\"provider\":\"claude\",\"host\":\"h1\",\"hosts\":[\"h1\"],\"role_tags\":[],\"tokens_5h\":0,\"tokens_7d\":0,\"active_sessions_5h\":0,\"sessions_7d\":0,\"recent_429\":0,\"context_limit_hits\":0,\"last_429_at\":\"\",\"last_context_limit_at\":\"\",\"cooldown_active\":false,\"rate_limited\":false,\"reading_ns\":${now_ns},\"resets_at\":null,\"resets_in_min\":null,\"status\":\"ok\",\"quota_source\":\"provider\",\"headroom_pct\":90.0},{\"model\":\"claude-sonnet-5-6\",\"instance_id\":\"pm-2\",\"provider_instance_id\":\"\",\"provider\":\"claude\",\"host\":\"h1\",\"hosts\":[\"h1\"],\"role_tags\":[],\"tokens_5h\":0,\"tokens_7d\":0,\"active_sessions_5h\":0,\"sessions_7d\":0,\"recent_429\":0,\"context_limit_hits\":0,\"last_429_at\":\"\",\"last_context_limit_at\":\"\",\"cooldown_active\":false,\"rate_limited\":false,\"reading_ns\":0,\"resets_at\":null,\"resets_in_min\":null,\"status\":\"unknown\",\"quota_source\":\"unknown\",\"headroom_pct\":null}]}]}"
+        let decoded_in = decode_quota_report(grouped_json)?
+        let rt_merged = merge_quota_reports([decoded_in], ["h1"])
+        let rt_compact = compact_quota(rt_merged)
+        assert rt_compact.contains("WARN:") && rt_compact.contains("1 unknown model row(s)") && rt_compact.contains("broute quota --live")
+        assert !rt_compact.contains("stale")
     }
 }

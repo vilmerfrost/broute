@@ -291,18 +291,24 @@ priv fn max_rfc3339_str(a: str, b: str) -> str {
 // The per-model rows remain additive. Account fields repeat on each sibling
 // row, so a report that already contains pools contributes each pool once.
 @derive(std.Eq)
+pub struct PoolReading {
+    pub pct: f64 = 100.0,
+    pub ns: i64 = 0i64,
+    pub cooldown: bool = false,
+    pub reset: Option<str> = .None,
+    pub minutes: Option<i64> = .None,
+}
+
+@derive(std.Eq)
 pub struct AccountPool {
     pub billed5: u64 = 0u64,
     pub billed7: u64 = 0u64,
     pub weighted: bool = false,
     pub had_429: bool = false,
-    pub source: str = "",
-    pub reading_cooldown: bool = false,
+    pub provider_reading: Option<PoolReading> = .None,
+    pub model_providers: Map<str, PoolReading> = Map.new<str, PoolReading>(),
+    pub model_snapshots: Map<str, PoolReading> = Map.new<str, PoolReading>(),
     pub supplied: Option<f64> = .None,
-    pub reading_pct: f64 = 100.0,
-    pub reading_ns: i64 = 0i64,
-    pub reset: Option<str> = .None,
-    pub minutes: Option<i64> = .None,
     pub tokens5: u64 = 0u64,
     pub tokens7: u64 = 0u64,
     pub cap5: f64 = 0.0,
@@ -310,6 +316,13 @@ pub struct AccountPool {
     pub burn: f64 = 0.0,
     pub headroom: f64 = 100.0,
     pub cooldown: bool = false,
+}
+
+priv fn reading_supersedes(cur: Option<PoolReading>, ns: i64, pct: f64, cooldown: bool) -> bool {
+    let .Some(prev) = cur else { return true }
+    if ns > prev.ns { return true }
+    if ns < prev.ns { return false }
+    pct < prev.pct || (pct == prev.pct && cooldown && !prev.cooldown)
 }
 
 priv fn pool_key(e: QuotaEntry) -> str {
@@ -342,22 +355,34 @@ pub fn collect_account_usage(mut pools: Map<str, AccountPool>, rows: Vec<QuotaEn
         if e.quota_source == "supplied" {
             p.supplied = .Some(std.num.min(p.supplied ?? 100.0, e.headroom_pct))
         }
-        // The latest account reading wins over any model's soft cap or older exhaustion.
-        if (e.quota_source == "provider" || e.quota_source == "snapshot") &&
-            (p.source == "" || e.reading_ns > p.reading_ns || (e.reading_ns == p.reading_ns &&
-            ((e.quota_source == "snapshot" && p.source == "provider") ||
-             (e.quota_source == p.source && (e.headroom_pct < p.reading_pct ||
-              (e.headroom_pct == p.reading_pct && e.cooldown_active)))))) {
-            p.source = e.quota_source.clone()
-            p.reading_pct = e.headroom_pct
-            p.reading_cooldown = e.cooldown_active
-            p.reading_ns = e.reading_ns
-            p.reset = e.resets_at.clone()
-            p.minutes = e.resets_in_min
+        let mkey = quota_model(e.model)
+        // Provider limits (e.g. Codex rate_limits) apply account-wide; snapshot windows
+        // are per-model and must never overwrite another model's unknown headroom.
+        if e.quota_source == "provider" {
+            let rd = PoolReading {
+                pct: e.headroom_pct, ns: e.reading_ns, cooldown: e.cooldown_active,
+                reset: e.resets_at.clone(), minutes: e.resets_in_min,
+            }
+            if reading_supersedes(p.provider_reading, rd.ns, rd.pct, rd.cooldown) {
+                p.provider_reading = .Some(rd.clone())
+            }
+            if reading_supersedes(p.model_providers.lookup(mkey), rd.ns, rd.pct, rd.cooldown) {
+                p.model_providers.insert(mkey.clone(), move rd)
+            }
+        } else if e.quota_source == "snapshot" {
+            let rd = PoolReading {
+                pct: e.headroom_pct, ns: e.reading_ns, cooldown: e.cooldown_active,
+                reset: e.resets_at.clone(), minutes: e.resets_in_min,
+            }
+            if reading_supersedes(p.model_snapshots.lookup(mkey), rd.ns, rd.pct, rd.cooldown) {
+                p.model_snapshots.insert(move mkey, move rd)
+            }
         }
         p.had_429 = p.had_429 || e.recent_429 > 0u64
         p.cooldown = p.cooldown || e.rate_limited || (e.cooldown_active && e.quota_source != "provider" && e.quota_source != "snapshot")
-        p.headroom = std.num.min(p.headroom, e.headroom_pct)
+        if e.quota_source != "snapshot" {
+            p.headroom = std.num.min(p.headroom, e.headroom_pct)
+        }
         pools.insert(move key, move p)
     }
 }
@@ -378,19 +403,40 @@ pub fn apply_account_usage(pools: Map<str, AccountPool>, mut rows: Vec<QuotaEntr
                     hr = std.num.max(hr, 1.0)
                 }
             }
-            // A snapshot may carry different windows for sibling models.
+            // Per-model snapshots only apply to their own model; explicit unknown rows
+            // never inherit another model's headroom from the same pool.
+            let mkey = quota_model(rows[i].model)
+            let is_explicit_unknown = rows[i].quota_source == "unknown"
+            let snap_opt = p.model_snapshots.lookup(mkey)
+            let prov_opt = if is_explicit_unknown { p.model_providers.lookup(mkey) } else { p.provider_reading }
+            let chosen_source = ""
+            let chosen_reading: Option<PoolReading> = .None
+            if snap_opt is .Some(snap) && prov_opt is .Some(prov) {
+                if prov.ns > snap.ns {
+                    chosen_source = "provider"
+                    chosen_reading = .Some(prov.clone())
+                } else {
+                    chosen_source = "snapshot"
+                    chosen_reading = .Some(snap.clone())
+                }
+            } else if snap_opt is .Some(snap) {
+                chosen_source = "snapshot"
+                chosen_reading = .Some(snap.clone())
+            } else if prov_opt is .Some(prov) {
+                chosen_source = "provider"
+                chosen_reading = .Some(prov.clone())
+            }
             let limited = false
-            if rows[i].quota_source == "snapshot" && rows[i].reading_ns >= p.reading_ns {
-                hr = rows[i].headroom_pct
-                limited = rows[i].cooldown_active
-            } else if p.source != "" {
-                hr = p.reading_pct
-                limited = p.reading_cooldown
-                rows[i].quota_source = p.source.clone()
-                rows[i].reading_ns = p.reading_ns
-                rows[i].resets_at = p.reset.clone()
-                rows[i].resets_in_min = p.minutes
-            } else if p.supplied is .Some(pct) {
+            let has_reading = false
+            if chosen_reading is .Some(rd) {
+                hr = rd.pct
+                limited = rd.cooldown
+                has_reading = true
+                rows[i].quota_source = chosen_source
+                rows[i].reading_ns = rd.ns
+                rows[i].resets_at = rd.reset.clone()
+                rows[i].resets_in_min = rd.minutes
+            } else if !is_explicit_unknown && p.supplied is .Some(pct) {
                 rows[i].quota_source = "supplied"
                 hr = std.num.min(hr, pct)
             }
@@ -401,7 +447,7 @@ pub fn apply_account_usage(pools: Map<str, AccountPool>, mut rows: Vec<QuotaEntr
             rows[i].cap_5h = p.cap5
             rows[i].cap_7d = p.cap7
             rows[i].rate_limited = p.cooldown
-            rows[i].cooldown_active = p.cooldown || limited || (hr == 0.0 && p.source != "")
+            rows[i].cooldown_active = p.cooldown || limited || (hr == 0.0 && has_reading)
             rows[i].burn_tokens_per_min = p.burn
             // Raw burn is not a forecast of weighted billing units.
             rows[i].eta_to_5h_cap_min = if rows[i].quota_source != "estimate" || p.tokens5 != p.billed5 {

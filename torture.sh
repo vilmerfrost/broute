@@ -194,6 +194,19 @@ for idx in 1 2 3 4 5 6; do
 done
 "$bin" spin-check --session healthy_6.jsonl --json >spin_ok
 check_sql "json_array_length(readfile('spin_ok'),'$.alerts')=0"
+# 3b. Batch-edit -> batch-verify: 6 distinct edits in a row followed by 6 passing pytest runs -> 0 spin alerts.
+rm -f healthy_batch_6.jsonl
+printf '{"type":"user","message":{"role":"user","content":"Implement 6 features in batch"}}\n' >healthy_batch_6.jsonl
+for idx in 1 2 3 4 5 6; do
+    printf '{"type":"assistant","message":{"id":"be_%s","model":"claude-opus-5-6","usage":{"input_tokens":200,"output_tokens":50},"content":[{"type":"tool_use","id":"bed_%s","name":"Edit","input":{"file_path":"src/app.py","old_string":"a%s","new_string":"b%s"}}]}}\n' "$idx" "$idx" "$idx" "$idx" >>healthy_batch_6.jsonl
+    printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"bed_%s","is_error":false,"content":"ok"}]}}\n' "$idx" >>healthy_batch_6.jsonl
+done
+for idx in 1 2 3 4 5 6; do
+    printf '{"type":"assistant","message":{"id":"bt_%s","model":"claude-opus-5-6","usage":{"input_tokens":200,"output_tokens":50},"content":[{"type":"tool_use","id":"bpt_%s","name":"Bash","input":{"command":"pytest -k test_%s"}}]}}\n' "$idx" "$idx" "$idx" >>healthy_batch_6.jsonl
+    printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"bpt_%s","is_error":false,"content":"1 passed"}]}}\n' "$idx" >>healthy_batch_6.jsonl
+done
+"$bin" spin-check --session healthy_batch_6.jsonl --json >spin_batch_ok
+check_sql "json_array_length(readfile('spin_batch_ok'),'$.alerts')=0"
 printf '{"type":"user","message":{"role":"user","content":"Run custom check"}}\n' >custom_spin.jsonl
 for idx in 1 2 3 4; do
     printf '{"type":"assistant","message":{"id":"c_%s","model":"gpt-6.3-astra","usage":{"input_tokens":100,"output_tokens":20},"content":[{"type":"tool_use","id":"cu_%s","name":"private_secret_token_tool","input":{"x":1}}]}}\n' "$idx" "$idx" >>custom_spin.jsonl
@@ -227,10 +240,14 @@ check_sql "instr(CAST(readfile('exp_qa') AS TEXT),'--cross-audit-of gpt-6.3-astr
 fu_cmd=$(sqlite3 -init /dev/null :memory: "SELECT value FROM json_each(readfile('exp_sp'),'$.follow_ups') WHERE value LIKE 'broute pick %' LIMIT 1;")
 PATH="$(dirname "$bin"):$PATH" /bin/sh -c "$fu_cmd" >fu_out
 check_sql "json_extract(readfile('fu_out'),'$.role')='code reviewer' AND json_extract(readfile('fu_out'),'$.language')='visual basic'"
-# 8a. per_model pool with ANY unknown model row emits WARN + broute quota --live.
-printf '{"version":"1.7.0","window_hours":5,"weekly_days":7,"generated_at":"%s","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1.0,"entries":[{"model":"claude-opus-5-6","instance_id":"pm-1","provider":"claude","headroom_pct":82,"quota_source":"snapshot","reading_ns":10},{"model":"claude-sonnet-5-6","instance_id":"pm-1","provider":"claude","headroom_pct":100,"quota_source":"estimate","reading_ns":10}]}\n' "$now" >pm_q.json
+# 8a. Fresh (0m old) merged per_model pool with 90% Opus + unknown Sonnet emits WARN + broute quota --live purely for unknown model (NOT stale).
+now_ns=$(($(date +%s) * 1000000000))
+printf '{"version":"1.7.0","window_hours":5,"weekly_days":7,"generated_at":"%s","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1.0,"entries":[{"model":"claude-opus-5-6","instance_id":"pm-1","provider":"claude","headroom_pct":90,"quota_source":"snapshot","reading_ns":%s},{"model":"claude-sonnet-5-6","instance_id":"pm-1","provider":"claude","headroom_pct":100,"quota_source":"unknown","reading_ns":%s}]}\n' "$now" "$now_ns" "$now_ns" >pm_q.json
 "$bin" quota --merge-quota pm_q.json --compact >pm_out
-case "$(cat pm_out)" in *"WARN:"*"broute quota --live"*) ;; *) cat pm_out >&2; exit 1 ;; esac
+case "$(cat pm_out)" in *"WARN:"*"1 unknown model row(s)"*"broute quota --live"*) ;; *) cat pm_out >&2; exit 1 ;; esac
+case "$(cat pm_out)" in *"stale"*) cat pm_out >&2; exit 1 ;; esac
+"$bin" quota --merge-quota pm_q.json --json >pm_json
+check_sql "json_extract(readfile('pm_json'),'$.snapshot_stale')=0 AND json_extract(readfile('pm_json'),'$.accounts[0].status')='per_model' AND (SELECT COUNT(*) FROM json_each(readfile('pm_json'),'$.accounts[0].models') WHERE json_extract(value,'$.model')='claude-sonnet-5-6' AND json_extract(value,'$.status')='unknown' AND json_extract(value,'$.headroom_pct') IS NULL)=1"
 checks=$((checks + 1))
 # 8c. matrix --top 1 returns highest-quality row (worker above reviewer).
 printf '{"rows":[{"role":"reviewer","language":"python","model":"gpt-6.3-astra","sample_n":20,"mass":20.0,"done":6.0,"gate":6.0,"clean":6.0,"steady":6.0,"speed":6.0,"runs":20,"completed":11},{"role":"worker","language":"python","model":"claude-opus-5-6","sample_n":20,"mass":20.0,"done":19.0,"gate":19.0,"clean":19.0,"steady":19.0,"speed":19.0,"runs":20,"completed":18}]}\n' >top_mat.json

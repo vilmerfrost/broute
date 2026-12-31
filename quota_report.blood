@@ -209,14 +209,23 @@ priv fn grouped_quota(move rep: QuotaReport) -> QuotaReport {
                 }
             }
         }
-        if pool_reading_ns[i] > 0i64 && now_ns >= pool_reading_ns[i] {
-            let age_s = (now_ns - pool_reading_ns[i]) / 1000000000i64
-            let age_m = age_s / 60i64
-            rep.accounts[i].snapshot_age_min = .Some(age_m)
-            rep.accounts[i].snapshot_stale = age_s > STALE_READING_S
-            if rep.accounts[i].snapshot_stale { any_stale = true }
-            if max_age_min.is_none() || age_m > (max_age_min ?? age_m) {
-                max_age_min = .Some(age_m)
+        if pool_reading_ns[i] > 0i64 && now_ns > 0i64 {
+            let delta_ns = if now_ns >= pool_reading_ns[i] {
+                now_ns - pool_reading_ns[i]
+            } else if pool_reading_ns[i] - now_ns < 60000000000i64 {
+                0i64
+            } else {
+                -1i64
+            }
+            if delta_ns >= 0i64 {
+                let age_s = delta_ns / 1000000000i64
+                let age_m = age_s / 60i64
+                rep.accounts[i].snapshot_age_min = .Some(age_m)
+                rep.accounts[i].snapshot_stale = age_s > STALE_READING_S
+                if rep.accounts[i].snapshot_stale { any_stale = true }
+                if max_age_min.is_none() || age_m > (max_age_min ?? age_m) {
+                    max_age_min = .Some(age_m)
+                }
             }
         }
     }
