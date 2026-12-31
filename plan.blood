@@ -9,6 +9,7 @@ pub struct PlanTaskInput {
     pub task: str,
     pub role: str = "",
     pub lang: str = "",
+    pub effort: str = "",
     pub files: Vec<str> = Vec.new<str>(),
 }
 
@@ -85,6 +86,12 @@ priv fn parse_plan_task_array(mut arr: std.json.Cursor) -> Vec<PlanTaskInput> fa
             let trimmed_task = item.task.trim()
             if trimmed_task == "" { fail std.Malformed { at: 0u64 } }
             item.task = trimmed_task
+            if el.opt_str("effort")? is .Some(raw_eff) {
+                match normalize_effort(raw_eff) {
+                    .Some(norm) => { item.effort = norm },
+                    .None => fail std.Malformed { at: 0u64 },
+                }
+            }
             out.push(move item)
         } else {
             fail std.Malformed { at: 0u64 }
@@ -123,6 +130,12 @@ pub fn parse_plan_tasks_strict(raw: str, force_json: bool) -> Vec<PlanTaskInput>
             let trimmed_task = item.task.trim()
             if trimmed_task == "" { fail std.Malformed { at: 0u64 } }
             item.task = trimmed_task
+            if cur.opt_str("effort")? is .Some(raw_eff) {
+                match normalize_effort(raw_eff) {
+                    .Some(norm) => { item.effort = norm },
+                    .None => fail std.Malformed { at: 0u64 },
+                }
+            }
             return [item]
         } else {
             fail std.Malformed { at: 0u64 }
@@ -509,6 +522,17 @@ priv fn record_pool_use(
     (eff_headroom, eff_risk)
 }
 
+pub fn apply_plan_default_effort(mut tasks: Vec<PlanTaskInput>, default_effort: str) {
+    if default_effort == "" { return }
+    let i = 0u64
+    while i < tasks.len() {
+        if tasks[i].effort == "" {
+            tasks[i].effort = default_effort.clone()
+        }
+        i = i + 1u64
+    }
+}
+
 pub fn run_wave_plan(
     tasks: Vec<PlanTaskInput>,
     with_qa: bool,
@@ -537,6 +561,7 @@ pub fn run_wave_plan(
             usage: usage.clone(),
             role: if t.role != "" { t.role.clone() } else { default_role.clone() },
             language: if t.lang != "" { t.lang.clone() } else { default_lang.clone() },
+            effort: t.effort.clone(),
         }
         let picked = route_fleet(
             .None,

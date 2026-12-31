@@ -982,6 +982,8 @@ priv fn build_cached_file_entry(
     cutoff_5h_ns: i64,
     prefix_len: u64,
     prefix_hash: u64,
+    tail_len: u64,
+    tail_hash: u64,
 ) -> CachedQuotaFile {
     let models: Vec<CachedFileModelStat> = Vec.new<CachedFileModelStat>()
     local_agg.for_each(|_k: str, r: ModelQuotaAgg| {
@@ -1032,6 +1034,8 @@ priv fn build_cached_file_entry(
         byte_offset: byte_offset,
         prefix_len: prefix_len,
         prefix_hash: prefix_hash,
+        tail_len: tail_len,
+        tail_hash: tail_hash,
         primary_model: fs.primary_model.clone(),
         last_ts_ns: fs.last_ts_ns,
         recent_msg_ids: tail_ids,
@@ -1102,18 +1106,30 @@ priv fn merge_cached_file_into_agg(
     }
 }
 
-priv fn read_fd_prefix_fingerprint(fd: std.os.Fd, want_len: u64) -> (u64, u64)
+priv fn read_fd_range_fingerprint(fd: std.os.Fd, offset: u64, want_len: u64) -> (u64, u64)
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let nwant = std.num.min(want_len, QUOTA_PREFIX_FINGERPRINT_BYTES)
-    if nwant == 0u64 { return (0u64, 0u64) }
-    let pbuf = std.bytes.Bytes.with_capacity(nwant)
+    if want_len == 0u64 { return (0u64, 0u64) }
+    let fbuf = std.bytes.Bytes.with_capacity(want_len)
     let cursor = 0u64
-    while cursor < nwant {
-        let got = std.sys.Fs.read_at(fd, cursor, nwant - cursor, mut pbuf)?
+    while cursor < want_len {
+        let got = std.sys.Fs.read_at(fd, offset + cursor, want_len - cursor, mut fbuf)?
         if got == 0u64 { break }
         cursor = cursor + got
     }
-    (pbuf.len(), fnv1a_bytes(pbuf.view_of()))
+    (fbuf.len(), fnv1a_bytes(fbuf.view_of()))
+}
+
+priv fn read_fd_prefix_fingerprint(fd: std.os.Fd, want_len: u64) -> (u64, u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let nwant = std.num.min(want_len, QUOTA_PREFIX_FINGERPRINT_BYTES)
+    read_fd_range_fingerprint(fd, 0u64, nwant)?
+}
+
+priv fn read_fd_tail_fingerprint(fd: std.os.Fd, anchor: u64) -> (u64, u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let nwant = std.num.min(anchor, QUOTA_TAIL_FINGERPRINT_BYTES)
+    if nwant == 0u64 { return (0u64, 0u64) }
+    read_fd_range_fingerprint(fd, anchor - nwant, nwant)?
 }
 
 priv fn cached_entry_has_valid_429_state(prev: CachedQuotaFile, cutoff_5h_ns: i64, cooldown_cutoff_ns: i64) -> bool {
@@ -1150,6 +1166,7 @@ priv fn cached_entry_can_try_resume(
     let stale_5h = cutoff_5h_ns > 0i64 && fe.mtime_ns > 0i64 && fe.mtime_ns < cutoff_5h_ns && cached_file_has_5h_activity(prev)
     let has_429_ts = cached_entry_has_valid_429_state(prev, cutoff_5h_ns, cooldown_cutoff_ns)
     let expected_plen = std.num.min(prev.byte_offset, QUOTA_PREFIX_FINGERPRINT_BYTES)
+    let expected_tlen = std.num.min(prev.byte_offset, QUOTA_TAIL_FINGERPRINT_BYTES)
     has_429_ts
         && !stale_5h
         && prev.dev == fe.dev
@@ -1159,6 +1176,8 @@ priv fn cached_entry_can_try_resume(
         && prev.byte_offset == prev.size_bytes
         && prev.prefix_len == expected_plen
         && prev.prefix_len > 0u64
+        && prev.tail_len == expected_tlen
+        && prev.tail_len > 0u64
 }
 
 priv fn scan_quota_file_cached(
@@ -1198,6 +1217,7 @@ priv fn scan_quota_file_cached(
     let (fs, local_agg) = match resume_opt {
         .Some(prev) => {
             let expected_plen = std.num.min(prev.byte_offset, QUOTA_PREFIX_FINGERPRINT_BYTES)
+            let expected_tlen = std.num.min(prev.byte_offset, QUOTA_TAIL_FINGERPRINT_BYTES)
             let identity_ok = prev.dev == eff_fe.dev
                 && prev.inode == eff_fe.inode
                 && eff_fe.size > prev.byte_offset
@@ -1205,7 +1225,9 @@ priv fn scan_quota_file_cached(
                 && prev.byte_offset == prev.size_bytes
                 && prev.prefix_len == expected_plen
                 && prev.prefix_len > 0u64
-            let prefix_ok = if identity_ok {
+                && prev.tail_len == expected_tlen
+                && prev.tail_len > 0u64
+            let fingerprint_ok = if identity_ok {
                 let (plen, phash) = try {
                     read_fd_prefix_fingerprint(fd, expected_plen)?
                 } catch {
@@ -1215,17 +1237,33 @@ priv fn scan_quota_file_cached(
                     }
                 }
                 if plen == prev.prefix_len && phash == prev.prefix_hash {
-                    if plen == QUOTA_PREFIX_FINGERPRINT_BYTES {
-                        verified_prefix = .Some((plen, phash))
+                    let (tlen, thash) = if prev.byte_offset <= QUOTA_TAIL_FINGERPRINT_BYTES && expected_tlen == plen {
+                        (plen, phash)
+                    } else {
+                        try {
+                            read_fd_tail_fingerprint(fd, prev.byte_offset)?
+                        } catch {
+                            e => {
+                                std.sys.Fs.close_quiet(move fd)
+                                fail e
+                            }
+                        }
                     }
-                    true
+                    if tlen == prev.tail_len && thash == prev.tail_hash {
+                        if plen == QUOTA_PREFIX_FINGERPRINT_BYTES {
+                            verified_prefix = .Some((plen, phash))
+                        }
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 }
             } else {
                 false
             }
-            if prefix_ok {
+            if fingerprint_ok {
                 did_incremental = true
                 start_offset = prev.byte_offset
                 restore_file_state_from_cache(prev, eff_fe.instance_id, eff_fe.provider, role_tags, fallback_ts)
@@ -1322,10 +1360,11 @@ priv fn scan_quota_file_cached(
         }
     }
 
+    let anchor = if complete_offset > 0u64 { complete_offset } else { eff_fe.size }
     let (prefix_len, prefix_hash) = match verified_prefix {
         .Some(pair) => pair,
         .None => {
-            let want_p = std.num.min(if complete_offset > 0u64 { complete_offset } else { eff_fe.size }, QUOTA_PREFIX_FINGERPRINT_BYTES)
+            let want_p = std.num.min(anchor, QUOTA_PREFIX_FINGERPRINT_BYTES)
             try {
                 read_fd_prefix_fingerprint(fd, want_p)?
             } catch {
@@ -1335,6 +1374,18 @@ priv fn scan_quota_file_cached(
                 }
             }
         },
+    }
+    let (tail_len, tail_hash) = if anchor <= QUOTA_TAIL_FINGERPRINT_BYTES && anchor == prefix_len {
+        (prefix_len, prefix_hash)
+    } else {
+        try {
+            read_fd_tail_fingerprint(fd, anchor)?
+        } catch {
+            e => {
+                std.sys.Fs.close_quiet(move fd)
+                fail e
+            }
+        }
     }
     std.sys.Fs.close_quiet(move fd)
 
@@ -1351,7 +1402,9 @@ priv fn scan_quota_file_cached(
     // Factory Droid fallback: hydrate from sibling .settings.json if JSONL carried no usage rows.
     hydrate_factory_quota_settings(eff_fe.path, mut fs, mut local_agg, cutoff_5h_ns, cutoff_7d_ns)
 
-    let entry = build_cached_file_entry(eff_fe, fs, local_agg, complete_offset, cutoff_5h_ns, prefix_len, prefix_hash)
+    let entry = build_cached_file_entry(
+        eff_fe, fs, local_agg, complete_offset, cutoff_5h_ns, prefix_len, prefix_hash, tail_len, tail_hash,
+    )
     (entry, fs.bytes_scanned, did_incremental)
 }
 
@@ -1470,6 +1523,91 @@ priv fn quota_expiry(file: CachedQuotaFile, now: i64, deadline: i64) -> i64 {
     next
 }
 
+priv fn instance_dir_exists(dir: str) -> bool needs { std.sys.Fs } {
+    if dir == "" { return false }
+    try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))?.kind is std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn live_files_signature(files: Vec<FileEntry>) -> u64 needs { std.sys.Fs } {
+    if files.is_empty() { return 0u64 }
+    let rows = Vec.new<str>()
+    for fe in files {
+        let cpath = canonical_fs_path(fe.path)
+        let p = if cpath != "" { cpath } else { std.path.normalize(fe.path) }
+        rows.push("${p}\t${fe.dev}\t${fe.inode}\t${fe.size}\t${fe.mtime_ns}")
+    }
+    rows.sort_by(|a: str, b: str| -> std.Ordering { std.bytes.cmp(a, b) })
+    fnv1a_bytes(std.text.join(rows, "\n"))
+}
+
+priv fn cached_files_stale_for_live(
+    cached_files: Vec<CachedQuotaFile>,
+    live_files: Vec<FileEntry>,
+    live_roots: Vec<(str, str)>,
+    now_ns: i64,
+    cutoff_5h_ns: i64,
+    cooldown_cutoff_ns: i64,
+) -> bool needs { std.sys.Fs } {
+    let by_path = Map.new<str, CachedQuotaFile>()
+    let by_canon = Map.new<str, CachedQuotaFile>()
+    let live_keys = Set.new<str>()
+
+    for f in cached_files {
+        by_path.insert(f.path.clone(), f.clone())
+        let fc = canonical_fs_path(f.path)
+        if fc != "" { by_canon.insert(fc, f.clone()) }
+    }
+
+    for fe in live_files {
+        let fc = canonical_fs_path(fe.path)
+        let fkey = if fc != "" { fc.clone() } else { std.path.normalize(fe.path) }
+        let _ = live_keys.insert(fkey)
+        let prev_opt: Option<CachedQuotaFile> = match by_path.lookup(fe.path) {
+            .Some(p) => .Some(p),
+            .None => if fc != "" { by_canon.lookup(fc) } else { .None },
+        }
+        let .Some(prev) = prev_opt else { return true }
+        let cur_mtime_sec = fe.mtime_ns / 1000000000i64
+        if !cached_entry_can_reuse_exact(prev, fe, cur_mtime_sec, cutoff_5h_ns, cooldown_cutoff_ns) {
+            return true
+        }
+    }
+
+    let cutoff_7d_sec = now_ns / 1000000000i64 - 604800i64
+    for f in cached_files {
+        if f.mtime_sec != 0i64 && f.mtime_sec < cutoff_7d_sec { continue }
+        let fc = canonical_fs_path(f.path)
+        let in_live_root = for (prefix, cpref) in live_roots {
+            if f.path.starts_with(prefix) || (cpref != "" && fc != "" && fc.starts_with(cpref)) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !in_live_root { continue }
+        let fkey = if fc != "" { fc } else { std.path.normalize(f.path) }
+        if !live_keys.contains(fkey) { return true }
+    }
+    false
+}
+
+priv fn snapshot_expiry_bound(snap: QuotaSnapshot, now: i64, deadline: i64) -> i64 {
+    let next = deadline
+    let span = COOLDOWN_WINDOW_SECS * 1000000000i64
+    for e in snap.entries {
+        if e.cooldown_active || e.rate_limited {
+            next = std.num.min(next, now + span)
+        }
+        let rt = usage_time(e.resets_at)
+        if rt > now { next = std.num.min(next, rt) }
+    }
+    next
+}
+
 // Resolve by directory so a new mapping takes effect without a transcript scan.
 pub fn cached_pick_quota(instances: Vec<InstanceConfig>, cache_path: str) -> Option<QuotaSnapshot>
     needs { std.sys.Fs, std.sys.Clock } {
@@ -1479,7 +1617,33 @@ pub fn cached_pick_quota(instances: Vec<InstanceConfig>, cache_path: str) -> Opt
 pub fn cached_quota_for_policy(instances: Vec<InstanceConfig>, cache_path: str, policy: Option<PolicyConfig>)
     -> Option<QuotaSnapshot> needs { std.sys.Fs, std.sys.Clock } {
     let now = std.time.wall_ns()
-    if cache_path == "" { return .None }
+    if cache_path == "" || !path_exists_quiet(cache_path) { return .None }
+    let owners = scan_owner_instances(instances)
+    let roots = Vec.new<(str, str, u64)>()
+    let live_roots = Vec.new<(str, str)>()
+    for i in 0u64..owners.len() {
+        let inst = owners[i]
+        let raw_dir = if inst.dir.ends_with("/") { inst.dir.clone() } else { "${inst.dir}/" }
+        let cdir = canonical_fs_path(inst.dir)
+        let canon_pref = if cdir == "" { "" } else if cdir.ends_with("/") { cdir } else { "${cdir}/" }
+        roots.push((raw_dir.clone(), canon_pref.clone(), i))
+        if instance_dir_exists(inst.dir) {
+            live_roots.push((raw_dir, canon_pref))
+        }
+    }
+    let has_live_root = !live_roots.is_empty()
+    let cutoff_5h_ns = window_cutoff(now, 5u64, 3600i64)
+    let cutoff_7d_ns = window_cutoff(now, 7u64, 86400i64)
+    let cd_span = COOLDOWN_WINDOW_SECS * 1000000000i64
+    let cooldown_cutoff_ns = if now > cd_span { now - cd_span } else { 0i64 }
+    let file_cutoff_ns = std.num.min(cutoff_5h_ns, cutoff_7d_ns)
+    let live_files = if has_live_root {
+        collect_deduped_jsonl_files(instances, file_cutoff_ns)
+    } else {
+        Vec.new<FileEntry>()
+    }
+    let live_sig = if has_live_root { live_files_signature(live_files) } else { 0u64 }
+
     let key = quota_projection_key(cache_path, instances)
     let mapping = if policy is .Some(p) { fnv1a_bytes(std.json.encode(p.account_pools)) } else { 0u64 }
     let projection = "$cache_path.pick"
@@ -1489,20 +1653,47 @@ pub fn cached_quota_for_policy(instances: Vec<InstanceConfig>, cache_path: str, 
             .Some(std.json.decode<PickQuotaCache>(std.sys.Fs.read_text(projection)?)?)
         } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None }
         if hit is .Some(c) {
-            if c.key == "v6/$key/$mapping" && c.created_ns <= now && now < c.expires_ns { return .Some(c.snapshot) }
+            if c.key == "v7/$key/$mapping/$live_sig" && c.created_ns <= now && now < c.expires_ns { return .Some(c.snapshot) }
         }
     }
     let files = read_quota_files(cache_path, 5u64, 7u64, true)
-    let agg = Map.new<str, ModelQuotaAgg>()
-    let owners = scan_owner_instances(instances)
-    let roots = Vec.new<(str, str, u64)>()
-    for i in 0u64..owners.len() {
-        let inst = owners[i]
-        let raw_dir = if inst.dir.ends_with("/") { inst.dir.clone() } else { "${inst.dir}/" }
-        let cdir = canonical_fs_path(inst.dir)
-        let canon_pref = if cdir == "" { "" } else if cdir.ends_with("/") { cdir } else { "${cdir}/" }
-        roots.push((raw_dir, canon_pref, i))
+    if has_live_root && cached_files_stale_for_live(files, live_files, live_roots, now, cutoff_5h_ns, cooldown_cutoff_ns) {
+        let scan_policy = policy.clone() ?? PolicyConfig {}
+        scan_policy.excluded_models.clear()
+        scan_policy.no_supersede = true
+        let refreshed = scan_quota(
+            instances,
+            5u64,
+            7u64,
+            .Some(scan_policy),
+            cache_path,
+            "",
+            .Some(live_files),
+            false,
+        )
+        if refreshed.entries.is_empty() { return .None }
+        let snapshot = quota_snapshot_from_report(refreshed)
+        let new_key = quota_projection_key(cache_path, instances)
+        if new_key != "" {
+            let fresh_exp = snapshot_expiry_bound(snapshot, now, expires)
+            for f in read_quota_files(cache_path, 5u64, 7u64, true) {
+                fresh_exp = quota_expiry(f, now, fresh_exp)
+            }
+            let data = PickQuotaCache {
+                key: "v7/$new_key/$mapping/$live_sig",
+                created_ns: now,
+                expires_ns: fresh_exp,
+                snapshot: snapshot.clone(),
+            }
+            let _ = try {
+                write_private_atomic(projection, std.json.encode(data))?
+                true
+            } catch { std.sys.IoError { .. } => false }
+        }
+        return .Some(snapshot)
     }
+
+    let agg = Map.new<str, ModelQuotaAgg>()
     let seen_cached = Set.new<str>()
     for f in files {
         if f.mtime_sec != 0i64 && f.mtime_sec < now / 1000000000i64 - 604800i64 { continue }
@@ -1515,14 +1706,14 @@ pub fn cached_quota_for_policy(instances: Vec<InstanceConfig>, cache_path: str, 
             let inst = owners[i]
             expires = quota_expiry(f, now, expires)
             merge_cached_file_into_agg(f, inst.id, parse_provider(inst.provider), inst.role_tags,
-                now - COOLDOWN_WINDOW_SECS * 1000000000i64, now, mut agg)
+                cooldown_cutoff_ns, now, mut agg)
             break
         }
     }
     if agg.len() == 0u64 { return .None }
     let snapshot = QuotaSnapshot { entries: pooled_entries(agg, instances, policy, now) }
     if key != "" && key == quota_projection_key(cache_path, instances) {
-        let data = PickQuotaCache { key: "v6/$key/$mapping", created_ns: now, expires_ns: expires, snapshot: snapshot.clone() }
+        let data = PickQuotaCache { key: "v7/$key/$mapping/$live_sig", created_ns: now, expires_ns: expires, snapshot: snapshot.clone() }
         let _ = try {
             write_private_atomic(projection, std.json.encode(data))?
             true

@@ -118,7 +118,7 @@ priv fn mcp_tools_list_result() -> str {
     let b = std.bytes.Bytes.with_capacity(3072u64)
     b.push_str("{\"tools\":[")
     b.push_str("{\"name\":\"broute_pick\",\"description\":\"Supply task, role, lang or cross_audit_of. Advisory fleet qualification-before-quota picker with decision receipts and cross-model QA support. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"role\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\",\"enum\":[\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\",\"max\",\"ultra\"]},\"session\":{\"type\":\"string\"},\"task\":{\"type\":\"string\"},\"files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"explicit_model\":{\"type\":\"string\"},\"cross_audit_of\":{\"type\":\"string\",\"description\":\"Exclude this model's family to select a cross-model QA reviewer\"},\"qa_for\":{\"type\":\"string\",\"description\":\"Alias for cross_audit_of\"},\"explain\":{\"type\":\"boolean\",\"description\":\"Include reasons and runner_up_deltas\"},\"tag\":{\"type\":\"string\"},\"compact\":{\"type\":\"boolean\"},\"live_quota\":{\"type\":\"boolean\"},\"quota_json\":{\"type\":\"string\"}}}},")
-    b.push_str("{\"name\":\"broute_plan\",\"description\":\"Balance parallel multi-agent tasks across healthy provider pools with optional cross-model QA pairing. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"tasks\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"List of tasks in the parallel wave\"},\"with_qa\":{\"type\":\"boolean\",\"description\":\"Pair each builder with a different-family cross-model QA reviewer\"},\"max_per_pool\":{\"type\":\"integer\",\"description\":\"Optional max concurrent assignments per pool\"},\"role\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"},\"tag\":{\"type\":\"string\"},\"live_quota\":{\"type\":\"boolean\"},\"quota_json\":{\"type\":\"string\"}},\"required\":[\"tasks\"]}},")
+    b.push_str("{\"name\":\"broute_plan\",\"description\":\"Balance parallel multi-agent tasks across healthy provider pools with optional cross-model QA pairing. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"tasks\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"List of tasks in the parallel wave\"},\"with_qa\":{\"type\":\"boolean\",\"description\":\"Pair each builder with a different-family cross-model QA reviewer\"},\"max_per_pool\":{\"type\":\"integer\",\"description\":\"Optional max concurrent assignments per pool\"},\"role\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\",\"enum\":[\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\",\"max\",\"ultra\"]},\"tag\":{\"type\":\"string\"},\"live_quota\":{\"type\":\"boolean\"},\"quota_json\":{\"type\":\"string\"}},\"required\":[\"tasks\"]}},")
     b.push_str("{\"name\":\"broute_doctor\",\"description\":\"Read-only health check for policy, instances, T3 DB/WAL, quota cache, usage snapshot freshness, skill matrix and spin alerts.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"t3_db\":{\"type\":\"string\"},\"usage_snapshot\":{\"type\":\"string\"},\"alerts_dir\":{\"type\":\"string\"}}}},")
     b.push_str("{\"name\":\"broute_spin_check\",\"description\":\"Detect spinning sessions (failing_tool_loop, edit_oscillation, context_thrash, quota_backoff, read_loop) with concrete recovery actions. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"hours\":{\"type\":\"integer\"},\"session\":{\"type\":\"string\"},\"from_alerts_dir\":{\"type\":\"boolean\"}}}},")
     b.push_str("{\"name\":\"broute_quota\",\"description\":\"Read-only empirical 5h/7d fleet quota, burn-rate risk, ETA and staleness scanner across local accounts. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"compact\":{\"type\":\"boolean\"},\"window_hours\":{\"type\":\"integer\"},\"weekly_days\":{\"type\":\"integer\"}}}}")
@@ -162,17 +162,15 @@ priv fn handle_tool_pick(
             req.role = args.opt_str("role")? ?? ""
             req.language = args.opt_str("lang")? ?? ""
             if args.opt_str("effort")? is .Some(raw_eff) {
-                if raw_eff != "" {
-                    match normalize_effort(raw_eff) {
-                        .Some(norm) => { req.effort = norm },
-                        .None => {
-                            return mcp_jsonrpc_err(
-                                id_raw,
-                                -32602i64,
-                                "Invalid params: invalid effort '${raw_eff}' (expected one of: ${ALLOWED_EFFORT_VALUES})",
-                            )
-                        },
-                    }
+                match normalize_effort(raw_eff) {
+                    .Some(norm) => { req.effort = norm },
+                    .None => {
+                        return mcp_jsonrpc_err(
+                            id_raw,
+                            -32602i64,
+                            "Invalid params: invalid effort '${raw_eff}' (expected one of: ${ALLOWED_EFFORT_VALUES})",
+                        )
+                    },
                 }
             }
             req.session = args.opt_str("session")? ?? ""
@@ -378,6 +376,7 @@ priv fn handle_tool_plan(
     let max_per_pool = 0u64
     let role = ""
     let lang = ""
+    let effort = ""
     let tag = ""
     let live_quota = false
     let quota_json_path = ""
@@ -401,12 +400,15 @@ priv fn handle_tool_plan(
         role = args.opt_str("role")? ?? ""
         lang = args.opt_str("lang")? ?? ""
         if args.opt_str("effort")? is .Some(raw_eff) {
-            if raw_eff != "" && normalize_effort(raw_eff).is_none() {
-                return mcp_jsonrpc_err(
-                    id_raw,
-                    -32602i64,
-                    "Invalid params: invalid effort '${raw_eff}' (expected one of: ${ALLOWED_EFFORT_VALUES})",
-                )
+            match normalize_effort(raw_eff) {
+                .Some(norm) => { effort = norm },
+                .None => {
+                    return mcp_jsonrpc_err(
+                        id_raw,
+                        -32602i64,
+                        "Invalid params: invalid effort '${raw_eff}' (expected one of: ${ALLOWED_EFFORT_VALUES})",
+                    )
+                },
             }
         }
         tag = (args.opt_str("tag")? ?? "").trim()
@@ -439,6 +441,18 @@ priv fn handle_tool_plan(
                         return mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: task object field 'task' must be non-empty")
                     }
                     item.task = trimmed_task
+                    if el.opt_str("effort")? is .Some(teff) {
+                        match normalize_effort(teff) {
+                            .Some(norm) => { item.effort = norm },
+                            .None => {
+                                return mcp_jsonrpc_err(
+                                    id_raw,
+                                    -32602i64,
+                                    "Invalid params: invalid task effort '${teff}' (expected one of: ${ALLOWED_EFFORT_VALUES})",
+                                )
+                            },
+                        }
+                    }
                     tasks.push(move item)
                 } else {
                     return mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: tasks elements must be non-empty strings or task objects")
@@ -481,6 +495,7 @@ priv fn handle_tool_plan(
             return mcp_jsonrpc_err(id_raw, -32602i64, "Cannot load skill matrix")
     }
     let usage = load_usage_snapshot("", policy_opt)
+    apply_plan_default_effort(mut tasks, effort)
     let rep = run_wave_plan(
         tasks, with_qa, max_per_pool, role, lang, tag,
         quota_opt, policy_opt, eff_insts, matrix, usage,

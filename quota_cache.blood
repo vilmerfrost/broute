@@ -13,10 +13,11 @@ namespace broute
 // - Owner-only: the cache lists local transcript paths, so it and its staging file are mode `0600`.
 //   A looser cache from an older broute is rewritten as `0600` on the next run, even a warm one.
 
-pub const QUOTA_CACHE_SCHEMA_VERSION: u64 = 6u64
+pub const QUOTA_CACHE_SCHEMA_VERSION: u64 = 7u64
 pub const QUOTA_CACHE_RECENT_MSG_IDS_CAP: u64 = 4u64
 pub const QUOTA_CACHE_MODE: u32 = 0o600u32
 pub const QUOTA_PREFIX_FINGERPRINT_BYTES: u64 = 256u64
+pub const QUOTA_TAIL_FINGERPRINT_BYTES: u64 = 256u64
 
 @derive(Copy, std.Eq, std.Json)
 pub struct BurnSample {
@@ -63,6 +64,8 @@ pub struct CachedQuotaFile {
     pub byte_offset: u64 = 0u64,
     pub prefix_len: u64 = 0u64,
     pub prefix_hash: u64 = 0u64,
+    pub tail_len: u64 = 0u64,
+    pub tail_hash: u64 = 0u64,
     @std.Json(omit_empty)
     pub primary_model: str = "",
     pub last_ts_ns: i64 = 0i64,
@@ -124,8 +127,9 @@ pub fn load_quota_cache(
     out
 }
 
-// Picks can use legacy totals. Scans rebuild schemas 1 through 4 for weighted
-// Claude usage, independent expiry of the two provider windows, and raw 429 timestamps.
+// Picks can use legacy totals. Scans rebuild schemas 1 through 6 for weighted
+// Claude usage, independent expiry of the two provider windows, raw 429 timestamps,
+// file identity, and prefix/tail-before-offset fingerprints.
 pub fn read_quota_files(cache_path: str, window_hours: u64, weekly_days: u64, legacy: bool)
     -> Vec<CachedQuotaFile> needs { std.sys.Fs } {
     let out = Vec.new<CachedQuotaFile>()

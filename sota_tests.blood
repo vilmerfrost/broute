@@ -4983,3 +4983,212 @@ test "cold_stress5_bonus_q2_malformed_resets_at_string_skipped_preserving_valid_
         std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "")
     }
 }
+
+test "qa_audit_p1_1_pick_immediately_detects_replaced_or_rewritten_transcript_without_quota" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("broute_qa_p1_1_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let home_dir = tmp.join("home")?
+        std.sys.Fs.make_dir_all(home_dir)?
+
+        let ts = ts_ago(std.time.wall_ns(), 10i64)
+        let base_line = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10},\"content\":[]}}\n"
+        let err_line = "{\"timestamp\":\"${ts}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"HTTP 429.\"}\n"
+        let prepended = "${err_line}${base_line}"
+
+        provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("HOME", home_dir)
+
+            // Test 4 independent scenarios (atomic/inplace x CLI/MCP) plus a warmed .pick projection.
+            for mode in ["atomic_cli", "atomic_mcp", "inplace_cli", "inplace_mcp", "warmed_pick"] {
+                let dup = tmp.join("dup_${mode}")?
+                let cdir = tmp.join("cache_${mode}")?
+                std.sys.Fs.make_dir_all(dup)?
+                std.sys.Fs.make_dir_all(cdir)?
+                let run_path = std.path.join(dup, "run.jsonl")
+                write_fixture(run_path, base_line)?
+                let fleet = tmp.join("fleet_${mode}.json")?
+                write_fixture(fleet, "{\"instances\":[{\"id\":\"a\",\"provider\":\"claude\",\"dir\":${std.json.encode(dup)}}]}")?
+
+                std.sys.Env.Test.set("XDG_CACHE_HOME", cdir)
+                std.sys.Stdio.Capture.clear_stdout()
+                assert dispatch_cli(["quota", "--instances", fleet.clone(), "--json"]) == 0u8
+                let q0 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert q0.total_recent_429 == 0u64
+
+                if mode == "warmed_pick" {
+                    // Also warm the .pick projection before mutating the transcript.
+                    std.sys.Stdio.Capture.clear_stdout()
+                    assert dispatch_cli(["pick", "--instances", fleet.clone(), "--task", "fix bug", "--json"]) == 0u8
+                    let p0 = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+                    assert p0.status != "unavailable" && p0.model == "claude-opus-5-6"
+                    assert std.sys.Fs.exists("${cdir}/broute/quota-cache.json.pick")?
+                }
+
+                if mode.starts_with("atomic") || mode == "warmed_pick" {
+                    let staging = std.path.join(dup, "run.jsonl.tmp")
+                    write_fixture(staging, prepended)?
+                    std.sys.Fs.rename(staging, run_path)?
+                } else {
+                    let ino_before = std.sys.Fs.stat(run_path)?.inode
+                    rewrite_in_place_test(run_path, prepended)?
+                    let ino_after = std.sys.Fs.stat(run_path)?.inode
+                    assert ino_before == ino_after
+                }
+
+                // Immediately call pick WITHOUT calling quota again!
+                if mode.ends_with("_mcp") {
+                    let mcp_cfg = McpConfig {
+                        stats_path: "",
+                        alerts_dir: "",
+                        instances: load_instances_file(fleet)?,
+                        has_explicit_instances: true,
+                        policy_path: "",
+                    }
+                    let .Some(rm_p) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1601,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix bug"}}}"#) else { assert false; return }
+                    let mp = std.json.decode<McpPickPayload>(mcp_tool_text(rm_p)?)?
+                    assert mp.status == "unavailable" && mp.model == ""
+                } else {
+                    std.sys.Stdio.Capture.clear_stdout()
+                    assert dispatch_cli(["pick", "--instances", fleet.clone(), "--task", "fix bug", "--json"]) == 0u8
+                    let p1 = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+                    assert p1.status == "unavailable" && p1.model == ""
+                }
+            }
+        }
+    }
+}
+
+test "qa_audit_p1_2_tail_fingerprint_detects_midfile_insertion_after_256_byte_prefix" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("broute_qa_p1_2_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let home_dir = tmp.join("home")?
+        std.sys.Fs.make_dir_all(home_dir)?
+
+        let ts = ts_ago(std.time.wall_ns(), 10i64)
+        let pad_bytes = std.bytes.Bytes.with_capacity(256u64)
+        for _ in 0..256 { pad_bytes.push_byte(120u8) }
+        let pad256 = bytes_to_str(pad_bytes)
+        let user_line = "{\"timestamp\":\"${ts}\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"${pad256}\"}}\n"
+        let asst_line = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10},\"content\":[]}}\n"
+        let err_line = "{\"timestamp\":\"${ts}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"HTTP 429.\"}\n"
+        let append_line = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"m2\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":200,\"output_tokens\":20},\"content\":[]}}\n"
+        let initial = "${user_line}${asst_line}"
+        let inserted = "${user_line}${err_line}${asst_line}"
+
+        provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("HOME", home_dir)
+
+            // Test quota, direct pick (CLI & MCP), and direct plan (CLI & MCP) on independent caches.
+            for mode in ["quota", "pick_cli", "pick_mcp", "plan_cli", "plan_mcp", "append_ctrl"] {
+                let dup = tmp.join("dup_${mode}")?
+                let cdir = tmp.join("cache_${mode}")?
+                std.sys.Fs.make_dir_all(dup)?
+                std.sys.Fs.make_dir_all(cdir)?
+                let run_path = std.path.join(dup, "run.jsonl")
+                write_fixture(run_path, initial)?
+                let fleet = tmp.join("fleet_${mode}.json")?
+                write_fixture(fleet, "{\"instances\":[{\"id\":\"a\",\"provider\":\"claude\",\"dir\":${std.json.encode(dup)}}]}")?
+
+                std.sys.Env.Test.set("XDG_CACHE_HOME", cdir)
+                std.sys.Stdio.Capture.clear_stdout()
+                assert dispatch_cli(["quota", "--instances", fleet.clone(), "--json"]) == 0u8
+                let q0 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert q0.total_recent_429 == 0u64 && q0.total_tokens_5h == 110u64
+
+                if mode == "append_ctrl" {
+                    append_fixture(run_path, append_line)?
+                    std.sys.Stdio.Capture.clear_stdout()
+                    assert dispatch_cli(["quota", "--instances", fleet.clone(), "--json"]) == 0u8
+                    let qa = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+                    assert qa.cache_incremental == 1u64
+                    assert qa.bytes_scanned == append_line.len()
+                    assert qa.total_tokens_5h == 330u64
+                    assert qa.total_recent_429 == 0u64
+                    continue
+                }
+
+                // Rewrite the SAME inode inserting 429 AFTER the unchanged 256-byte prefix!
+                let ino_before = std.sys.Fs.stat(run_path)?.inode
+                rewrite_in_place_test(run_path, inserted)?
+                let ino_after = std.sys.Fs.stat(run_path)?.inode
+                assert ino_before == ino_after
+
+                if mode == "quota" {
+                    std.sys.Stdio.Capture.clear_stdout()
+                    assert dispatch_cli(["quota", "--instances", fleet.clone(), "--json"]) == 0u8
+                    let q1 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+                    assert q1.cache_incremental == 0u64
+                    assert q1.total_recent_429 == 1u64
+                    assert q1.accounts[0u64].models[0u64].cooldown_active
+                } else if mode == "pick_cli" {
+                    std.sys.Stdio.Capture.clear_stdout()
+                    assert dispatch_cli(["pick", "--instances", fleet.clone(), "--task", "fix bug", "--json"]) == 0u8
+                    let pk = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+                    assert pk.status == "unavailable" && pk.model == ""
+                } else if mode == "pick_mcp" {
+                    let mcp_cfg = McpConfig { stats_path: "", alerts_dir: "", instances: load_instances_file(fleet)?, has_explicit_instances: true, policy_path: "" }
+                    let .Some(rm_p) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1611,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix bug"}}}"#) else { assert false; return }
+                    let mp = std.json.decode<McpPickPayload>(mcp_tool_text(rm_p)?)?
+                    assert mp.status == "unavailable" && mp.model == ""
+                } else if mode == "plan_cli" {
+                    std.sys.Stdio.Capture.clear_stdout()
+                    assert dispatch_cli(["plan", "--instances", fleet.clone(), "--tasks", "fix bug", "--json"]) == 0u8
+                    let pl = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+                    assert pl.assignments[0u64].builder.model == ""
+                } else {
+                    let mcp_cfg = McpConfig { stats_path: "", alerts_dir: "", instances: load_instances_file(fleet)?, has_explicit_instances: true, policy_path: "" }
+                    let .Some(rm_pl) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1612,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix bug"]}}}"#) else { assert false; return }
+                    let mpl = std.json.decode<PlanReport>(mcp_tool_text(rm_pl)?)?
+                    assert mpl.assignments[0u64].builder.model == ""
+                }
+            }
+        }
+    }
+}
+
+test "qa_audit_p2_mcp_empty_effort_rejected_and_plan_effort_honored" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/qa_p2_home")
+        let mcp_cfg = McpConfig { stats_path: "", alerts_dir: "", instances: Vec.new<InstanceConfig>(), has_explicit_instances: false, policy_path: "" }
+
+        // Empty and whitespace effort on broute_pick -> -32602.
+        for bad_req in [
+            r#"{"jsonrpc":"2.0","id":1621,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix","effort":""}}}"#,
+            r#"{"jsonrpc":"2.0","id":1622,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix","effort":"   "}}}"#,
+            r#"{"jsonrpc":"2.0","id":1623,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix"],"effort":""}}}"#,
+            r#"{"jsonrpc":"2.0","id":1624,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix"],"effort":"   "}}}"#,
+            r#"{"jsonrpc":"2.0","id":1625,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":[{"task":"fix","effort":""}]}}}"#,
+        ] {
+            let .Some(resp) = handle_mcp_request(mcp_cfg, .None, .None, bad_req) else { assert false; return }
+            assert std.json.Cursor.new(resp).field("error")?.field("code")?.as_i64()? == -32602i64
+        }
+
+        // Null or omitted effort keeps default auto-effort ("high" for worker).
+        let .Some(r_null_pick) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1626,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix","effort":null}}}"#) else { assert false; return }
+        assert std.json.decode<McpPickPayload>(mcp_tool_text(r_null_pick)?)?.recommended_effort == "high"
+
+        let .Some(r_null_plan) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1627,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix"],"effort":null}}}"#) else { assert false; return }
+        assert std.json.decode<PlanReport>(mcp_tool_text(r_null_plan)?)?.assignments[0u64].builder.effort == "high"
+
+        // Explicit valid effort in broute_plan is applied to builder effort.
+        let .Some(r_low_plan) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1628,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix"],"effort":"low"}}}"#) else { assert false; return }
+        let pl_low = std.json.decode<PlanReport>(mcp_tool_text(r_low_plan)?)?
+        assert pl_low.assignments[0u64].builder.effort == "low"
+
+        // Per-task effort override in broute_plan also works.
+        let .Some(r_task_plan) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1629,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":[{"task":"fix","effort":"medium"}],"effort":"low"}}}"#) else { assert false; return }
+        let pl_task = std.json.decode<PlanReport>(mcp_tool_text(r_task_plan)?)?
+        assert pl_task.assignments[0u64].builder.effort == "medium"
+
+        // CLI plan --effort parity: low works, empty/nonsense exit 2.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["plan", "--tasks", "fix", "--effort", "low", "--json"]) == 0u8
+        let cli_pl = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert cli_pl.assignments[0u64].builder.effort == "low"
+
+        assert dispatch_cli(["plan", "--tasks", "fix", "--effort", "", "--json"]) == 2u8
+        assert dispatch_cli(["plan", "--tasks", "fix", "--effort", "nonsense", "--json"]) == 2u8
+    }
+}

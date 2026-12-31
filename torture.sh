@@ -1353,5 +1353,93 @@ sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('cs5_q2_mp_raw'),
 check_sql "json_extract(readfile('cs5_q2_q'),'$.accounts[0].headroom_pct')=85 AND json_extract(readfile('cs5_q2_p'),'$.status')='ok' AND json_extract(readfile('cs5_q2_p'),'$.quota_headroom_pct')=85 AND json_extract(readfile('cs5_q2_mp'),'$.status')='ok' AND json_extract(readfile('cs5_q2_mp'),'$.quota_headroom_pct')=85"
 checks=$((checks + 1))
 
-printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3, QA Audit, Stress Test #4, QA-12, QA-13, and Cold Stress #5 checks passed\n'
+# QA-14-1 (P1 #1): Warm quota -> replace OR rewrite in-place prepending 429 -> immediately call pick (CLI & live stdio MCP) WITHOUT calling quota again -> unavailable!
+for mode in atomic_cli atomic_mcp inplace_cli inplace_mcp; do
+    mkdir -p "qa14_p1/${mode}/dup" "qa14_p1/${mode}/cache"
+    printf '%s\n' "$cs5_base" >"qa14_p1/${mode}/dup/run.jsonl"
+    printf '{"instances":[{"id":"a","provider":"claude","dir":"%s/qa14_p1/%s/dup"}]}\n' "$root" "$mode" >"qa14_p1/${mode}/fleet.json"
+    cdir="$root/qa14_p1/${mode}/cache"
+    XDG_CACHE_HOME="$cdir" "$bin" quota --instances "qa14_p1/${mode}/fleet.json" --json >"qa14_p1_q0_${mode}"
+    check_sql "json_extract(readfile('qa14_p1_q0_${mode}'),'$.total_recent_429')=0"
+    case "$mode" in
+        atomic_*)
+            printf '%s\n%s\n' "$cs5_err" "$cs5_base" >"qa14_p1/${mode}/dup/run.jsonl.tmp"
+            mv -f "qa14_p1/${mode}/dup/run.jsonl.tmp" "qa14_p1/${mode}/dup/run.jsonl"
+            ;;
+        inplace_*)
+            printf '%s\n%s\n' "$cs5_err" "$cs5_base" >"qa14_p1/${mode}/dup/run.jsonl"
+            ;;
+    esac
+    case "$mode" in
+        *_cli)
+            XDG_CACHE_HOME="$cdir" "$bin" pick --instances "qa14_p1/${mode}/fleet.json" --task "fix bug" --json >"qa14_p1_out_${mode}"
+            ;;
+        *_mcp)
+            printf '%s\n' '{"jsonrpc":"2.0","id":1601,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix bug"}}}' | XDG_CACHE_HOME="$cdir" "$bin" mcp --instances "qa14_p1/${mode}/fleet.json" >"qa14_p1_raw_${mode}"
+            sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa14_p1_raw_${mode}'),'$.result.content[0].text');" >"qa14_p1_out_${mode}"
+            ;;
+    esac
+    check_sql "json_extract(readfile('qa14_p1_out_${mode}'),'$.status')='unavailable' AND json_extract(readfile('qa14_p1_out_${mode}'),'$.model')=''"
+done
+checks=$((checks + 4))
+
+# QA-14-2 (P1 #2): 256-x prefix user record + assistant record -> warm quota -> insert 429 between them on same inode -> quota, pick, plan (CLI & MCP) immediately detect 1 429 and exclude Claude!
+pad256="xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+qa14_user="{\"timestamp\":\"${now_cs5}\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"${pad256}\"}}"
+for mode in quota pick_cli pick_mcp plan_cli plan_mcp append_ctrl; do
+    mkdir -p "qa14_p2/${mode}/dup" "qa14_p2/${mode}/cache"
+    printf '%s\n%s\n' "$qa14_user" "$cs5_base" >"qa14_p2/${mode}/dup/run.jsonl"
+    printf '{"instances":[{"id":"a","provider":"claude","dir":"%s/qa14_p2/%s/dup"}]}\n' "$root" "$mode" >"qa14_p2/${mode}/fleet.json"
+    cdir="$root/qa14_p2/${mode}/cache"
+    XDG_CACHE_HOME="$cdir" "$bin" quota --instances "qa14_p2/${mode}/fleet.json" --json >"qa14_p2_q0_${mode}"
+    check_sql "json_extract(readfile('qa14_p2_q0_${mode}'),'$.total_recent_429')=0 AND json_extract(readfile('qa14_p2_q0_${mode}'),'$.total_tokens_5h')=110"
+    if [ "$mode" = "append_ctrl" ]; then
+        printf '%s\n' "$cs5_app" >>"qa14_p2/${mode}/dup/run.jsonl"
+        XDG_CACHE_HOME="$cdir" "$bin" quota --instances "qa14_p2/${mode}/fleet.json" --json >"qa14_p2_out_${mode}"
+        check_sql "json_extract(readfile('qa14_p2_out_${mode}'),'$.cache_incremental')=1 AND json_extract(readfile('qa14_p2_out_${mode}'),'$.total_tokens_5h')=330 AND json_extract(readfile('qa14_p2_out_${mode}'),'$.total_recent_429')=0"
+        continue
+    fi
+    # In-place rewrite (same inode) inserting 429 after unchanged 256-byte prefix.
+    printf '%s\n%s\n%s\n' "$qa14_user" "$cs5_err" "$cs5_base" >"qa14_p2/${mode}/dup/run.jsonl"
+    case "$mode" in
+        quota)
+            XDG_CACHE_HOME="$cdir" "$bin" quota --instances "qa14_p2/${mode}/fleet.json" --json >"qa14_p2_out_${mode}"
+            check_sql "json_extract(readfile('qa14_p2_out_${mode}'),'$.cache_incremental')=0 AND json_extract(readfile('qa14_p2_out_${mode}'),'$.total_recent_429')=1 AND json_extract(readfile('qa14_p2_out_${mode}'),'$.accounts[0].models[0].cooldown_active')=1"
+            ;;
+        pick_cli)
+            XDG_CACHE_HOME="$cdir" "$bin" pick --instances "qa14_p2/${mode}/fleet.json" --task "fix bug" --json >"qa14_p2_out_${mode}"
+            check_sql "json_extract(readfile('qa14_p2_out_${mode}'),'$.status')='unavailable' AND json_extract(readfile('qa14_p2_out_${mode}'),'$.model')=''"
+            ;;
+        pick_mcp)
+            printf '%s\n' '{"jsonrpc":"2.0","id":1611,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix bug"}}}' | XDG_CACHE_HOME="$cdir" "$bin" mcp --instances "qa14_p2/${mode}/fleet.json" >"qa14_p2_raw_${mode}"
+            sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa14_p2_raw_${mode}'),'$.result.content[0].text');" >"qa14_p2_out_${mode}"
+            check_sql "json_extract(readfile('qa14_p2_out_${mode}'),'$.status')='unavailable' AND json_extract(readfile('qa14_p2_out_${mode}'),'$.model')=''"
+            ;;
+        plan_cli)
+            XDG_CACHE_HOME="$cdir" "$bin" plan --instances "qa14_p2/${mode}/fleet.json" --tasks "fix bug" --json >"qa14_p2_out_${mode}"
+            check_sql "json_extract(readfile('qa14_p2_out_${mode}'),'$.assignments[0].builder.model')=''"
+            ;;
+        plan_mcp)
+            printf '%s\n' '{"jsonrpc":"2.0","id":1612,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix bug"]}}}' | XDG_CACHE_HOME="$cdir" "$bin" mcp --instances "qa14_p2/${mode}/fleet.json" >"qa14_p2_raw_${mode}"
+            sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa14_p2_raw_${mode}'),'$.result.content[0].text');" >"qa14_p2_out_${mode}"
+            check_sql "json_extract(readfile('qa14_p2_out_${mode}'),'$.assignments[0].builder.model')=''"
+            ;;
+    esac
+done
+checks=$((checks + 6))
+
+# QA-14-3 (P2): MCP broute_pick & broute_plan reject effort: "" with -32602 (null/omitted keep default), and broute_plan honors explicit effort: "low".
+printf '%s\n' '{"jsonrpc":"2.0","id":1621,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix","effort":""}}}' | "$bin" mcp >qa14_p3_pick_empty
+printf '%s\n' '{"jsonrpc":"2.0","id":1622,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix"],"effort":""}}}' | "$bin" mcp >qa14_p3_plan_empty
+printf '%s\n' '{"jsonrpc":"2.0","id":1623,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix","effort":null}}}' | "$bin" mcp >qa14_p3_pick_null_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa14_p3_pick_null_raw'),'$.result.content[0].text');" >qa14_p3_pick_null
+printf '%s\n' '{"jsonrpc":"2.0","id":1624,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix"],"effort":"low"}}}' | "$bin" mcp >qa14_p3_plan_low_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa14_p3_plan_low_raw'),'$.result.content[0].text');" >qa14_p3_plan_low
+"$bin" plan --tasks "fix" --effort low --json >qa14_p3_cli_plan_low
+assert_exit 2 "$bin" plan --tasks "fix" --effort "" --json
+assert_exit 2 "$bin" plan --tasks "fix" --effort nonsense --json
+check_sql "json_extract(readfile('qa14_p3_pick_empty'),'$.error.code')=-32602 AND json_extract(readfile('qa14_p3_plan_empty'),'$.error.code')=-32602 AND json_extract(readfile('qa14_p3_pick_null'),'$.recommended_effort')='high' AND json_extract(readfile('qa14_p3_plan_low'),'$.assignments[0].builder.effort')='low' AND json_extract(readfile('qa14_p3_cli_plan_low'),'$.assignments[0].builder.effort')='low'"
+checks=$((checks + 3))
+
+printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3, QA Audit, Stress Test #4, QA-12, QA-13, Cold Stress #5, and QA-14 checks passed\n'
 printf 'PASS %s release checks\n' "$checks"

@@ -31,7 +31,7 @@ pick        --task TEXT | --role ROLE | --lang LANG | --cross-audit-of MODEL
             --explain prints decision receipts, runner-up deltas and Explore deeper commands.
             --cross-audit-of/--qa-for picks a different-family cross-model QA reviewer.
 plan        --tasks 'A|B|...' | --task TEXT... | --file PATH | --stdin
-            [--with-qa] [--max-per-pool N] [--role ROLE] [--lang LANG] [--tag TAG]
+            [--with-qa] [--max-per-pool N] [--role ROLE] [--lang LANG] [--effort LEVEL] [--tag TAG]
             [--compact] [--json] [--quota-json PATH|--live-quota] [--usage-snapshot PATH]
 doctor      [--json] [--policy PATH] [--instance-map PATH] [--usage-snapshot PATH]
             [--matrix PATH] [--t3-db PATH] [--alerts-dir PATH]
@@ -1368,6 +1368,9 @@ priv fn cmd_plan(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Env, std
     let max_per_pool = 0u64
     let default_role = ""
     let default_lang = ""
+    let default_effort = ""
+    let has_effort_flag = false
+    let raw_effort = ""
     let tag = ""
     let compact = false
     let as_json = false
@@ -1438,6 +1441,9 @@ priv fn cmd_plan(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Env, std
             default_role = v
         } else if take_opt_val(args, mut i, "--lang") is .Some(v) {
             default_lang = v
+        } else if take_opt_val(args, mut i, "--effort") is .Some(v) {
+            has_effort_flag = true
+            raw_effort = v
         } else if take_opt_val(args, mut i, "--tag") is .Some(v) {
             tag = v.trim()
         } else if take_opt_val(args, mut i, "--usage-snapshot") is .Some(v) {
@@ -1477,6 +1483,19 @@ priv fn cmd_plan(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Env, std
         i = i + 1u64
     }
 
+    if has_effort_flag {
+        match normalize_effort(raw_effort) {
+            .Some(norm) => { default_effort = norm },
+            .None => {
+                let msg = "broute plan: invalid --effort value '${raw_effort}' (expected one of: ${ALLOWED_EFFORT_VALUES})"
+                write_stderr(msg)
+                if as_json {
+                    let _ = write_stdout("${std.json.encode(CliErrorPayload { error: msg, code: 2u8 })}\n")
+                }
+                return 2u8
+            },
+        }
+    }
     if has_tasks_flag && has_task_flag {
         write_stderr("broute plan: conflicting flags --tasks and --task (choose one)")
         return 2u8
@@ -1568,6 +1587,7 @@ priv fn cmd_plan(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Env, std
         }
     }
 
+    apply_plan_default_effort(mut tasks, default_effort)
     let rep = run_wave_plan(
         tasks, with_qa, max_per_pool, default_role, default_lang, tag,
         quota_opt, policy_opt, insts, matrix, usage,
