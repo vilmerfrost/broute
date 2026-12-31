@@ -568,9 +568,9 @@ priv fn handle_tool_quota(
     }
 
     let rep = mcp_scan(cfg.instances, window_hours, weekly_days, policy_opt)
-    apply_report_usage(mut rep, load_usage_snapshot("", policy_opt), policy_opt, false)
+    apply_report_usage_for_instances(mut rep, cfg.instances, load_usage_snapshot("", policy_opt), policy_opt, false)
     info.code = 0
-    let report = grouped_quota(move rep)
+    let report = grouped_quota_for_instances(move rep, cfg.instances, policy_opt)
     if compact {
         for i in 0u64..report.accounts.len() {
             if report.accounts[i].status != "per_model" { report.accounts[i].models.clear() }

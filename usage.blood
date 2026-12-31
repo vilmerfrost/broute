@@ -127,7 +127,7 @@ pub fn pool_override(policy: Option<PolicyConfig>, label: str, id: str) -> str {
 // Resolve identity before checking health. An errored exact match must not
 // silently borrow a different account's reading, and bare IDs must stay isolated
 // across distinct providers unless explicitly pooled.
-priv fn usage_index(data: UsageSnapshot, id: str, provider: str, mapped: str) -> Option<u64> {
+pub fn usage_index(data: UsageSnapshot, id: str, provider: str, mapped: str) -> Option<u64> {
     let kind = parse_provider(provider)
     let pool = default_pool(id, provider)
     let by_mapped_cross: Option<u64> = .None
@@ -209,7 +209,7 @@ pub struct QuotaReading {
 
 // A window can name a release or only a tier such as "opus". Compare versions when both
 // names share a family, so a claude-opus-6 limit never blocks claude-opus-6-1.
-priv fn window_applies(name: str, model: str) -> bool {
+pub fn window_applies(name: str, model: str) -> bool {
     if name == "" { return false }
     let limit = parse_model_family_version(name)
     if limit.valid {
@@ -259,6 +259,16 @@ pub fn apply_usage(data: UsageSnapshot, id: str, provider: str, mapped: str,
 }
 
 pub fn overlay_usage(data: UsageSnapshot, policy: Option<PolicyConfig>, now: i64, mut rows: Vec<QuotaEntry>) {
+    overlay_usage_for_instances(data, Vec.new<InstanceConfig>(), policy, now, mut rows)
+}
+
+pub fn overlay_usage_for_instances(
+    data: UsageSnapshot,
+    instances: Vec<InstanceConfig>,
+    policy: Option<PolicyConfig>,
+    now: i64,
+    mut rows: Vec<QuotaEntry>,
+) {
     if data.schema != 1u64 {
         for i in 0u64..rows.len() {
             if quota_entry_expired(rows[i], now) {
@@ -271,7 +281,7 @@ pub fn overlay_usage(data: UsageSnapshot, policy: Option<PolicyConfig>, now: i64
         return
     }
     let pool_map = build_pool_identity_map(
-        Vec.new<InstanceConfig>(),
+        instances,
         .Some(QuotaSnapshot { entries: rows.clone() }),
         policy,
     )

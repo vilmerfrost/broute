@@ -899,6 +899,7 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, st
         write_stderr("broute quota: use --live separately from --remote, --merge-quota and --usage-snapshot")
         return 2u8
     }
+    let quota_insts: Vec<InstanceConfig> = Vec.new<InstanceConfig>()
     let rep: QuotaReport = if merge_files.len() > 0u64 && remotes.len() == 0u64 {
         let merge_insts: Vec<InstanceConfig> = if has_explicit_sources {
             let inst_map_opt: Option<Map<str, str>> = match load_opt_instance_map("quota", instance_map_path) {
@@ -919,6 +920,7 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, st
         } else {
             Vec.new<InstanceConfig>()
         }
+        quota_insts = clone_instances(merge_insts)
         let merged_opt: Option<QuotaReport> = try {
             if merge_insts.is_empty() && policy_opt.is_none() {
                 .Some(load_and_merge_quota_files(merge_files)?)
@@ -951,6 +953,7 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, st
             .Some(v) => annotate_instance_labels(v, inst_map_opt, !has_explicit_sources),
             .None => return 1u8,
         }
+        quota_insts = clone_instances(insts)
         if live {
             let report = try { refresh_live(insts, policy_opt, out_path)? } catch {
                 std.sys.IoError { .. } => {
@@ -991,14 +994,29 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, st
             }
         }
     }
-    apply_report_usage(mut rep, load_usage_snapshot(usage_path, policy_opt), policy_opt, include_excluded)
+    if quota_insts.is_empty() {
+        apply_report_usage(mut rep, load_usage_snapshot(usage_path, policy_opt), policy_opt, include_excluded)
+    } else {
+        apply_report_usage_for_instances(mut rep, quota_insts, load_usage_snapshot(usage_path, policy_opt), policy_opt, include_excluded)
+    }
     rep.elapsed_ms = round2(timer.elapsed_ns().to_f64() / 1000000.0)
     if !as_json {
         for warning in rep.remote_errors { write_stderr("broute quota: ${warning}") }
     }
-    if !as_json && out_path == "" { return write_stdout(if compact { compact_quota(move rep) } else { format_quota_table(rep) }) }
-    if as_json && out_path == "" { return write_stdout("${quota_json(move rep)}\n") }
-    let pretty = pretty_json(quota_json(rep.clone()))
+    let no_ctx = quota_insts.is_empty() && policy_opt.is_none()
+    if !as_json && out_path == "" {
+        return write_stdout(if compact {
+            if no_ctx { compact_quota(move rep) } else { compact_quota_for_instances(move rep, quota_insts, policy_opt) }
+        } else {
+            if no_ctx { format_quota_table(rep) } else { format_quota_table_for_instances(rep, quota_insts, policy_opt) }
+        })
+    }
+    if as_json && out_path == "" {
+        let j = if no_ctx { quota_json(move rep) } else { quota_json_for_instances(move rep, quota_insts, policy_opt) }
+        return write_stdout("${j}\n")
+    }
+    let raw_j = if no_ctx { quota_json(rep.clone()) } else { quota_json_for_instances(rep.clone(), quota_insts, policy_opt) }
+    let pretty = pretty_json(raw_j)
 
     if out_path.len() > 0u64 {
         let out_with_nl = "${pretty}\n"
@@ -1025,7 +1043,11 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, st
     if as_json {
         return write_stdout("${pretty}\n")
     }
-    write_stdout(if compact { compact_quota(move rep) } else { format_quota_table(rep) })
+    write_stdout(if compact {
+        if no_ctx { compact_quota(move rep) } else { compact_quota_for_instances(move rep, quota_insts, policy_opt) }
+    } else {
+        if no_ctx { format_quota_table(rep) } else { format_quota_table_for_instances(rep, quota_insts, policy_opt) }
+    })
 }
 
 priv fn cmd_watch(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {

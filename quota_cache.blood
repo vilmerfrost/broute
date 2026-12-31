@@ -13,7 +13,7 @@ namespace broute
 // - Owner-only: the cache lists local transcript paths, so it and its staging file are mode `0600`.
 //   A looser cache from an older broute is rewritten as `0600` on the next run, even a warm one.
 
-pub const QUOTA_CACHE_SCHEMA_VERSION: u64 = 4u64
+pub const QUOTA_CACHE_SCHEMA_VERSION: u64 = 5u64
 pub const QUOTA_CACHE_RECENT_MSG_IDS_CAP: u64 = 4u64
 pub const QUOTA_CACHE_MODE: u32 = 0o600u32
 
@@ -67,7 +67,7 @@ pub struct CachedQuotaFile {
     pub codex_cum_cached: u64 = 0u64,
     pub codex_cum_out: u64 = 0u64,
     pub saw_any_usage: bool = false,
-    pub last_any_429_ns: i64 = 0i64,
+    pub last_any_429_ns: i64 = -1i64,
     @std.Json(omit_empty)
     pub models: Vec<CachedFileModelStat> = Vec.new<CachedFileModelStat>(),
 }
@@ -118,8 +118,8 @@ pub fn load_quota_cache(
     out
 }
 
-// Picks can use legacy totals. Scans rebuild schemas 1 through 3 for weighted
-// Claude usage and independent expiry of the two provider windows.
+// Picks can use legacy totals. Scans rebuild schemas 1 through 4 for weighted
+// Claude usage, independent expiry of the two provider windows, and raw 429 timestamps.
 pub fn read_quota_files(cache_path: str, window_hours: u64, weekly_days: u64, legacy: bool)
     -> Vec<CachedQuotaFile> needs { std.sys.Fs } {
     let out = Vec.new<CachedQuotaFile>()
@@ -144,7 +144,8 @@ pub fn read_quota_files(cache_path: str, window_hours: u64, weekly_days: u64, le
         .Some(d) => d,
         .None => return out,
     }
-    if (disk.schema_version != QUOTA_CACHE_SCHEMA_VERSION && !(legacy && (disk.schema_version == 1u64 || disk.schema_version == 2u64 || disk.schema_version == 3u64)))
+    if (disk.schema_version != QUOTA_CACHE_SCHEMA_VERSION
+        && !(legacy && disk.schema_version >= 1u64 && disk.schema_version < QUOTA_CACHE_SCHEMA_VERSION))
         || disk.window_hours != window_hours
         || disk.weekly_days != weekly_days
     {

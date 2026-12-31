@@ -198,10 +198,10 @@ test "cached names match a full decode for current and legacy schemas" {
             files.push(CachedQuotaFile { path: "/x/\"model\":\"gpt-8-sol\"/$name", primary_model: "gpt-7-sol",
                 models: [CachedFileModelStat { model: name.clone() }] })
         }
-        for schema in [1u64, 4u64, 5u64] {
+        for schema in [1u64, 5u64, 6u64] {
             write_fixture("/cache.json", std.json.encode(QuotaCacheDisk { schema_version: schema, files: files.clone() }))?
             let found = cached_quota_names("/cache.json")
-            if schema == 5u64 { assert found.is_empty() } else {
+            if schema == 6u64 { assert found.is_empty() } else {
                 assert found.contains("gemini-4.1-neon") && found.contains("claude-opus-5-7")
                 for bad in ["gpt-7-sol", "gpt-8-sol", "gpt-9-sol"] { assert !found.contains(bad) }
             }

@@ -955,7 +955,7 @@ priv fn restore_file_state_from_cache(
     fs.codex_cum_cached = cached.codex_cum_cached
     fs.codex_cum_out = cached.codex_cum_out
     fs.saw_any_usage = cached.saw_any_usage
-    fs.last_any_429_ns = cached.last_any_429_ns
+    fs.last_any_429_ns = if cached.last_any_429_ns > 0i64 { cached.last_any_429_ns } else { 0i64 }
     for mid in cached.recent_msg_ids {
         let _ = record_seen_msg_id(mut fs, mid)
     }
@@ -1371,7 +1371,7 @@ pub fn cached_quota_for_policy(instances: Vec<InstanceConfig>, cache_path: str, 
             .Some(std.json.decode<PickQuotaCache>(std.sys.Fs.read_text(projection)?)?)
         } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None }
         if hit is .Some(c) {
-            if c.key == "v5/$key/$mapping" && c.created_ns <= now && now < c.expires_ns { return .Some(c.snapshot) }
+            if c.key == "v6/$key/$mapping" && c.created_ns <= now && now < c.expires_ns { return .Some(c.snapshot) }
         }
     }
     let files = read_quota_files(cache_path, 5u64, 7u64, true)
@@ -1396,7 +1396,7 @@ pub fn cached_quota_for_policy(instances: Vec<InstanceConfig>, cache_path: str, 
     if agg.len() == 0u64 { return .None }
     let snapshot = QuotaSnapshot { entries: pooled_entries(agg, instances, policy, now) }
     if key != "" && key == quota_projection_key(cache_path, instances) {
-        let data = PickQuotaCache { key: "v5/$key/$mapping", created_ns: now, expires_ns: expires, snapshot: snapshot.clone() }
+        let data = PickQuotaCache { key: "v6/$key/$mapping", created_ns: now, expires_ns: expires, snapshot: snapshot.clone() }
         let _ = try {
             write_private_atomic(projection, std.json.encode(data))?
             true
@@ -1532,13 +1532,15 @@ pub fn scan_quota(
         let resume_entry: Option<CachedQuotaFile> = .None
         if cached_opt is .Some(prev) {
             let stale_5h = cutoff_5h_ns > 0i64 && fe.mtime_ns > 0i64 && fe.mtime_ns < cutoff_5h_ns && cached_file_has_5h_activity(prev)
-            if !stale_5h && prev.mtime_sec == cur_mtime_sec && prev.size_bytes == fe.size {
+            let has_429_ts = prev.last_any_429_ns >= 0i64
+            if has_429_ts && !stale_5h && prev.mtime_sec == cur_mtime_sec && prev.size_bytes == fe.size {
                 reuse_exact = true
                 merge_cached_file_into_agg(prev, fe.instance_id, fe.provider, rtags, cooldown_cutoff_ns, now_ns, mut agg)
                 next_cache_entries.push(move prev)
                 files_scanned = files_scanned + 1u64
                 cache_hits = cache_hits + 1u64
-            } else if !stale_5h
+            } else if has_429_ts
+                && !stale_5h
                 && fe.size > prev.byte_offset
                 && prev.byte_offset > 0u64
                 && prev.byte_offset == prev.size_bytes
@@ -1621,6 +1623,8 @@ pub fn scan_quota(
         if a.headroom_pct > b.headroom_pct { return std.Ordering.Greater }
         let ic = std.bytes.cmp(a.instance_id, b.instance_id)
         if !(ic is std.Ordering.Equal) { return ic }
+        let pc = std.bytes.cmp(a.provider, b.provider)
+        if !(pc is std.Ordering.Equal) { return pc }
         std.bytes.cmp(a.model, b.model)
     })
 
@@ -1715,13 +1719,16 @@ pub fn scan_quota_readonly_for_spin(
         let resume_entry: Option<CachedQuotaFile> = .None
         if cached_opt is .Some(prev) {
             let stale_5h = cutoff_5h_ns > 0i64 && fe.mtime_ns > 0i64 && fe.mtime_ns < cutoff_5h_ns && cached_file_has_5h_activity(prev)
-            if !stale_5h && prev.mtime_sec == cur_mtime_sec && prev.size_bytes == fe.size {
+            // Treat entries missing last_any_429_ns (< 0) as uncached so upgrades always rescan raw 429s.
+            let has_429_ts = prev.last_any_429_ns >= 0i64
+            if has_429_ts && !stale_5h && prev.mtime_sec == cur_mtime_sec && prev.size_bytes == fe.size {
                 reuse_exact = true
                 if prev.last_any_429_ns >= cooldown_cutoff_ns {
                     raw_429_insts.insert(fkey.clone(), (fe.instance_id.clone(), prov_str.clone()))
                 }
                 merge_cached_file_into_agg(prev, fe.instance_id, fe.provider, rtags, cooldown_cutoff_ns, now_ns, mut agg)
-            } else if !stale_5h
+            } else if has_429_ts
+                && !stale_5h
                 && fe.size > prev.byte_offset
                 && prev.byte_offset > 0u64
                 && prev.byte_offset == prev.size_bytes
@@ -1816,6 +1823,14 @@ priv fn fmt_compact_tokens(tok: u64) -> str {
 }
 
 pub fn format_quota_table(rep: QuotaReport) -> str {
+    format_quota_table_for_instances(rep, Vec.new<InstanceConfig>(), .None)
+}
+
+pub fn format_quota_table_for_instances(
+    rep: QuotaReport,
+    instances: Vec<InstanceConfig>,
+    policy: Option<PolicyConfig>,
+) -> str {
     let out = std.bytes.Bytes.with_capacity(2048u64)
     let mb: f64 = rep.bytes_scanned.to_f64() / (1024.0 * 1024.0)
     out.push_str("broute quota — empirical fleet headroom (rolling ")
@@ -1900,9 +1915,9 @@ pub fn format_quota_table(rep: QuotaReport) -> str {
     out.push_byte(10u8)
 
     let pool_map = build_pool_identity_map(
-        Vec.new<InstanceConfig>(),
+        instances,
         .Some(QuotaSnapshot { entries: rep.entries.clone() }),
-        .None,
+        policy,
     )
     for e in rep.entries {
         if has_hosts {
@@ -1925,7 +1940,7 @@ pub fn format_quota_table(rep: QuotaReport) -> str {
         out.push_str(pad_left(std.text.show(e.active_sessions_5h), 8u64))
         out.push_str(pad_left(std.text.show(e.recent_429), 6u64))
         out.push_str(pad_left(std.text.show(e.context_limit_hits), 6u64))
-        out.push_str("  shared_pool=${effective_entry_pool(e, .None, pool_map)}")
+        out.push_str("  shared_pool=${effective_entry_pool(e, policy, pool_map)}")
         out.push_byte(10u8)
     }
 

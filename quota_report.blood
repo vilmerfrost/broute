@@ -272,6 +272,23 @@ priv fn find_shared_target(records: Vec<InstanceConfig>, idx: u64) -> Option<u64
     by_launcher
 }
 
+priv fn strip_provider_prefix(pool: str, prov: str) -> str {
+    if prov != "" {
+        let prefix = "${prov}:"
+        if pool.starts_with(prefix) && pool.len() > prefix.len() {
+            return pool[prefix.len()..pool.len()].clone()
+        }
+    }
+    pool.clone()
+}
+
+priv fn is_auto_scoped_default_pool(r: InstanceConfig) -> bool {
+    if r.provider == "" || r.account_pool == "" { return false }
+    let key = if r.provider_instance_id != "" { r.provider_instance_id.clone() } else { r.id.clone() }
+    let dp = default_pool(key, r.provider)
+    dp != "" && r.account_pool == provider_scoped_key(r.provider, dp)
+}
+
 // Deterministic canonical pool precedence for a union-find component:
 //   1: owner (shared_with == "") policy override
 //   2: non-owner policy override
@@ -279,7 +296,7 @@ priv fn find_shared_target(records: Vec<InstanceConfig>, idx: u64) -> Option<u64
 //   4: non-owner explicit account_pool
 //   5: unresolved external shared_with target policy override
 //   6: unresolved external shared_with target default_pool
-//   7: owner default_pool
+//   7: owner default_pool (or auto-scoped provider:default_pool)
 //   8: any member default_pool
 // Ties within the same rank break lexicographically by (record.id, pool) so
 // results are completely independent of input row order.
@@ -305,7 +322,7 @@ priv fn component_canonical_pool(
         if ov != "" {
             rank = if is_owner { 1u64 } else { 2u64 }
             cand = ov
-        } else if r.account_pool != "" {
+        } else if r.account_pool != "" && !is_auto_scoped_default_pool(r) {
             rank = if is_owner { 3u64 } else { 4u64 }
             cand = r.account_pool.clone()
         } else if !is_owner && find_shared_target(records, idx).is_none() {
@@ -317,6 +334,9 @@ priv fn component_canonical_pool(
                 rank = 6u64
                 cand = default_pool(r.shared_with, r.provider)
             }
+        } else if r.account_pool != "" {
+            rank = if is_owner { 7u64 } else { 8u64 }
+            cand = r.account_pool.clone()
         } else {
             let key = if r.provider_instance_id != "" { r.provider_instance_id.clone() } else { r.id.clone() }
             rank = if is_owner { 7u64 } else { 8u64 }
@@ -418,7 +438,8 @@ pub fn build_pool_identity_map(
     let pool_provs: Map<str, str> = Map.new<str, str>()
     for members in comps {
         let (resolved, is_exp, cprov) = component_canonical_pool(records, members, policy)
-        record_bare_provider_seen(mut pool_provs, mut out.ambiguous_pools, resolved, cprov)
+        let bare = if !is_exp { strip_provider_prefix(resolved, cprov) } else { resolved.clone() }
+        record_bare_provider_seen(mut pool_provs, mut out.ambiguous_pools, bare, cprov)
         comp_pools.push(resolved)
         comp_explicit.push(is_exp)
         comp_provs.push(cprov)
@@ -429,7 +450,7 @@ pub fn build_pool_identity_map(
             let eprov = normalize_provider_str(e.provider, e.model)
             let mapped = pool_override(policy, e.provider_instance_id, "")
             let pool = if mapped != "" { mapped } else if e.account_pool != "" { e.account_pool.clone() } else { default_pool(e.provider_instance_id, eprov) }
-            record_bare_provider_seen(mut pool_provs, mut out.ambiguous_pools, pool, eprov)
+            record_bare_provider_seen(mut pool_provs, mut out.ambiguous_pools, strip_provider_prefix(pool, eprov), eprov)
         }
     }
 
@@ -438,8 +459,16 @@ pub fn build_pool_identity_map(
         let resolved = comp_pools[ci_out].clone()
         let is_exp = comp_explicit[ci_out]
         let cprov = comp_provs[ci_out]
-        if resolved != "" && !is_exp && cprov != "" && out.ambiguous_pools.contains(resolved) {
-            resolved = provider_scoped_key(cprov, resolved)
+        let bare = strip_provider_prefix(resolved, cprov)
+        let needs_scope = resolved != ""
+            && !is_exp
+            && cprov != ""
+            && !resolved.starts_with("${cprov}:")
+            && (out.ambiguous_pools.contains(bare)
+                || out.ambiguous_instances.contains(bare)
+                || out.ambiguous_launchers.contains(bare))
+        if needs_scope {
+            resolved = provider_scoped_key(cprov, bare)
         }
         if resolved != "" {
             for idx in comps[ci_out] {
@@ -625,11 +654,19 @@ pub fn compute_pool_risk(
 }
 
 priv fn grouped_quota(move rep: QuotaReport) -> QuotaReport {
+    grouped_quota_for_instances(move rep, Vec.new<InstanceConfig>(), .None)
+}
+
+pub fn grouped_quota_for_instances(
+    move rep: QuotaReport,
+    instances: Vec<InstanceConfig>,
+    policy: Option<PolicyConfig>,
+) -> QuotaReport {
     let now_ns = parse_rfc3339_ns_bytes(rep.generated_at) ?? 0i64
     let pool_map = build_pool_identity_map(
-        Vec.new<InstanceConfig>(),
+        instances,
         .Some(QuotaSnapshot { entries: rep.entries.clone() }),
-        .None,
+        policy,
     )
     let by_pool = Map.new<str, u64>()
     let pool_caps = Vec.new<f64>()
@@ -638,7 +675,7 @@ priv fn grouped_quota(move rep: QuotaReport) -> QuotaReport {
     let pool_reading_ns = Vec.new<i64>()
     let pool_cooldown = Vec.new<bool>()
     for e in rep.entries {
-        let pool = effective_entry_pool(e, .None, pool_map)
+        let pool = effective_entry_pool(e, policy, pool_map)
         let expired = quota_entry_expired(e, now_ns)
         let eff_cooldown = !expired && e.cooldown_active
         let eff_rate_limited = !expired && e.rate_limited
@@ -780,6 +817,14 @@ pub fn quota_json(move rep: QuotaReport) -> str {
     std.json.encode(grouped_quota(move rep))
 }
 
+pub fn quota_json_for_instances(
+    move rep: QuotaReport,
+    instances: Vec<InstanceConfig>,
+    policy: Option<PolicyConfig>,
+) -> str {
+    std.json.encode(grouped_quota_for_instances(move rep, instances, policy))
+}
+
 priv fn fmt_eta_short(eta: Option<f64>) -> str {
     let .Some(m) = eta else { return "-" }
     if m <= 0.0 { return "0m" }
@@ -791,7 +836,15 @@ priv fn fmt_eta_short(eta: Option<f64>) -> str {
 }
 
 priv fn compact_quota(move rep: QuotaReport) -> str {
-    let report = grouped_quota(move rep)
+    compact_quota_for_instances(move rep, Vec.new<InstanceConfig>(), .None)
+}
+
+pub fn compact_quota_for_instances(
+    move rep: QuotaReport,
+    instances: Vec<InstanceConfig>,
+    policy: Option<PolicyConfig>,
+) -> str {
+    let report = grouped_quota_for_instances(move rep, instances, policy)
     let green = 0u64
     let amber = 0u64
     let red = 0u64
@@ -848,10 +901,40 @@ priv fn compact_quota(move rep: QuotaReport) -> str {
     out
 }
 
+priv fn default_provider_quota_model(provider: str, idx: SupersessionIndex) -> str {
+    let family = match parse_provider(provider) {
+        Provider.Claude | Provider.FactoryDroid => "claude-opus",
+        Provider.Codex => "gpt-astra",
+        Provider.Antigravity => "gemini-neon",
+        Provider.Muse => "muse-ember",
+        Provider.Unknown => return "",
+    }
+    latest_in_family(idx, family)
+}
+
 // A merged host or provider window may introduce a newer family version after
 // the local transcript scan. Keep the final rows, totals and reasons in sync.
 pub fn apply_report_usage(mut report: QuotaReport, usage: UsageSnapshot, policy: Option<PolicyConfig>, include_excluded: bool)
     needs { std.sys.Clock } {
+    apply_report_usage_for_instances(mut report, Vec.new<InstanceConfig>(), usage, policy, include_excluded)
+}
+
+pub fn apply_report_usage_for_instances(
+    mut report: QuotaReport,
+    instances: Vec<InstanceConfig>,
+    usage: UsageSnapshot,
+    policy: Option<PolicyConfig>,
+    include_excluded: bool,
+) needs { std.sys.Clock } {
+    let now_ns = std.time.wall_ns()
+    let had_activity = Set.new<str>()
+    for row in report.entries {
+        let rprov = normalize_provider_str(row.provider, row.model)
+        if row.instance_id != "" {
+            let _ = had_activity.insert("${rprov}:${row.instance_id}")
+        }
+    }
+
     let names = usage_models(usage)
     for row in report.entries { names.push(row.model.clone()) }
     for name in report.superseded_filtered { names.push(name.clone()) }
@@ -865,7 +948,104 @@ pub fn apply_report_usage(mut report: QuotaReport, usage: UsageSnapshot, policy:
     report.entries = visible
     report.superseded_filtered.sort_by(|a: str, b: str| -> std.Ordering { std.bytes.cmp(a, b) })
     report.filter_reasons = filter_explanations(idx, report.superseded_filtered, policy)
-    overlay_usage(usage, policy, std.time.wall_ns(), mut report.entries)
+
+    let pool_map = build_pool_identity_map(
+        instances,
+        .Some(QuotaSnapshot { entries: report.entries.clone() }),
+        policy,
+    )
+
+    // Ensure configured instances with 0 local transcripts but active usage readings
+    // still appear in `broute quota` with their provider-qualified canonical pool.
+    if usage.schema == 1u64 && !instances.is_empty() {
+        let synth_seen = Set.new<str>()
+        for inst in instances {
+            if !inst.enabled || inst.id == "" { continue }
+            let prov = normalize_provider_str(inst.provider, "")
+            if prov == "" { continue }
+            let ikey = "${prov}:${inst.id}"
+            if had_activity.contains(ikey) || !synth_seen.insert(ikey) { continue }
+            let key = if inst.provider_instance_id != "" { inst.provider_instance_id.clone() } else { inst.id.clone() }
+            let mapped = explicit_instance_pool(inst, policy, pool_map)
+            let .Some(uidx) = usage_index(usage, key, prov, mapped) else { continue }
+            let ua = usage.accounts[uidx]
+            let has_account_window = false
+            let synth_models = Vec.new<str>()
+            if ua.status == "ok" {
+                for w in ua.windows {
+                    if usage_window_expired(w, now_ns) || w.used_percent.is_none() { continue }
+                    if w.kind == "session" || w.kind == "week" {
+                        has_account_window = true
+                    } else if w.kind == "model" {
+                        if w.model is .Some(wm) {
+                            let resolved_m = resolve_model(idx, wm)
+                            let candidate_m = if resolved_m != "" { resolved_m } else { wm.clone() }
+                            if candidate_m != "" && !is_model_superseded(idx, candidate_m) && !synth_models.contains(candidate_m) {
+                                synth_models.push(candidate_m)
+                            }
+                        }
+                    }
+                }
+            }
+            if has_account_window || (ua.status != "ok" && synth_models.is_empty()) {
+                let def_m = default_provider_quota_model(prov, idx)
+                if def_m != "" && !is_model_superseded(idx, def_m) && !synth_models.contains(def_m) {
+                    synth_models.push(def_m)
+                }
+            }
+            if synth_models.is_empty() { continue }
+            let pool = resolve_instance_pool(inst, policy, pool_map)
+            let hosts_vec: Vec<str> = if report.host != "" { [report.host.clone()] } else { Vec.new<str>() }
+            for m in synth_models {
+                report.entries.push(QuotaEntry {
+                    instance_id: inst.id.clone(),
+                    provider_instance_id: inst.provider_instance_id.clone(),
+                    account_pool: pool.clone(),
+                    model: m.clone(),
+                    provider: prov.clone(),
+                    host: report.host.clone(),
+                    hosts: hosts_vec.clone(),
+                    role_tags: inst.role_tags.clone(),
+                    quota_source: "unknown",
+                    headroom_pct: 100.0,
+                    account_headroom_pct: 100.0,
+                })
+            }
+        }
+    }
+
+    if instances.is_empty() {
+        overlay_usage(usage, policy, now_ns, mut report.entries)
+    } else {
+        overlay_usage_for_instances(usage, instances, policy, now_ns, mut report.entries)
+    }
+
+    if !instances.is_empty() {
+        let final_pool_map = build_pool_identity_map(
+            instances,
+            .Some(QuotaSnapshot { entries: report.entries.clone() }),
+            policy,
+        )
+        let ei = 0u64
+        while ei < report.entries.len() {
+            if report.entries[ei].instance_id != "" || report.entries[ei].provider_instance_id != "" {
+                report.entries[ei].account_pool = effective_entry_pool(report.entries[ei], policy, final_pool_map)
+            }
+            ei = ei + 1u64
+        }
+        report.entries.sort_by(|a: QuotaEntry, b: QuotaEntry| -> std.Ordering {
+            if a.cooldown_active && !b.cooldown_active { return std.Ordering.Less }
+            if !a.cooldown_active && b.cooldown_active { return std.Ordering.Greater }
+            if a.headroom_pct < b.headroom_pct { return std.Ordering.Less }
+            if a.headroom_pct > b.headroom_pct { return std.Ordering.Greater }
+            let ic = std.bytes.cmp(a.instance_id, b.instance_id)
+            if !(ic is std.Ordering.Equal) { return ic }
+            let pc = std.bytes.cmp(a.provider, b.provider)
+            if !(pc is std.Ordering.Equal) { return pc }
+            std.bytes.cmp(a.model, b.model)
+        })
+    }
+
     filter_quota_models(mut report, if include_excluded { [] } else { exclusion_patterns(policy) })
 }
 

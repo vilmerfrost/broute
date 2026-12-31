@@ -244,50 +244,58 @@ priv fn candidate_provider_id(instances: Vec<InstanceConfig>, quota: Option<Quot
     inst_id.clone()
 }
 
-priv fn pool_known_headroom(
+priv fn effective_candidate_headroom(
+    c: PickCandidate,
     candidates: Vec<PickCandidate>,
     quota: Option<QuotaSnapshot>,
     policy: Option<PolicyConfig>,
     pool_map: PoolIdentityMap,
     now_ns: i64,
-) -> Map<str, f64> {
-    let mins = Map.new<str, f64>()
-    for c in candidates {
-        if c.quota_headroom_pct is .Some(h) {
-            let pk = effective_pool_key(c)
-            let clamped = round2(std.num.clamp(h, 0.0, 100.0))
-            if mins.lookup(pk) is .Some(cur) {
-                if clamped < cur { mins.insert(pk, clamped) }
-            } else {
-                mins.insert(pk, clamped)
-            }
+) -> Option<f64> {
+    let eff: Option<f64> = match c.quota_headroom_pct {
+        .Some(h) => .Some(round2(std.num.clamp(h, 0.0, 100.0))),
+        .None => .None,
+    }
+    let pk = effective_pool_key(c)
+    let target_base = base_model_name(c.model)
+
+    for other in candidates {
+        let .Some(oh) = other.quota_headroom_pct else { continue }
+        if effective_pool_key(other) != pk { continue }
+        let clamped = round2(std.num.clamp(oh, 0.0, 100.0))
+        let same_model = base_model_name(other.model) == target_base
+        // Per-model 0% exhaustion without an explicit pool-wide cooldown must not
+        // drag down healthy sibling models on the same pool.
+        let per_model_exhausted = !same_model
+            && clamped <= 0.0
+            && !other.cooldown_active
+            && other.quota_source == "snapshot"
+        if per_model_exhausted { continue }
+        eff = match eff {
+            .Some(cur) => .Some(std.num.min(cur, clamped)),
+            .None => .Some(clamped),
         }
     }
+
     if quota is .Some(snap) {
         for e in snap.entries {
             if quota_entry_expired(e, now_ns) { continue }
             let st = quota_status(e.quota_source, e.headroom_pct, e.cooldown_active)
             if st == "unknown" { continue }
+            let epk = effective_entry_pool(e, policy, pool_map)
+            if epk == "" || epk != pk { continue }
             let h = round2(std.num.clamp(e.headroom_pct, 0.0, 100.0))
-            let pk = effective_entry_pool(e, policy, pool_map)
-            if pk == "" { continue }
-            if mins.lookup(pk) is .Some(cur) {
-                if h < cur { mins.insert(pk, h) }
-            } else {
-                mins.insert(pk, h)
+            let same_model = base_model_name(e.model) == target_base
+            let per_model_exhausted = !same_model
+                && h <= 0.0
+                && !e.cooldown_active
+                && !e.rate_limited
+                && e.quota_source == "snapshot"
+            if per_model_exhausted { continue }
+            eff = match eff {
+                .Some(cur) => .Some(std.num.min(cur, h)),
+                .None => .Some(h),
             }
-        }
-    }
-    mins
-}
-
-priv fn effective_pool_headroom(c: PickCandidate, pool_mins: Map<str, f64>) -> Option<f64> {
-    let eff = c.quota_headroom_pct
-    let pk = effective_pool_key(c)
-    if pool_mins.lookup(pk) is .Some(pm) {
-        eff = match eff {
-            .Some(h) => .Some(std.num.min(h, pm)),
-            .None => .Some(pm),
         }
     }
     eff
@@ -295,13 +303,13 @@ priv fn effective_pool_headroom(c: PickCandidate, pool_mins: Map<str, f64>) -> O
 
 priv fn candidate_pool_metrics(
     c: PickCandidate,
-    pool_mins: Map<str, f64>,
+    candidates: Vec<PickCandidate>,
     quota: Option<QuotaSnapshot>,
     policy: Option<PolicyConfig>,
     pool_map: PoolIdentityMap,
     now_ns: i64,
 ) -> EffectivePoolHealth {
-    let eff_h = effective_pool_headroom(c, pool_mins)
+    let eff_h = effective_candidate_headroom(c, candidates, quota, policy, pool_map, now_ns)
     let (burn, tok5, entry_cap5, pool_cooldown, pool_429) = candidate_pool_signals(quota, policy, pool_map, c, now_ns)
     let cap5 = if entry_cap5 > 0.0 { entry_cap5 } else { model_soft_caps(c.model).0 }
     let eff_cooldown = c.cooldown_active || pool_cooldown
@@ -390,7 +398,6 @@ priv fn pick_wave_slot(
         eligible
     }
 
-    let pool_mins = pool_known_headroom(candidates, quota, policy, pool_map, now_ns)
     let best_idx = 0u64
     let best_health = EffectivePoolHealth {}
     let best_critical = true
@@ -402,7 +409,7 @@ priv fn pick_wave_slot(
         let c = pool_set[i]
         let pk = effective_pool_key(c)
         let load = pool_loads.lookup(pk) ?? 0u64
-        let health = candidate_pool_metrics(c, pool_mins, quota, policy, pool_map, now_ns)
+        let health = candidate_pool_metrics(c, candidates, quota, policy, pool_map, now_ns)
         let critical = pool_is_critical(health.headroom_pct, load, health.risk)
         let val = wave_candidate_score(c, health.headroom_pct, load, health.burn_tokens_per_min, health.risk)
         let hr = health.headroom_pct ?? 50.0
