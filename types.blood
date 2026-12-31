@@ -403,6 +403,8 @@ pub struct PickResult {
     pub reason: str,
     pub latency_us: u64,
     pub superseded_filtered: Vec<str> = Vec.new<str>(),
+    @std.Json(omit_empty)
+    pub warnings: Vec<str> = Vec.new<str>(),
     pub candidates: Vec<PickCandidate> = Vec.new<PickCandidate>(),
 }
 

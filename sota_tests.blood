@@ -808,3 +808,251 @@ test "qa_recheck_2_fresh_merged_quota_unknown_model_emits_warn_not_stale" {
         assert !rt_compact.contains("stale")
     }
 }
+
+// --- Stress-polish 9.5+/10 regression tests (Fixes 1-4) ---
+
+test "polish_1_readonly_write_protected_t3_wal_db_in_doctor_and_ingest" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("broute-ro-wal")?
+        defer tmp.close()?
+        let dir = tmp.join("locked_t3")?
+        std.sys.Fs.make_dir_all(dir)?
+        let db_path = std.path.join(dir, "statev2.sqlite")
+        let wal_path = "${db_path}-wal"
+        let shm_path = "${db_path}-shm"
+
+        let ro_dir = tmp.join("ro_dir")?
+        std.sys.Fs.make_dir_all(ro_dir)?
+        let ro_db = std.path.join(ro_dir, "statev2.sqlite")
+        let ro_wal = "${ro_db}-wal"
+        let ro_shm = "${ro_db}-shm"
+        let main_bytes = Vec.new<u8>()
+        let wal_bytes = Vec.new<u8>()
+
+        // Keep an active sqlite3 WAL writer open so -wal and -shm exist with uncheckpointed rows
+        // while we snapshot the raw DB + WAL + SHM into a separate write-protected 0555/0444 directory.
+        {
+            let seed = std.sys.command("sqlite3")
+            seed.args = ["-batch", "-bail", "-init", "/dev/null", db_path.clone()]
+            let writer = std.sys.spawn_io(seed, std.sys.SpawnOptions {
+                stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true,
+            })?
+            defer { let _ = std.sys.IoChild.close(move writer)? }
+            writer.write_all(r#"PRAGMA journal_mode=WAL;
+PRAGMA wal_autocheckpoint=0;
+CREATE TABLE projection_projects(project_id,workspace_root);
+CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id);
+CREATE TABLE orchestration_v2_projection_runs(thread_id,status,requested_at,completed_at,payload_json);
+CREATE TABLE orchestration_v2_projection_subagents(child_thread_id,origin);
+INSERT INTO orchestration_v2_projection_runs VALUES
+('t1','completed','2026-12-30T10:00:00Z','2026-12-30T10:01:00Z','{"model":"gpt-6.3-astra","effort":"high"}'),
+('t1','completed','2026-12-30T10:02:00Z','2026-12-30T10:03:00Z','{"model":"claude-opus-5-6","effort":"high"}');
+SELECT 'seeded';
+"#)?
+            let reply = std.bytes.Bytes.new()
+            while !bytes_to_str(reply).contains("seeded") {
+                assert writer.read_stdout_within(mut reply, 5000000000)? > 0
+            }
+            main_bytes = std.sys.Fs.read(db_path)?
+            wal_bytes = std.sys.Fs.read(wal_path)?
+            assert wal_bytes.len() > 32u64
+            std.sys.Fs.write(ro_db, main_bytes)?
+            std.sys.Fs.write(ro_wal, wal_bytes)?
+            if std.sys.Fs.exists(shm_path)? {
+                std.sys.Fs.write(ro_shm, std.sys.Fs.read(shm_path)?)?
+            }
+        }
+
+        // Lock down permissions: 0444 files inside a 0555 directory.
+        let lock_cmd = std.sys.command("chmod")
+        lock_cmd.args = ["0444", ro_db.clone(), ro_wal.clone()]
+        if std.sys.Fs.exists(ro_shm)? { lock_cmd.args.push(ro_shm.clone()) }
+        let _ = std.sys.Process.run(lock_cmd)?
+        let lock_dir = std.sys.command("chmod")
+        lock_dir.args = ["0555", ro_dir.clone()]
+        let _ = std.sys.Process.run(lock_dir)?
+        defer {
+            let udir = std.sys.command("chmod")
+            udir.args = ["0755", ro_dir.clone()]
+            let _: Option<std.sys.Output> = try std.sys.Process.run(udir)
+            let ufiles = std.sys.command("chmod")
+            ufiles.args = ["0644", ro_db.clone(), ro_wal.clone()]
+            if (std.sys.Fs.exists(ro_shm) ?? false) { ufiles.args.push(ro_shm.clone()) }
+            let _: Option<std.sys.Output> = try std.sys.Process.run(ufiles)
+        }
+
+        // 1. doctor must succeed with [OK] and report both WAL-committed rows without mutating bytes.
+        let doc = run_doctor(DoctorOptions {
+            t3_db_path: ro_db.clone(),
+            usage_path: tmp.join("no-usage.json")?,
+            matrix_path: tmp.join("no-matrix.json")?,
+            alerts_dir: tmp.join("no-alerts")?,
+            has_explicit_sources: true,
+        })
+        let t3_ok = for c in doc.checks {
+            if c.name == "t3_db" { break c.status == "ok" && c.summary.contains("2 run rows") }
+        } else { false }
+        assert t3_ok
+        assert format_doctor_report(doc).contains("[OK]")
+
+        // 2. t3_ingest must also read both WAL-committed rows cleanly under 0555/0444.
+        let m = SkillMatrix {}
+        ingest_t3(mut m, ro_db, std.time.wall_ns(), QualityPolicy {})?
+        assert m.t3_runs == 2u64
+
+        // 3. Zero byte mutations on DB & WAL.
+        assert std.sys.Fs.read(ro_db)? == main_bytes
+        assert std.sys.Fs.read(ro_wal)? == wal_bytes
+    }
+}
+
+test "polish_2_explain_preserves_task_flag_and_reproduces_winner" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        let task = "debug complex multi-file Python race condition"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", task.clone(), "--explain", "--json"]) == 0u8
+        let exp = std.json.decode<PickExplainPayload>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert exp.bucket == "multi_file_impl"
+        assert exp.role == "debug"
+        assert exp.language == "python"
+        assert exp.model == "claude-opus-5-6"
+
+        let expected_task_arg = "--task 'debug complex multi-file Python race condition'"
+        let found_pick_fu = false
+        for cmd in exp.follow_ups {
+            if cmd.starts_with("broute pick ") {
+                assert cmd.contains(expected_task_arg)
+                assert cmd.contains("--role debug")
+                assert cmd.contains("--lang python")
+                assert cmd.contains("--candidates --json")
+                found_pick_fu = true
+            }
+        }
+        assert found_pick_fu
+
+        // Re-running with the preserved --task, --role, --lang reproduces the EXACT same bucket & winner!
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", task, "--role", exp.role, "--lang", exp.language, "--candidates", "--json"]) == 0u8
+        let rerun = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert rerun.bucket == exp.bucket
+        assert rerun.model == exp.model
+    }
+}
+
+test "polish_3_default_plan_inherits_cached_burn_rate_and_avoids_red_pool" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        let now_ns = std.time.wall_ns()
+        let now_s = format_ns_rfc3339(now_ns)
+        let recent_s = format_ns_rfc3339(now_ns - 60000000000i64) // 1 min ago
+        std.sys.Env.Test.set("HOME", "/plan_burn_home")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/plan_burn_home/cache")
+
+        // Pool 1 (codex-hot): 30% headroom + heavy recent burn (~200k tok/min) -> ETA ~11m -> RED!
+        // With 70% used and 14,000,000 tokens in 5h, remaining = (14M/70)*30 = 6,000,000 tokens.
+        // At 15,000,000 recent tokens over 30m window -> 500,000 tok/m -> ETA = 12.0m (RED <= 30m)!
+        let hot_line = "{\"timestamp\":\"${recent_s}\",\"type\":\"token_usage_record\",\"payload\":{\"model\":\"gpt-6.3-astra\",\"usage\":{\"input_tokens\":14000000,\"cached_input_tokens\":0,\"output_tokens\":1000000}}}\n"
+        write_fixture("/plan_burn_home/codex_hot/rollout.jsonl", hot_line)?
+        // Pool 2 (codex-cool): 80% headroom + 0 recent burn -> GREEN!
+        write_fixture("/plan_burn_home/codex_cool/empty.jsonl", "")?
+        write_fixture(
+            "/plan_burn_home/usage.json",
+            "{\"schema\":1,\"collected_at\":\"${now_s}\",\"accounts\":[{\"id\":\"codex-hot\",\"provider\":\"codex\",\"status\":\"ok\",\"windows\":[{\"kind\":\"session\",\"used_percent\":70}]},{\"id\":\"codex-cool\",\"provider\":\"codex\",\"status\":\"ok\",\"windows\":[{\"kind\":\"session\",\"used_percent\":20}]}]}",
+        )?
+
+        let inst_args = [
+            "--instance", "codex-hot:codex:/plan_burn_home/codex_hot",
+            "--instance", "codex-cool:codex:/plan_burn_home/codex_cool",
+            "--usage-snapshot", "/plan_burn_home/usage.json",
+        ]
+
+        // 1. Run `broute quota --json` to confirm red risk and populate cache.
+        std.sys.Stdio.Capture.clear_stdout()
+        let q_args: Vec<str> = ["quota", "--json"]
+        for a in inst_args { q_args.push(a.clone()) }
+        assert dispatch_cli(q_args) == 0u8
+        let q_rep = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        let q_hot_red = false
+        for acct in q_rep.accounts {
+            if acct.shared_pool == "codex-hot" {
+                assert acct.risk == "red"
+                assert acct.burn_tokens_per_min > 100000.0
+                assert acct.eta_minutes is .Some(em) && em > 0.0 && em <= 30.0
+                q_hot_red = true
+            }
+        }
+        assert q_hot_red
+
+        // 2. Default `broute plan` (NO --live-quota!) on ONLY codex-hot must report the SAME red risk, burn & ETA!
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli([
+            "plan", "--tasks", "fix a.py",
+            "--instance", "codex-hot:codex:/plan_burn_home/codex_hot",
+            "--usage-snapshot", "/plan_burn_home/usage.json",
+            "--json",
+        ]) == 0u8
+        let p_hot = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert p_hot.pools.len() == 1u64
+        assert p_hot.pools[0u64].shared_pool == "codex-hot"
+        assert p_hot.pools[0u64].risk == "red"
+        assert p_hot.pools[0u64].burn_tokens_per_min > 100000.0
+        assert p_hot.pools[0u64].eta_minutes is .Some(pem) && pem > 0.0 && pem <= 30.0
+        assert p_hot.assignments[0u64].builder.risk == "red"
+
+        // 3. Default `broute plan` with both codex-hot (red) and codex-cool (green) avoids the burning red pool!
+        std.sys.Stdio.Capture.clear_stdout()
+        let p_args: Vec<str> = ["plan", "--tasks", "fix a.py|fix b.py|fix c.py", "--json"]
+        for a in inst_args { p_args.push(a.clone()) }
+        assert dispatch_cli(p_args) == 0u8
+        let p_both = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        for a in p_both.assignments {
+            assert a.builder.shared_pool == "codex-cool"
+        }
+    }
+}
+
+test "polish_4_warn_loudly_on_unknown_cross_audit_model" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        // 1. Unknown typo model via --cross-audit-of emits warning in JSON warnings[] AND on stderr.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch_cli(["pick", "--task", "review auth", "--cross-audit-of", "unknown-typo-model", "--json"]) == 0u8
+        let out_json = std.sys.Stdio.Capture.stdout_text()?
+        let err_txt = std.sys.Stdio.Capture.stderr_text()?
+        assert out_json.contains("\"warnings\"")
+        assert out_json.contains("unknown --cross-audit-of model 'unknown-typo-model'")
+        assert err_txt.contains("WARN: unknown --cross-audit-of model 'unknown-typo-model' — could not verify cross-family exclusion")
+
+        // 2. Same for --qa-for + --explain --json.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch_cli(["pick", "--task", "review auth", "--qa-for", "gbt-6.3-typo", "--explain", "--json"]) == 0u8
+        let exp = std.json.decode<PickExplainPayload>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert exp.warnings.len() == 1u64
+        assert exp.warnings[0u64].contains("gbt-6.3-typo")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("WARN: unknown --cross-audit-of model 'gbt-6.3-typo'")
+
+        // 3. MCP broute_pick also surfaces warnings[] on unknown cross_audit_of.
+        let cfg = McpConfig {
+            stats_path: "", alerts_dir: "", policy_path: "",
+            instances: [
+                InstanceConfig { id: "claude-1", provider: "claude", dir: "/c1" },
+                InstanceConfig { id: "codex-1", provider: "codex", dir: "/x1" },
+            ],
+        }
+        let mcp_req = r#"{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"review auth","cross_audit_of":"unknown-typo-model"}}}"#
+        let mcp_txt = extract_mcp_tool_text(handle_mcp_request(cfg, .None, .None, mcp_req) ?? "")?
+        let mcp_res = std.json.decode<McpPickPayload>(mcp_txt)?
+        assert mcp_res.warnings.len() == 1u64
+        assert mcp_res.warnings[0u64].contains("unknown-typo-model")
+
+        // 4. Valid known model IDs & family aliases emit ZERO warnings.
+        for valid in ["claude-opus-5-6", "gpt-6.3-astra", "gemini-4-neon", "claude", "claude-opus:latest"] {
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert dispatch_cli(["pick", "--task", "review auth", "--cross-audit-of", valid.clone(), "--explain", "--json"]) == 0u8
+            let ok_exp = std.json.decode<PickExplainPayload>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert ok_exp.warnings.is_empty()
+            assert !std.sys.Stdio.Capture.stderr_text()?.contains("WARN:")
+        }
+    }
+}

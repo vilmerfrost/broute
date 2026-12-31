@@ -107,7 +107,7 @@ priv fn add_projection(mut m: SkillMatrix, mut index: Map<str, u64>, threads: T3
 priv fn t3_snapshot(mut m: SkillMatrix, path: str, now: i64, q: QualityPolicy,
     prior: Option<SkillMatrix>, hash: u64) needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
     let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
-    let db = bsqlite.Database.open(path)?
+    let db = t3_open_readonly(path)?
     defer bsqlite.Database.close(move db)
     db.set_busy_timeout(std.time.Duration { ns: 250000000 })
     let _ = db.exec("BEGIN")?

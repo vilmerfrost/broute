@@ -380,6 +380,10 @@ pub fn route_fleet(
     }
     for model in usage_models(request.usage) { all_known.push(model.clone()) }
     let sup_idx = build_supersession_index(policy, all_known)
+    let warnings = Vec.new<str>()
+    if request.cross_audit_of != "" && !is_known_cross_audit_model(request.cross_audit_of, sup_idx) {
+        warnings.push("unknown --cross-audit-of model '${request.cross_audit_of}' — could not verify cross-family exclusion")
+    }
     let raw_qualified = route_models(bucket, role, protected_review, policy, sup_idx)
     for m in raw_qualified { all_known.push(m.clone()) }
     for m in default_latest_catalog() {
@@ -586,6 +590,7 @@ pub fn route_fleet(
         reason: reason,
         latency_us: latency_us,
         superseded_filtered: superseded_filtered,
+        warnings: warnings,
         candidates: candidates,
     }
 }
@@ -619,10 +624,14 @@ pub fn load_mapped_quota(path: str, policy: Option<PolicyConfig>) -> QuotaSnapsh
 }
 
 pub fn format_pick_result(res: PickResult) -> str {
-    pick_text(res, false)
+    pick_text_with_task(res, false, "")
 }
 
 priv fn pick_text(res: PickResult, verbose: bool) -> str {
+    pick_text_with_task(res, verbose, "")
+}
+
+priv fn pick_text_with_task(res: PickResult, verbose: bool, task: str) -> str {
     let out = std.bytes.Bytes.with_capacity(512u64)
     if res.disabled {
         out.push_str("broute pick: disabled (BROUTE_OFF=1) [")
@@ -674,7 +683,7 @@ priv fn pick_text(res: PickResult, verbose: bool) -> str {
     out.push_str("reason: ")
     out.push_str(res.reason)
     out.push_byte(10u8)
-    let fups = build_pick_follow_ups(res, "")
+    let fups = build_pick_follow_ups(res, task)
     if !fups.is_empty() {
         out.push_str("Explore deeper:\n")
         for cmd in fups {

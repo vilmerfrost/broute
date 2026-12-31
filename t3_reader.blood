@@ -1,5 +1,91 @@
 namespace broute
 
+priv fn t3_stat_sig(path: str) -> Option<(u64, u64, u64, i64)> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        .Some((st.dev, st.inode, st.len, st.modified.ns))
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn t3_write_be32(mut img: Vec<u8>, off: u64, v: u32) {
+    img[off] = ((v >> 24u32) & 0xffu32).to_u8()
+    img[off + 1u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    img[off + 2u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    img[off + 3u64] = (v & 0xffu32).to_u8()
+}
+
+// Read-only in-memory snapshot fallback when the DB, -shm, or parent directory
+// is write-protected (e.g. chmod 0555 dir / 0444 files / read-only mount).
+// Performs zero filesystem writes and zero mutations on DB, -wal, or -shm.
+priv fn t3_open_readonly_snapshot(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let wal_path = "${path}-wal"
+    let pre_main = t3_stat_sig(path)
+    let pre_wal = t3_stat_sig(wal_path)
+    let img = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail bsqlite.Error.Io }
+    let hdr = bsqlite.internal.parse_header(img)?
+    let ps = hdr.page_size
+
+    if pre_wal.is_some() {
+        let wal_bytes = try { std.sys.Fs.read(wal_path)? } catch { std.sys.IoError { .. } => fail bsqlite.Error.Io }
+        if wal_bytes.len() >= 32u64 {
+            let frames = std.SecureMap.with_key<u32, u64>(std.crypto.SipKey.from_bytes([0u8; 16]))
+            let info = bsqlite.WalInfo { page_size: 0u64, frames: 0u64, last_db_size: 0u64, valid: false }
+            let built: Result<bool, bsqlite.Error> = try {
+                bsqlite.internal.build_index(wal_bytes, ps, mut frames, mut info)?
+            }
+            let has_wal = match built {
+                .Ok(v) => v,
+                .Err(e) => {
+                    // Match SQLite walIndexRecover: torn/zeroed unpinned WAL header means empty log.
+                    if e is bsqlite.Error.InvalidHeader || e is bsqlite.Error.Corrupt || e is bsqlite.Error.Truncated {
+                        false
+                    } else { fail e }
+                }
+            }
+            if has_wal && info.last_db_size > 0u64 {
+                let target_pages = info.last_db_size
+                let target_len = target_pages * ps
+                if img.len() < target_len { img.resize_u8(target_len, 0u8) }
+                while img.len() > target_len { let _ = img.pop() ?? 0u8 }
+                let stride = 24u64 + ps
+                frames.for_each(|page_no: u32, frame_idx: u64| {
+                    if page_no >= 1u32 && page_no.to_u64() <= target_pages && frame_idx >= 1u64 {
+                        let src_off = 32u64 + (frame_idx - 1u64) * stride + 24u64
+                        let dst_off = (page_no.to_u64() - 1u64) * ps
+                        if src_off + ps <= wal_bytes.len() && dst_off + ps <= img.len() {
+                            for k in 0u64..ps {
+                                img[dst_off + k] = wal_bytes[src_off + k]
+                            }
+                        }
+                    }
+                })
+                if img.len() >= 100u64 {
+                    t3_write_be32(mut img, 28u64, target_pages.to_u32())
+                    for k in 0u64..4u64 { img[92u64 + k] = img[24u64 + k] }
+                }
+            }
+        }
+    }
+
+    // Re-check file metadata so a concurrent writer mid-commit retries cleanly as Busy.
+    let post_main = t3_stat_sig(path)
+    let post_wal = t3_stat_sig(wal_path)
+    if post_main != pre_main || post_wal != pre_wal { fail bsqlite.Error.Busy }
+
+    bsqlite.Database.open_memory(img, bsqlite.Access.Reader)?
+}
+
+pub fn t3_open_readonly(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let direct = try bsqlite.Database.open(path)
+    match move direct {
+        .Ok(db) => return move db,
+        .Err(e) => {
+            if !(e is bsqlite.Error.Busy || e is bsqlite.Error.Io) { fail e }
+            t3_open_readonly_snapshot(path)?
+        }
+    }
+}
+
 // Keep statements on their creating connection. Always finish, including on
 // step/decoding failures, before releasing the read transaction.
 @inline

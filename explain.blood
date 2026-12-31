@@ -53,6 +53,8 @@ pub struct PickExplainPayload {
     pub reasons: Vec<str> = Vec.new<str>(),
     pub runner_up_deltas: Vec<RunnerUpDelta> = Vec.new<RunnerUpDelta>(),
     pub superseded_filtered: Vec<str> = Vec.new<str>(),
+    @std.Json(omit_empty)
+    pub warnings: Vec<str> = Vec.new<str>(),
     pub follow_ups: Vec<str> = Vec.new<str>(),
     pub latency_us: u64 = 0u64,
     pub disabled: bool = false,
@@ -117,12 +119,12 @@ pub fn build_pick_follow_ups_with_audit(res: PickResult, task: str, cross_audit_
     let q_role = shell_quote_arg(role)
     out.push("broute matrix --lang ${q_lang} --role ${q_role} --compact")
     out.push("broute spin-check --hours 2")
-    let _ = task
+    let task_arg = if task.trim() != "" { " --task ${shell_quote_arg(task)}" } else { "" }
     let audit = extract_cross_audit_target(res, cross_audit_of)
     if audit != "" {
-        out.push("broute pick --role ${q_role} --lang ${q_lang} --cross-audit-of ${shell_quote_arg(audit)} --candidates --json")
+        out.push("broute pick${task_arg} --role ${q_role} --lang ${q_lang} --cross-audit-of ${shell_quote_arg(audit)} --candidates --json")
     } else {
-        out.push("broute pick --role ${q_role} --lang ${q_lang} --candidates --json")
+        out.push("broute pick${task_arg} --role ${q_role} --lang ${q_lang} --candidates --json")
     }
     out
 }
@@ -293,6 +295,7 @@ pub fn build_pick_explain(res: PickResult, task: str, cross_audit_of: str) -> Pi
         reasons: reasons,
         runner_up_deltas: deltas,
         superseded_filtered: res.superseded_filtered.clone(),
+        warnings: res.warnings.clone(),
         follow_ups: follow_ups,
         latency_us: res.latency_us,
         disabled: res.disabled,
@@ -329,6 +332,12 @@ pub fn format_pick_explain_text(exp: PickExplainPayload) -> str {
             let slot = if d.instance_id != "" { "${d.model} (${d.instance_id})" } else { d.model.clone() }
             let h = if d.headroom_pct is .Some(v) { "${fmt_fixed1(v)}%" } else { d.status.clone() }
             out.push_str("  - ${slot} [q=${fmt_fixed1(d.quality_score * 100.0)}%, ${h}]: ${d.why_not}\n")
+        }
+    }
+    if !exp.warnings.is_empty() {
+        out.push_str("WARNINGS:\n")
+        for w in exp.warnings {
+            out.push_str("  WARN: ${w}\n")
         }
     }
     if !exp.follow_ups.is_empty() {

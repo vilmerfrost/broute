@@ -52,6 +52,8 @@ pub struct McpPickPayload {
     pub bucket: str,
     pub fallbacks: Vec<str>,
     pub superseded_filtered: Vec<str> = Vec.new<str>(),
+    @std.Json(omit_empty)
+    pub warnings: Vec<str> = Vec.new<str>(),
     pub reason: str,
     @std.Json(omit_empty)
     pub why: str = "",
@@ -290,6 +292,7 @@ priv fn handle_tool_pick(
         bucket: picked.bucket,
         fallbacks: if compact && picked.fallbacks.len() > 2 { picked.fallbacks.slice(0, 2) } else { picked.fallbacks },
         superseded_filtered: picked.superseded_filtered,
+        warnings: picked.warnings,
         reason: eff_reason,
         why: exp_why,
         reasons: exp_reasons,
@@ -395,10 +398,8 @@ priv fn handle_tool_plan(
             std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } =>
                 return mcp_jsonrpc_err(id_raw, -32602i64, "Cannot load quota_json")
         }
-    } else if live_quota {
-        .Some(quota_snapshot_from_report(mcp_scan(cfg.instances, 5u64, 7u64, policy_opt)))
     } else {
-        cached_quota_for_policy(cfg.instances, default_quota_cache_path(), policy_opt)
+        plan_quota_snapshot(cfg.instances, policy_opt, default_quota_cache_path(), true, live_quota, local_hostname_label())
     }
     share_pool_quota(mut quota_opt, cfg.instances, policy_opt)
 

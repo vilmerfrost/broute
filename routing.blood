@@ -28,6 +28,26 @@ pub fn same_model_family_group(a: str, b: str) -> bool {
     fa.valid && fb.valid && fa.family == fb.family
 }
 
+// Validate whether a --cross-audit-of / --qa-for argument resolves to a known
+// model ID, provider/family alias, or policy/catalog family so typos cannot
+// silently disable cross-family QA exclusion.
+pub fn is_known_cross_audit_model(model: str, idx: SupersessionIndex) -> bool {
+    let trimmed = model.trim()
+    if trimmed == "" { return false }
+    if trimmed.ends_with(":latest") {
+        return resolve_model(idx, trimmed) != ""
+    }
+    let base = base_model_name(trimmed)
+    if base == "" { return false }
+    if !(model_provider(base) is Provider.Unknown) { return true }
+    if idx.pinned_models.contains(trimmed) || idx.pinned_models.contains(base) { return true }
+    if idx.allowed_models.contains(trimmed) || idx.allowed_models.contains(base) { return true }
+    if idx.superseded_by.contains(trimmed) || idx.superseded_by.contains(base) { return true }
+    if idx.latest.contains(base) { return true }
+    let fv = parse_model_family_version(base)
+    fv.valid && idx.latest.contains(fv.family)
+}
+
 // Keep file evidence separate from prompt words. A path component such as
 // python/ must never vote for the language of the file inside it.
 priv fn extension_language(ext: str) -> str {

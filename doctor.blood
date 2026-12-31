@@ -133,7 +133,7 @@ priv fn check_instances_health(opts: DoctorOptions) -> (DoctorCheck, Vec<Instanc
 }
 
 priv fn probe_t3_runs(path: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
+    let db = t3_open_readonly(path)?
     defer bsqlite.Database.close(move db)
     db.set_busy_timeout(std.time.Duration { ns: 250000000i64 })
     let _ = db.exec("BEGIN")?

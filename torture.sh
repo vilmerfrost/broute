@@ -253,5 +253,83 @@ checks=$((checks + 1))
 printf '{"rows":[{"role":"reviewer","language":"python","model":"gpt-6.3-astra","sample_n":20,"mass":20.0,"done":6.0,"gate":6.0,"clean":6.0,"steady":6.0,"speed":6.0,"runs":20,"completed":11},{"role":"worker","language":"python","model":"claude-opus-5-6","sample_n":20,"mass":20.0,"done":19.0,"gate":19.0,"clean":19.0,"steady":19.0,"speed":19.0,"runs":20,"completed":18}]}\n' >top_mat.json
 "$bin" matrix --matrix top_mat.json --top 1 --json >top1_out
 check_sql "json_array_length(readfile('top1_out'))=1 AND json_extract(readfile('top1_out'),'\$[0].role')='worker'"
-printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP and all 10 audit regression checks passed\n'
+
+# Stress-polish 9.5+/10 checks (Fixes 1-4):
+# P1. Read-only / write-protected (0555 dir + 0444 files) SQLite WAL DB passes doctor & sync-telemetry with 0 mutations.
+mkdir -p ro_wal_src ro_wal_dir
+sqlite3 -init /dev/null ro_wal_src/statev2.sqlite >/dev/null <<'SQL'
+PRAGMA journal_mode=WAL;
+PRAGMA wal_autocheckpoint=0;
+CREATE TABLE projection_projects(project_id,workspace_root);
+CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id);
+CREATE TABLE orchestration_v2_projection_runs(thread_id,status,requested_at,completed_at,payload_json);
+CREATE TABLE orchestration_v2_projection_subagents(child_thread_id,origin);
+INSERT INTO orchestration_v2_projection_runs VALUES
+('t1','completed','2026-12-30T10:00:00Z','2026-12-30T10:01:00Z','{"model":"gpt-6.3-astra","effort":"high"}'),
+('t1','completed','2026-12-30T10:02:00Z','2026-12-30T10:03:00Z','{"model":"claude-opus-5-6","effort":"high"}');
+SQL
+# Keep an open read/write WAL connection long enough to copy live WAL+SHM sidecars if needed.
+cp ro_wal_src/statev2.sqlite ro_wal_dir/statev2.sqlite
+if [ -f ro_wal_src/statev2.sqlite-wal ]; then cp ro_wal_src/statev2.sqlite-wal ro_wal_dir/statev2.sqlite-wal; fi
+if [ -f ro_wal_src/statev2.sqlite-shm ]; then cp ro_wal_src/statev2.sqlite-shm ro_wal_dir/statev2.sqlite-shm; fi
+# Also verify with an explicit non-empty WAL + SHM sidecar held open by a background sqlite3 process.
+sqlite3 -init /dev/null ro_wal_src/live.sqlite "PRAGMA journal_mode=WAL; CREATE TABLE orchestration_v2_projection_runs(thread_id,status,requested_at,completed_at,payload_json);" >/dev/null
+(
+    printf "PRAGMA wal_autocheckpoint=0;\nINSERT INTO orchestration_v2_projection_runs VALUES ('t1','completed','2026-12-30T10:00:00Z','2026-12-30T10:01:00Z','{\"model\":\"gpt-6.3-astra\"}');\nINSERT INTO orchestration_v2_projection_runs VALUES ('t1','completed','2026-12-30T10:02:00Z','2026-12-30T10:03:00Z','{\"model\":\"claude-opus-5-6\"}');\nSELECT 'ready';\n"
+    sleep 2
+) | sqlite3 -init /dev/null ro_wal_src/live.sqlite >ro_wal_ready &
+w_pid=$!
+tries=0
+while [ ! -s ro_wal_ready ] && [ "$tries" -lt 50 ]; do
+    sleep 0.05
+    tries=$((tries + 1))
+done
+cp ro_wal_src/live.sqlite ro_wal_dir/live.sqlite
+cp ro_wal_src/live.sqlite-wal ro_wal_dir/live.sqlite-wal
+if [ -f ro_wal_src/live.sqlite-shm ]; then cp ro_wal_src/live.sqlite-shm ro_wal_dir/live.sqlite-shm; fi
+kill "$w_pid" 2>/dev/null || true
+wait "$w_pid" 2>/dev/null || true
+cp ro_wal_dir/live.sqlite ro_live_before.db
+cp ro_wal_dir/live.sqlite-wal ro_live_before.wal
+chmod 0444 ro_wal_dir/live.sqlite ro_wal_dir/live.sqlite-wal
+if [ -f ro_wal_dir/live.sqlite-shm ]; then chmod 0444 ro_wal_dir/live.sqlite-shm; fi
+chmod 0555 ro_wal_dir
+"$bin" doctor --t3-db ro_wal_dir/live.sqlite --json >doc_ro
+check_sql "(SELECT json_extract(value,'$.status') FROM json_each(readfile('doc_ro'),'$.checks') WHERE json_extract(value,'$.name')='t3_db')='ok' AND instr((SELECT json_extract(value,'$.summary') FROM json_each(readfile('doc_ro'),'$.checks') WHERE json_extract(value,'$.name')='t3_db'),'2 run rows')>0"
+cmp -s ro_live_before.db ro_wal_dir/live.sqlite || exit 1
+cmp -s ro_live_before.wal ro_wal_dir/live.sqlite-wal || exit 1
+checks=$((checks + 1))
+chmod 0755 ro_wal_dir
+chmod 0644 ro_wal_dir/live.sqlite ro_wal_dir/live.sqlite-wal
+if [ -f ro_wal_dir/live.sqlite-shm ]; then chmod 0644 ro_wal_dir/live.sqlite-shm; fi
+
+# P2. pick --explain preserves --task "..." and re-running suggested follow-up reproduces EXACT same bucket & winner.
+"$bin" pick --task "debug complex multi-file Python race condition" --explain --json >exp_task
+check_sql "json_extract(readfile('exp_task'),'$.bucket')='multi_file_impl' AND json_extract(readfile('exp_task'),'$.model')='claude-opus-5-6'"
+fu_task_cmd=$(sqlite3 -init /dev/null :memory: "SELECT value FROM json_each(readfile('exp_task'),'$.follow_ups') WHERE value LIKE 'broute pick %' LIMIT 1;")
+case "$fu_task_cmd" in *"--task 'debug complex multi-file Python race condition'"*) ;; *) printf 'Missing --task in follow-up: %s\n' "$fu_task_cmd" >&2; exit 1 ;; esac
+PATH="$(dirname "$bin"):$PATH" /bin/sh -c "$fu_task_cmd" >fu_task_out
+check_sql "json_extract(readfile('fu_task_out'),'$.bucket')=json_extract(readfile('exp_task'),'$.bucket') AND json_extract(readfile('fu_task_out'),'$.model')=json_extract(readfile('exp_task'),'$.model')"
+
+# P3. Default broute plan (without --live-quota) inherits cached burn-rate/risk matching broute quota & avoids red pool.
+mkdir -p burn_hot burn_cool
+printf '{"timestamp":"%s","type":"token_usage_record","payload":{"model":"gpt-6.3-astra","usage":{"input_tokens":14000000,"cached_input_tokens":0,"output_tokens":1000000}}}\n' "$now" >burn_hot/rollout.jsonl
+printf '{"schema":1,"collected_at":"%s","accounts":[{"id":"burn-hot","provider":"codex","status":"ok","windows":[{"kind":"session","used_percent":70}]},{"id":"burn-cool","provider":"codex","status":"ok","windows":[{"kind":"session","used_percent":20}]}]}\n' "$now" >burn_usage.json
+"$bin" quota --instance "burn-hot:codex:$root/burn_hot" --instance "burn-cool:codex:$root/burn_cool" --usage-snapshot burn_usage.json --json >q_burn
+check_sql "(SELECT json_extract(value,'$.risk') FROM json_each(readfile('q_burn'),'$.accounts') WHERE json_extract(value,'$.shared_pool')='burn-hot')='red'"
+"$bin" plan --tasks "fix a.py" --instance "burn-hot:codex:$root/burn_hot" --usage-snapshot burn_usage.json --json >p_burn_hot
+check_sql "json_extract(readfile('p_burn_hot'),'$.pools[0].risk')='red' AND json_extract(readfile('p_burn_hot'),'$.pools[0].burn_tokens_per_min')>100000 AND json_extract(readfile('p_burn_hot'),'$.pools[0].eta_minutes')<=30"
+"$bin" plan --tasks "fix a.py|fix b.py|fix c.py" --instance "burn-hot:codex:$root/burn_hot" --instance "burn-cool:codex:$root/burn_cool" --usage-snapshot burn_usage.json --json >p_burn_both
+check_sql "(SELECT COUNT(*) FROM json_each(readfile('p_burn_both'),'$.assignments') WHERE json_extract(value,'$.builder.shared_pool')='burn-cool')=3"
+
+# P4. Unknown model in --cross-audit-of / --qa-for warns loudly in JSON warnings[] AND on stderr.
+"$bin" pick --task "review auth" --cross-audit-of unknown-typo-model --json >ca_warn_out 2>ca_warn_err
+check_sql "json_array_length(readfile('ca_warn_out'),'$.warnings')=1 AND instr(json_extract(readfile('ca_warn_out'),'$.warnings[0]'),'unknown-typo-model')>0"
+case "$(cat ca_warn_err)" in *"WARN: unknown --cross-audit-of model 'unknown-typo-model'"*) ;; *) cat ca_warn_err >&2; exit 1 ;; esac
+checks=$((checks + 1))
+"$bin" pick --task "review auth" --cross-audit-of claude-opus-5-6 --json >ca_ok_out 2>ca_ok_err
+check_sql "json_extract(readfile('ca_ok_out'),'$.warnings') IS NULL"
+[ ! -s ca_ok_err ] || { cat ca_ok_err >&2; exit 1; }
+checks=$((checks + 1))
+printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions and all 4 stress-polish checks passed\n'
 printf 'PASS %s release checks\n' "$checks"

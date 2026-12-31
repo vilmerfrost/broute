@@ -144,17 +144,75 @@ priv fn effective_pool_key(c: PickCandidate) -> str {
     "model:${base_model_name(c.model)}"
 }
 
-priv fn candidate_burn(quota: Option<QuotaSnapshot>, c: PickCandidate) -> (f64, u64) {
-    let .Some(snap) = quota else { return (0.0, 0u64) }
+priv fn candidate_burn(quota: Option<QuotaSnapshot>, c: PickCandidate) -> (f64, u64, f64) {
+    let .Some(snap) = quota else { return (0.0, 0u64, 0.0) }
+    let best_burn = 0.0
+    let best_tok5 = 0u64
+    let best_cap5 = 0.0
+    let found = false
     for e in snap.entries {
         if c.instance_id != "" && e.instance_id == c.instance_id {
-            return (e.burn_tokens_per_min, e.account_tokens_5h)
-        }
-        if c.instance_id == "" && base_model_name(e.model) == base_model_name(c.model) {
-            return (e.burn_tokens_per_min, e.account_tokens_5h)
+            let tok5 = if e.account_tokens_5h > 0u64 { e.account_tokens_5h } else { e.tokens_5h }
+            if !found || e.burn_tokens_per_min > best_burn { best_burn = e.burn_tokens_per_min }
+            if !found || tok5 > best_tok5 { best_tok5 = tok5 }
+            if e.cap_5h > best_cap5 { best_cap5 = e.cap_5h }
+            found = true
         }
     }
-    (0.0, 0u64)
+    if found { return (best_burn, best_tok5, best_cap5) }
+    let pk = effective_pool_key(c)
+    for e in snap.entries {
+        let pool_match = pk != "" && pool_label(e) == pk
+        let model_match = c.instance_id == "" && base_model_name(e.model) == base_model_name(c.model)
+        if pool_match || model_match {
+            let tok5 = if e.account_tokens_5h > 0u64 { e.account_tokens_5h } else { e.tokens_5h }
+            if !found || e.burn_tokens_per_min > best_burn { best_burn = e.burn_tokens_per_min }
+            if !found || tok5 > best_tok5 { best_tok5 = tok5 }
+            if e.cap_5h > best_cap5 { best_cap5 = e.cap_5h }
+            found = true
+        }
+    }
+    (best_burn, best_tok5, best_cap5)
+}
+
+// Resolve quota burn-rate & 5h token totals for `broute plan` using the same
+// incremental cache source as `broute quota` so burning/red pools are never
+// reported as 0 burn / green risk by default.
+priv fn plan_quota_snapshot(
+    insts: Vec<InstanceConfig>,
+    policy_opt: Option<PolicyConfig>,
+    cache: str,
+    use_cache: bool,
+    live_quota: bool,
+    host_label: str,
+) -> Option<QuotaSnapshot> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if live_quota {
+        let scan_policy = policy_opt.clone() ?? PolicyConfig {}
+        scan_policy.excluded_models.clear()
+        scan_policy.no_supersede = true
+        return .Some(quota_snapshot_from_report(
+            scan_quota(insts, 5u64, 7u64, .Some(scan_policy), cache, host_label, .None, true),
+        ))
+    }
+    if !use_cache { return .None }
+    let scan_policy = policy_opt.clone() ?? PolicyConfig {}
+    scan_policy.excluded_models.clear()
+    scan_policy.no_supersede = true
+    let local = scan_quota(
+        insts,
+        5u64,
+        7u64,
+        .Some(scan_policy),
+        cache,
+        host_label,
+        .Some(parallel_quota_files(insts, 5u64, 7u64)),
+        false,
+    )
+    if !local.entries.is_empty() {
+        return .Some(quota_snapshot_from_report(local))
+    }
+    if policy_opt.is_none() { cached_pick_quota(insts, cache) }
+    else { cached_quota_for_policy(insts, cache, policy_opt) }
 }
 
 priv fn candidate_provider_id(instances: Vec<InstanceConfig>, quota: Option<QuotaSnapshot>, inst_id: str) -> str {
@@ -233,7 +291,8 @@ priv fn wave_candidate_score(
         }
     }
     let burn_pen = if burn >= 40000.0 { 0.06 } else if burn >= 15000.0 { 0.02 } else { 0.0 }
-    base + headroom_adj - load_pen - burn_pen
+    let risk_pen = if risk == "red" { 0.35 } else if risk == "amber" { 0.12 } else { 0.0 }
+    base + headroom_adj - load_pen - burn_pen - risk_pen
 }
 
 priv fn pick_wave_slot(
@@ -282,8 +341,8 @@ priv fn pick_wave_slot(
             },
             .None => pool_mins.lookup(pk),
         }
-        let (burn, tok5) = candidate_burn(quota, c)
-        let cap5 = model_soft_caps(c.model).0
+        let (burn, tok5, entry_cap5) = candidate_burn(quota, c)
+        let cap5 = if entry_cap5 > 0.0 { entry_cap5 } else { model_soft_caps(c.model).0 }
         let eta = compute_pool_eta_minutes(eff_h, burn, tok5, cap5, c.cooldown_active)
         let risk = compute_pool_risk(c.status, eff_h, eta, c.resets_in_min, c.recent_429, burn)
         let val = wave_candidate_score(c, eff_h, load, burn, risk)
@@ -302,6 +361,12 @@ priv fn pick_wave_slot(
     (.Some(pool_set[best_idx].clone()), "")
 }
 
+priv fn risk_severity(risk: str) -> u64 {
+    if risk == "red" { return 2u64 }
+    if risk == "amber" { return 1u64 }
+    0u64
+}
+
 priv fn record_pool_use(
     mut pools: Vec<PlanPoolSummary>,
     mut pool_idx: Map<str, u64>,
@@ -313,8 +378,8 @@ priv fn record_pool_use(
     let pk = effective_pool_key(c)
     let next_load = (pool_loads.lookup(pk) ?? 0u64) + 1u64
     pool_loads.insert(pk.clone(), next_load)
-    let (burn, tok5) = candidate_burn(quota, c)
-    let cap5 = model_soft_caps(c.model).0
+    let (burn, tok5, entry_cap5) = candidate_burn(quota, c)
+    let cap5 = if entry_cap5 > 0.0 { entry_cap5 } else { model_soft_caps(c.model).0 }
     let eta = compute_pool_eta_minutes(c.quota_headroom_pct, burn, tok5, cap5, c.cooldown_active)
     let risk = compute_pool_risk(c.status, c.quota_headroom_pct, eta, c.resets_in_min, c.recent_429, burn)
     let idx = pool_idx.lookup(pk) ?? pools.len()
@@ -328,6 +393,27 @@ priv fn record_pool_use(
             risk: risk.clone(),
             eta_minutes: eta,
         })
+    } else {
+        if burn > pools[idx].burn_tokens_per_min {
+            pools[idx].burn_tokens_per_min = burn
+        }
+        if c.quota_headroom_pct is .Some(h) {
+            if pools[idx].headroom_pct is .Some(cur) {
+                if h < cur { pools[idx].headroom_pct = .Some(h) }
+            } else {
+                pools[idx].headroom_pct = .Some(h)
+            }
+        }
+        if eta is .Some(e) {
+            if pools[idx].eta_minutes is .Some(cur_e) {
+                if e < cur_e { pools[idx].eta_minutes = .Some(e) }
+            } else {
+                pools[idx].eta_minutes = .Some(e)
+            }
+        }
+        if risk_severity(risk) > risk_severity(pools[idx].risk) {
+            pools[idx].risk = risk.clone()
+        }
     }
     if is_qa {
         pools[idx].assigned_qa = pools[idx].assigned_qa + 1u64
@@ -335,11 +421,12 @@ priv fn record_pool_use(
         pools[idx].assigned_builders = pools[idx].assigned_builders + 1u64
     }
     let total_load = pools[idx].assigned_builders + pools[idx].assigned_qa
+    let eff_risk = pools[idx].risk.clone()
     if pools[idx].headroom_pct is .Some(h) {
-        let step = if risk == "red" || risk == "amber" { 12.0 } else { 10.0 }
+        let step = if eff_risk == "red" || eff_risk == "amber" { 12.0 } else { 10.0 }
         pools[idx].projected_headroom_pct = .Some(round1(std.num.max(0.0, h - total_load.to_f64() * step)))
     }
-    risk
+    eff_risk
 }
 
 pub fn run_wave_plan(

@@ -690,6 +690,9 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     if res.quota_cache_age_s.is_none() { res.quota_cache_age_s = cache_age_seconds(cache) }
     res.latency_us = timer.elapsed_ns() / 1000u64
     res.elapsed_ms = res.latency_us.to_f64() / 1000.0
+    for w in res.warnings {
+        write_stderr("WARN: ${w}")
+    }
     if explain {
         let exp = build_pick_explain(res, task, req.cross_audit_of)
         if as_json {
@@ -701,7 +704,7 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         let json = pick_json(move res, verbose)
         return write_stdout("$json\n")
     }
-    write_stdout(if verbose { pick_text(res, true) } else { format_pick_result(res) })
+    write_stdout(pick_text_with_task(res, verbose, task))
 }
 
 priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
@@ -1162,7 +1165,7 @@ priv fn cmd_doctor(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
     code
 }
 
-priv fn cmd_plan(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn cmd_plan(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let tasks = Vec.new<PlanTaskInput>()
     let file_path = ""
     let read_stdin = false
@@ -1341,14 +1344,8 @@ priv fn cmd_plan(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
                 return 1u8
             }
         }
-    } else if live_quota {
-        let scan_policy = policy_opt.clone() ?? PolicyConfig {}
-        scan_policy.excluded_models.clear()
-        scan_policy.no_supersede = true
-        .Some(quota_snapshot_from_report(scan_quota(insts, 5u64, 7u64, .Some(scan_policy), cache, local_hostname_label(), .None, true)))
     } else {
-        if policy_opt.is_none() { cached_pick_quota(insts, cache) }
-        else { cached_quota_for_policy(insts, cache, policy_opt) }
+        plan_quota_snapshot(insts, policy_opt, cache, use_cache, live_quota, local_hostname_label())
     }
     if policy_opt.is_none() { share_launcher_quota(mut quota_opt, insts) }
     else { share_pool_quota(mut quota_opt, insts, policy_opt) }
@@ -1684,6 +1681,8 @@ priv struct PickSummary {
     recent_429: u64,
     cooldown_active: bool,
     guardrails: Vec<str>,
+    @std.Json(omit_empty)
+    warnings: Vec<str>,
     reason: str,
     latency_us: u64,
     disabled: bool,
@@ -1727,6 +1726,7 @@ priv fn pick_json(move result: PickResult, verbose: bool) -> str {
         recent_429: result.recent_429,
         cooldown_active: result.cooldown_active,
         guardrails: result.guardrails,
+        warnings: result.warnings,
         reason: result.reason,
         latency_us: result.latency_us,
         disabled: result.disabled,
