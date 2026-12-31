@@ -49,12 +49,14 @@ priv fn parse_muse(raw: str, mut a: UsageAccount) fails { std.json.Bad } {
     if allowance.kind()? is .Null { a.status = "no_reading"; return }
     if epoch_ms(allowance.u64_or("asOfMs", 0u64)?) is .Some(at) { a.reading_at = .Some(at) }
     for key in ["window", "weekly"] {
-        let .Some(w) = allowance.opt_field(key)? else { continue }
-        if !(w.kind()? is .Object) { continue }
-        let reset = epoch_ms(w.u64_or("resetsAtMs", 0u64)?)
-        if reset.is_none() { continue }
-        add_window(mut a, if key == "window" { "session" } else { "week" },
-            w.field("usedPercent")?.as_f64()?, reset, .None, .None)
+        try {
+            let .Some(w) = allowance.opt_field(key)? else { continue }
+            if !(w.kind()? is .Object) { continue }
+            let reset = epoch_ms(w.u64_or("resetsAtMs", 0u64)?)
+            if reset.is_none() { continue }
+            add_window(mut a, if key == "window" { "session" } else { "week" },
+                w.field("usedPercent")?.as_f64()?, reset, .None, .None)
+        } catch { std.json.Bad { .. } => continue }
     }
 }
 
@@ -70,11 +72,13 @@ priv fn parse_antigravity(raw: str, mut a: UsageAccount) fails { std.json.Bad } 
         collect_model_lists(g, mut a.available_models)?
         let buckets = g.field("buckets")?
         while buckets.next_elem()? is .Some(w) {
-            let key = w.str_or("window", "")?
-            if key != "5h" && key != "weekly" { continue }
-            let left = w.field("remaining_fraction")?.as_f64()?
-            add_window(mut a, if key == "5h" { "session" } else { "week" },
-                round2(std.num.clamp((1.0 - left) * 100.0, 0.0, 100.0)), w.opt_str("reset_time")?, .None, .None)
+            try {
+                let key = w.str_or("window", "")?
+                if key != "5h" && key != "weekly" { continue }
+                let left = w.field("remaining_fraction")?.as_f64()?
+                add_window(mut a, if key == "5h" { "session" } else { "week" },
+                    round2(std.num.clamp((1.0 - left) * 100.0, 0.0, 100.0)), w.opt_str("reset_time")?, .None, .None)
+            } catch { std.json.Bad { .. } => continue }
         }
     }
 }
@@ -114,8 +118,10 @@ priv fn vitals_plan(plan: std.json.Cursor, id: str, provider: str, email: str, m
     collect_model_lists(plan, mut a.available_models)?
     let windows = plan.field("limits")?
     while windows.next_elem()? is .Some(w) {
-        add_window(mut a, w.str_or("kind", "")?, w.field("used_percent")?.as_f64()?,
-            w.opt_str("resets_at")?, w.opt_str("model")?, w.opt_str("pace")?)
+        try {
+            add_window(mut a, w.str_or("kind", "")?, w.field("used_percent")?.as_f64()?,
+                w.opt_str("resets_at")?, w.opt_str("model")?, w.opt_str("pace")?)
+        } catch { std.json.Bad { .. } => continue }
     }
     a
 }

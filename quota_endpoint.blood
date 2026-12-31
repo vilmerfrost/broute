@@ -78,10 +78,12 @@ priv fn parse_endpoint(body: str, mut account: UsageAccount) fails { std.json.Ba
         collect_model_lists(item, mut account.available_models)?
         let windows = item.field("windows")?
         while windows.next_elem()? is .Some(w) {
-            let kind = w.str_or("kind", "")?
-            if kind != "weekly" && kind != "session" { continue }
-            add_window(mut account, if kind == "weekly" { "week" } else { "session" },
-                w.field("usedPercent")?.as_f64()?, w.opt_str("resetsAt")?, .None, .None)
+            try {
+                let kind = w.str_or("kind", "")?
+                if kind != "weekly" && kind != "session" { continue }
+                add_window(mut account, if kind == "weekly" { "week" } else { "session" },
+                    w.field("usedPercent")?.as_f64()?, w.opt_str("resetsAt")?, .None, .None)
+            } catch { std.json.Bad { .. } => continue }
         }
     }
 }

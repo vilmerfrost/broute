@@ -1017,5 +1017,42 @@ assert_exit 1 "$bin" plan --tasks fix --usage-snapshot qa9_bad.json --json
 assert_exit 1 "$bin" quota --no-cache --usage-snapshot qa9_bad.json --json
 checks=$((checks + 8))
 
+# QA-10. Astra 6.3 QA Audit P1 (malformed snapshot window isolation) & P2 (JSONL full-line validation).
+mkdir -p qa10_p1/a_logs
+printf '{"timestamp":"%s","type":"token_usage_record","payload":{"model":"gpt-6.2-sol","usage":{"input_tokens":400}}}\n' "$now_qa9" >qa10_p1/a_logs/s.jsonl
+printf '%s\n' '{"schema":1,"collected_at":"2026-12-31T00:00:00Z","accounts":[{"id":"a","provider":"codex","status":"ok","windows":[{"kind":"model","model":"gpt-6.3-astra","used_percent":100,"resets_at":"2099-01-01T00:00:00Z"},{"kind":"model","model":"gpt-6.2-sol","used_percent":5,"resets_at":"2099-01-01T00:00:00Z"},{"window":"extra","used_percent":"oops"}]}]}' >qa10_p1/u.json
+
+"$bin" quota --no-cache --instance "a:codex:$root/qa10_p1/a_logs" --usage-snapshot qa10_p1/u.json --json >qa10_p1_quota
+check_sql "json_array_length(readfile('qa10_p1_quota'),'$.accounts[0].models')=2 AND (SELECT count(*) FROM json_each(readfile('qa10_p1_quota'),'$.accounts[0].models') WHERE json_extract(value,'$.model')='gpt-6.3-astra' AND json_extract(value,'$.headroom_pct')=0 AND json_extract(value,'$.status')='blocked')=1 AND (SELECT count(*) FROM json_each(readfile('qa10_p1_quota'),'$.accounts[0].models') WHERE json_extract(value,'$.model')='gpt-6.2-sol' AND json_extract(value,'$.headroom_pct')=95 AND json_extract(value,'$.status')='ok')=1"
+"$bin" pick --task "fix bug" --live-quota --instance "a:codex:$root/qa10_p1/a_logs" --usage-snapshot qa10_p1/u.json --json >qa10_p1_pick
+check_sql "json_extract(readfile('qa10_p1_pick'),'$.status')='ok' AND json_extract(readfile('qa10_p1_pick'),'$.model')='gpt-6.2-sol' AND json_extract(readfile('qa10_p1_pick'),'$.quota_headroom_pct')=95"
+"$bin" plan --tasks "fix bug" --live-quota --instance "a:codex:$root/qa10_p1/a_logs" --usage-snapshot qa10_p1/u.json --json >qa10_p1_plan
+check_sql "json_extract(readfile('qa10_p1_plan'),'$.assignments[0].builder.model')='gpt-6.2-sol' AND json_extract(readfile('qa10_p1_plan'),'$.assignments[0].builder.headroom_pct')=95"
+
+printf '%s\n' '{"jsonrpc":"2.0","id":1001,"method":"tools/call","params":{"name":"broute_quota","arguments":{}}}' | BROUTE_USAGE_SNAPSHOT="$root/qa10_p1/u.json" "$bin" mcp --instance "a:codex:$root/qa10_p1/a_logs" >qa10_p1_mcp_q_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa10_p1_mcp_q_raw'),'$.result.content[0].text');" >qa10_p1_mcp_q
+check_sql "json_array_length(readfile('qa10_p1_mcp_q'),'$.accounts[0].models')=2 AND (SELECT count(*) FROM json_each(readfile('qa10_p1_mcp_q'),'$.accounts[0].models') WHERE json_extract(value,'$.model')='gpt-6.3-astra' AND json_extract(value,'$.headroom_pct')=0 AND json_extract(value,'$.status')='blocked')=1 AND (SELECT count(*) FROM json_each(readfile('qa10_p1_mcp_q'),'$.accounts[0].models') WHERE json_extract(value,'$.model')='gpt-6.2-sol' AND json_extract(value,'$.headroom_pct')=95 AND json_extract(value,'$.status')='ok')=1"
+printf '%s\n' '{"jsonrpc":"2.0","id":1002,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix bug","live_quota":true}}}' | BROUTE_USAGE_SNAPSHOT="$root/qa10_p1/u.json" "$bin" mcp --instance "a:codex:$root/qa10_p1/a_logs" >qa10_p1_mcp_p_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa10_p1_mcp_p_raw'),'$.result.content[0].text');" >qa10_p1_mcp_p
+check_sql "json_extract(readfile('qa10_p1_mcp_p'),'$.status')='ok' AND json_extract(readfile('qa10_p1_mcp_p'),'$.model')='gpt-6.2-sol' AND json_extract(readfile('qa10_p1_mcp_p'),'$.quota_headroom_pct')=95"
+printf '%s\n' '{"jsonrpc":"2.0","id":1003,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix bug"],"live_quota":true}}}' | BROUTE_USAGE_SNAPSHOT="$root/qa10_p1/u.json" "$bin" mcp --instance "a:codex:$root/qa10_p1/a_logs" >qa10_p1_mcp_pl_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa10_p1_mcp_pl_raw'),'$.result.content[0].text');" >qa10_p1_mcp_pl
+check_sql "json_extract(readfile('qa10_p1_mcp_pl'),'$.assignments[0].builder.model')='gpt-6.2-sol' AND json_extract(readfile('qa10_p1_mcp_pl'),'$.assignments[0].builder.headroom_pct')=95"
+
+mkdir -p qa10_p2
+printf '%s\n' '{"type":"custom-title"' >qa10_p2/trunc.jsonl
+printf '%s\n' '{"type":"assistant"} trailing junk' >qa10_p2/junk.jsonl
+printf '{"type":"custom-title","title":"ok"}\n{"type":"assistant","message":{"id":"m1","model":"claude-opus-5-6","content":[]}}\n' >qa10_p2/valid.jsonl
+assert_exit 1 "$bin" pick --task fix --session qa10_p2/trunc.jsonl --json
+assert_exit 1 "$bin" pick --task fix --session qa10_p2/junk.jsonl --json
+assert_exit 0 "$bin" pick --task fix --session qa10_p2/valid.jsonl --json
+printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":1011,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"fix\",\"session\":\"$root/qa10_p2/trunc.jsonl\"}}}" | "$bin" mcp >qa10_p2_mcp_trunc
+check_sql "json_extract(readfile('qa10_p2_mcp_trunc'),'$.error.code')=-32602"
+printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":1012,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"fix\",\"session\":\"$root/qa10_p2/junk.jsonl\"}}}" | "$bin" mcp >qa10_p2_mcp_junk
+check_sql "json_extract(readfile('qa10_p2_mcp_junk'),'$.error.code')=-32602"
+printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":1013,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"fix\",\"session\":\"$root/qa10_p2/valid.jsonl\"}}}" | "$bin" mcp >qa10_p2_mcp_valid
+check_sql "json_extract(readfile('qa10_p2_mcp_valid'),'$.error') IS NULL AND json_extract(readfile('qa10_p2_mcp_valid'),'$.result.isError')=0"
+checks=$((checks + 12))
+
 printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3 and QA Audit checks passed\n'
 printf 'PASS %s release checks\n' "$checks"

@@ -59,15 +59,39 @@ priv fn collect_model_lists(root: std.json.Cursor, mut names: Vec<str>) fails { 
     }
 }
 
+priv fn snapshot_window(w: std.json.Cursor) -> UsageWindow fails { std.json.Bad } {
+    let kind = w.str_or("kind", "")?
+    let model = w.opt_str("model")?
+    let used_percent = w.opt_f64("used_percent")?
+    let resets_at = w.opt_str("resets_at")?
+    let pace = try { w.opt_str("pace")? } catch { std.json.Bad { .. } => .None }
+    UsageWindow {
+        kind: kind,
+        model: model,
+        pace: pace,
+        used_percent: used_percent,
+        resets_at: resets_at,
+    }
+}
+
 // Decode optional catalogs separately from readings so record-shaped model
 // lists do not discard valid quota windows on the same account.
+// Skip individual malformed windows rather than discarding valid sibling windows.
 priv fn snapshot_account(item: std.json.Cursor) -> UsageAccount fails { std.json.Bad } {
     let a = UsageAccount {
-        id: item.str_or("id", "")?, provider: item.str_or("provider", "")?,
-        status: item.str_or("status", "")?, reading_at: item.opt_str("reading_at")?,
-        stale: item.bool_or("stale", false)?,
+        id: item.str_or("id", "")?,
+        provider: item.str_or("provider", "")?,
+        status: item.str_or("status", "")?,
+        reading_at: try { item.opt_str("reading_at")? } catch { std.json.Bad { .. } => .None },
+        stale: try { item.bool_or("stale", false)? } catch { std.json.Bad { .. } => false },
     }
-    if item.get_field("windows")? is .Some(windows) { a.windows = windows.decode<Vec<UsageWindow>>()? }
+    if item.get_field("windows")? is .Some(windows) {
+        let wcur = windows
+        while wcur.next_elem()? is .Some(w) {
+            let win = try { snapshot_window(w)? } catch { std.json.Bad { .. } => continue }
+            a.windows.push(move win)
+        }
+    }
     collect_model_lists(item, mut a.available_models)?
     a
 }
@@ -85,7 +109,12 @@ pub fn load_usage_snapshot(flag: str, policy: Option<PolicyConfig>) -> UsageSnap
     let path = resolve_usage_snapshot_path(flag, policy)
     try {
         let text = std.sys.Fs.read_text(path)?
-        let root = std.json.Cursor.new(text)
+        let trimmed = text.trim()
+        let chk = std.json.Cursor.new(trimmed)
+        if !(chk.kind()? is .Object) || chk.raw()?.len() != trimmed.len() {
+            return UsageSnapshot {}
+        }
+        let root = std.json.Cursor.new(trimmed)
         if root.field("schema")?.as_u64()? != 1u64 { return UsageSnapshot {} }
         let data = UsageSnapshot { schema: 1u64 }
         if root.opt_field("collected_at")? is .Some(t) && t.kind()? is .Str {
