@@ -621,7 +621,7 @@ for idx in 1 2 3; do
 done
 printf '%s\n' '{"schema":1,"accounts":[{"id":"p","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":10}]}]}' >qa4_u_only_p.json
 BROUTE_USAGE_SNAPSHOT="$root/qa4_u_only_p.json" "$bin" spin-check --instance "p:claude:$root/qa4_logs" --json >qa4_spin_only_p
-check_sql "json_array_length(readfile('qa4_spin_only_p'),'$.alerts')=1 AND json_extract(readfile('qa4_spin_only_p'),'$.alerts[0].recommended_action')='switch_account' AND instr(json_extract(readfile('qa4_spin_only_p'),'$.alerts[0].recovery_detail'),'-> p')=0 AND instr(json_extract(readfile('qa4_spin_only_p'),'$.alerts[0].recovery_detail'),'90.0% headroom')=0"
+check_sql "json_array_length(readfile('qa4_spin_only_p'),'$.alerts')=1 AND json_extract(readfile('qa4_spin_only_p'),'$.alerts[0].recommended_action')='pause_for_human' AND json_extract(readfile('qa4_spin_only_p'),'$.alerts[0].suggested_fallback')='' AND instr(json_extract(readfile('qa4_spin_only_p'),'$.alerts[0].recovery_detail'),'-> p')=0 AND instr(json_extract(readfile('qa4_spin_only_p'),'$.alerts[0].recovery_detail'),'90.0% headroom')=0"
 printf '%s\n' '{"jsonrpc":"2.0","id":404,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{"hours":24}}}' | BROUTE_USAGE_SNAPSHOT="$root/qa4_u_only_p.json" "$bin" mcp --instance "p:claude:$root/qa4_logs" >qa4_mcp_spin_p_raw
 sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa4_mcp_spin_p_raw'),'$.result.content[0].text');" >qa4_mcp_spin_p
 check_sql "json_array_length(readfile('qa4_mcp_spin_p'),'$.alerts')=1 AND instr(json_extract(readfile('qa4_mcp_spin_p'),'$.alerts[0].recovery_detail'),'-> p')=0 AND instr(json_extract(readfile('qa4_mcp_spin_p'),'$.alerts[0].recovery_detail'),'90.0% headroom')=0"
@@ -1264,5 +1264,94 @@ for tag in sym_ca sym_ac lit_ca; do
 done
 checks=$((checks + 6))
 
-printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3, QA Audit, Stress Test #4, QA-12, and QA-13 checks passed\n'
+# CS5-1 (P1 #1): Atomic replace AND in-place rewrite of larger transcript prepending a 429 -> cached CLI & live stdio MCP immediately detect 1 429 and exclude Claude.
+mkdir -p cs5_p1/atomic cs5_p1/inplace cs5_p1/append cs5_p1/cache_atomic cs5_p1/cache_inplace cs5_p1/cache_append
+now_cs5=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+cs5_base="{\"timestamp\":\"${now_cs5}\",\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10},\"content\":[]}}"
+cs5_err="{\"timestamp\":\"${now_cs5}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"HTTP 429.\"}"
+cs5_app="{\"timestamp\":\"${now_cs5}\",\"type\":\"assistant\",\"message\":{\"id\":\"m2\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":200,\"output_tokens\":20},\"content\":[]}}"
+printf '%s\n' "$cs5_base" >cs5_p1/atomic/run.jsonl
+printf '%s\n' "$cs5_base" >cs5_p1/inplace/run.jsonl
+printf '%s\n' "$cs5_base" >cs5_p1/append/run.jsonl
+printf '{"instances":[{"id":"a","provider":"claude","dir":"%s/cs5_p1/atomic"}]}\n' "$root" >cs5_p1/fleet_atomic.json
+printf '{"instances":[{"id":"a","provider":"claude","dir":"%s/cs5_p1/inplace"}]}\n' "$root" >cs5_p1/fleet_inplace.json
+printf '{"instances":[{"id":"a","provider":"claude","dir":"%s/cs5_p1/append"}]}\n' "$root" >cs5_p1/fleet_append.json
+# Warm each mode's own cache
+XDG_CACHE_HOME="$root/cs5_p1/cache_atomic" "$bin" quota --instances cs5_p1/fleet_atomic.json --json >cs5_p1_q0_a
+XDG_CACHE_HOME="$root/cs5_p1/cache_inplace" "$bin" quota --instances cs5_p1/fleet_inplace.json --json >cs5_p1_q0_i
+XDG_CACHE_HOME="$root/cs5_p1/cache_append" "$bin" quota --instances cs5_p1/fleet_append.json --json >cs5_p1_q0_t
+check_sql "json_extract(readfile('cs5_p1_q0_a'),'$.total_recent_429')=0 AND json_extract(readfile('cs5_p1_q0_i'),'$.total_recent_429')=0 AND json_extract(readfile('cs5_p1_q0_t'),'$.total_recent_429')=0"
+# Atomic replace (new inode)
+printf '%s\n%s\n' "$cs5_err" "$cs5_base" >cs5_p1/atomic/run.jsonl.tmp
+mv -f cs5_p1/atomic/run.jsonl.tmp cs5_p1/atomic/run.jsonl
+# In-place rewrite (same inode via > redirection)
+printf '%s\n%s\n' "$cs5_err" "$cs5_base" >cs5_p1/inplace/run.jsonl
+# True append control
+printf '%s\n' "$cs5_app" >>cs5_p1/append/run.jsonl
+for mode in atomic inplace; do
+    cdir="$root/cs5_p1/cache_${mode}"
+    XDG_CACHE_HOME="$cdir" "$bin" quota --instances "cs5_p1/fleet_${mode}.json" --json >"cs5_p1_q1_${mode}"
+    XDG_CACHE_HOME="$cdir" "$bin" pick --task "fix bug" --instances "cs5_p1/fleet_${mode}.json" --json >"cs5_p1_p1_${mode}"
+    XDG_CACHE_HOME="$cdir" "$bin" plan --tasks "fix bug" --live-quota --instances "cs5_p1/fleet_${mode}.json" --json >"cs5_p1_pl1_${mode}"
+    check_sql "json_extract(readfile('cs5_p1_q1_${mode}'),'$.total_recent_429')=1 AND json_extract(readfile('cs5_p1_q1_${mode}'),'$.cache_incremental')=0 AND json_extract(readfile('cs5_p1_p1_${mode}'),'$.status')='unavailable' AND json_extract(readfile('cs5_p1_pl1_${mode}'),'$.assignments[0].builder.model')=''"
+    printf '%s\n' '{"jsonrpc":"2.0","id":1501,"method":"tools/call","params":{"name":"broute_quota","arguments":{}}}' | XDG_CACHE_HOME="$cdir" "$bin" mcp --instances "cs5_p1/fleet_${mode}.json" >"cs5_p1_mq_${mode}_raw"
+    sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('cs5_p1_mq_${mode}_raw'),'$.result.content[0].text');" >"cs5_p1_mq_${mode}"
+    printf '%s\n' '{"jsonrpc":"2.0","id":1502,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix bug"}}}' | XDG_CACHE_HOME="$cdir" "$bin" mcp --instances "cs5_p1/fleet_${mode}.json" >"cs5_p1_mp_${mode}_raw"
+    sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('cs5_p1_mp_${mode}_raw'),'$.result.content[0].text');" >"cs5_p1_mp_${mode}"
+    printf '%s\n' '{"jsonrpc":"2.0","id":1503,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix bug"]}}}' | XDG_CACHE_HOME="$cdir" "$bin" mcp --instances "cs5_p1/fleet_${mode}.json" >"cs5_p1_mpl_${mode}_raw"
+    sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('cs5_p1_mpl_${mode}_raw'),'$.result.content[0].text');" >"cs5_p1_mpl_${mode}"
+    check_sql "json_extract(readfile('cs5_p1_mq_${mode}'),'$.total_recent_429')=1 AND json_extract(readfile('cs5_p1_mp_${mode}'),'$.status')='unavailable' AND json_extract(readfile('cs5_p1_mpl_${mode}'),'$.assignments[0].builder.model')=''"
+done
+XDG_CACHE_HOME="$root/cs5_p1/cache_append" "$bin" quota --instances cs5_p1/fleet_append.json --json >cs5_p1_q1_append
+check_sql "json_extract(readfile('cs5_p1_q1_append'),'$.cache_incremental')=1 AND json_extract(readfile('cs5_p1_q1_append'),'$.total_tokens_5h')=330 AND json_extract(readfile('cs5_p1_q1_append'),'$.total_recent_429')=0"
+checks=$((checks + 6))
+
+# CS5-2 (P1 #2): Single-instance Claude fleet spin-check (3x 429 AND 5x failing pytest) never recommends unconfigured gpt-6.3-astra; recommends pause_for_human.
+mkdir -p cs5_p2/dup_429 cs5_p2/dup_py
+printf '%s\n%s\n%s\n%s\n' "$cs5_base" "$cs5_err" "$cs5_err" "$cs5_err" >cs5_p2/dup_429/run.jsonl
+printf '{"timestamp":"%s","type":"user","message":{"role":"user","content":"Build multi-file auth architecture"}}\n' "$now_cs5" >cs5_p2/dup_py/run.jsonl
+for k in 1 2 3 4 5; do
+    printf '{"timestamp":"%s","type":"assistant","message":{"id":"p_%s","model":"claude-opus-5-6","usage":{"input_tokens":200,"output_tokens":20},"content":[{"type":"tool_use","id":"tu_%s","name":"Bash","input":{"command":"pytest -q"}}]}}\n' "$now_cs5" "$k" "$k" >>cs5_p2/dup_py/run.jsonl
+    printf '{"timestamp":"%s","type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_%s","is_error":true,"content":"AssertionError: fail"}]}}\n' "$now_cs5" "$k" >>cs5_p2/dup_py/run.jsonl
+done
+printf '{"instances":[{"id":"a","provider":"claude","dir":"%s/cs5_p2/dup_429"}]}\n' "$root" >cs5_p2/fleet_429.json
+printf '{"instances":[{"id":"a","provider":"claude","dir":"%s/cs5_p2/dup_py"}]}\n' "$root" >cs5_p2/fleet_py.json
+for kind in 429 py; do
+    "$bin" spin-check --instances "cs5_p2/fleet_${kind}.json" --json >"cs5_p2_cli_${kind}"
+    check_sql "json_array_length(readfile('cs5_p2_cli_${kind}'),'$.alerts')=1 AND json_extract(readfile('cs5_p2_cli_${kind}'),'$.alerts[0].suggested_fallback')='' AND json_extract(readfile('cs5_p2_cli_${kind}'),'$.alerts[0].recommended_action')='pause_for_human' AND instr(json_extract(readfile('cs5_p2_cli_${kind}'),'$.alerts[0].recovery_detail'),'gpt-6.3-astra')=0"
+    printf '%s\n' '{"jsonrpc":"2.0","id":1511,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{}}}' | "$bin" mcp --instances "cs5_p2/fleet_${kind}.json" >"cs5_p2_mcp_${kind}_raw"
+    sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('cs5_p2_mcp_${kind}_raw'),'$.result.content[0].text');" >"cs5_p2_mcp_${kind}"
+    check_sql "json_array_length(readfile('cs5_p2_mcp_${kind}'),'$.alerts')=1 AND json_extract(readfile('cs5_p2_mcp_${kind}'),'$.alerts[0].suggested_fallback')='' AND json_extract(readfile('cs5_p2_mcp_${kind}'),'$.alerts[0].recommended_action')='pause_for_human' AND instr(json_extract(readfile('cs5_p2_mcp_${kind}'),'$.alerts[0].recovery_detail'),'gpt-6.3-astra')=0"
+done
+checks=$((checks + 4))
+
+# CS5-3 (P1 #3): "HTTP 500 after 429 ms" and "request took 429 milliseconds" -> 0 429s across CLI & MCP (control "HTTP 429." -> 1).
+mkdir -p cs5_p3/fp cs5_p3/tp
+printf '%s\n{"timestamp":"%s","type":"system","subtype":"api_error","error":"HTTP 500 after 429 ms"}\n{"timestamp":"%s","type":"system","subtype":"api_error","error":"request took 429 milliseconds"}\n' "$cs5_base" "$now_cs5" "$now_cs5" >cs5_p3/fp/run.jsonl
+printf '%s\n%s\n' "$cs5_base" "$cs5_err" >cs5_p3/tp/run.jsonl
+"$bin" quota --no-cache --instance "c:claude:$root/cs5_p3/fp" --json >cs5_p3_q_fp
+"$bin" quota --no-cache --instance "c:claude:$root/cs5_p3/tp" --json >cs5_p3_q_tp
+printf '%s\n' '{"jsonrpc":"2.0","id":1521,"method":"tools/call","params":{"name":"broute_quota","arguments":{}}}' | "$bin" mcp --instance "c:claude:$root/cs5_p3/fp" >cs5_p3_mq_fp_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('cs5_p3_mq_fp_raw'),'$.result.content[0].text');" >cs5_p3_mq_fp
+check_sql "json_extract(readfile('cs5_p3_q_fp'),'$.total_recent_429')=0 AND json_extract(readfile('cs5_p3_q_fp'),'$.accounts[0].models[0].cooldown_active')=0 AND json_extract(readfile('cs5_p3_q_tp'),'$.total_recent_429')=1 AND json_extract(readfile('cs5_p3_mq_fp'),'$.total_recent_429')=0"
+checks=$((checks + 1))
+
+# CS5-4 (P2): --effort nonsense -> CLI exit 2, MCP -32602.
+assert_exit 2 "$bin" pick --task fix --effort nonsense --json
+printf '%s\n' '{"jsonrpc":"2.0","id":1531,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix","effort":"nonsense"}}}' | "$bin" mcp >cs5_p4_mcp_bad
+check_sql "json_extract(readfile('cs5_p4_mcp_bad'),'$.error.code')=-32602"
+checks=$((checks + 2))
+
+# CS5-5 (Bonus Q2): Malformed "resets_at":"bad" window skipped cleanly, valid 85% sibling preserved across CLI & MCP.
+mkdir -p cs5_q2/codex
+printf '{"timestamp":"%s","type":"token_usage_record","payload":{"model":"gpt-6.3-astra","usage":{"input_tokens":200}}}\n' "$now_cs5" >cs5_q2/codex/s.jsonl
+printf '%s\n' '{"schema":1,"collected_at":"2026-12-31T00:00:00Z","accounts":[{"id":"a","provider":"codex","status":"ok","windows":[{"kind":"session","used_percent":100,"resets_at":"bad"},{"kind":"session","used_percent":15,"resets_at":"2099-01-01T00:00:00Z"}]}]}' >cs5_q2/u.json
+"$bin" quota --no-cache --instance "a:codex:$root/cs5_q2/codex" --usage-snapshot cs5_q2/u.json --json >cs5_q2_q
+"$bin" pick --task "fix bug" --instance "a:codex:$root/cs5_q2/codex" --usage-snapshot cs5_q2/u.json --json >cs5_q2_p
+printf '%s\n' '{"jsonrpc":"2.0","id":1541,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix bug"}}}' | BROUTE_USAGE_SNAPSHOT="$root/cs5_q2/u.json" "$bin" mcp --instance "a:codex:$root/cs5_q2/codex" >cs5_q2_mp_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('cs5_q2_mp_raw'),'$.result.content[0].text');" >cs5_q2_mp
+check_sql "json_extract(readfile('cs5_q2_q'),'$.accounts[0].headroom_pct')=85 AND json_extract(readfile('cs5_q2_p'),'$.status')='ok' AND json_extract(readfile('cs5_q2_p'),'$.quota_headroom_pct')=85 AND json_extract(readfile('cs5_q2_mp'),'$.status')='ok' AND json_extract(readfile('cs5_q2_mp'),'$.quota_headroom_pct')=85"
+checks=$((checks + 1))
+
+printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3, QA Audit, Stress Test #4, QA-12, QA-13, and Cold Stress #5 checks passed\n'
 printf 'PASS %s release checks\n' "$checks"

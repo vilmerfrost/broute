@@ -2192,7 +2192,8 @@ test "qa_recheck3_unified_pool_map_precedence_rate_limit_and_spin_exclusion" {
         let spin_only_p = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
         assert spin_only_p.alerts.len() == 1u64
         assert spin_only_p.alerts[0u64].spin_mode == "quota_backoff"
-        assert spin_only_p.alerts[0u64].recommended_action == "switch_account"
+        assert spin_only_p.alerts[0u64].recommended_action == "pause_for_human"
+        assert spin_only_p.alerts[0u64].suggested_fallback == ""
         assert !spin_only_p.alerts[0u64].recovery_detail.contains("-> p")
         assert !spin_only_p.alerts[0u64].recovery_detail.contains("90.0% headroom")
 
@@ -3382,9 +3383,9 @@ test "astra_qa63_schema4_upgrade_and_missing_last_any_429_rescan" {
         assert msp_s4.alerts.len() == 1u64
         assert msp_s4.alerts[0u64].recovery_detail == "switch_account -> r (54.0% headroom)"
 
-        // 2. Even a schema-5 cache entry missing last_any_429_ns MUST be treated as uncached & rescanned!
-        let partial_s5 = "{\"schema_version\":5,\"window_hours\":5,\"weekly_days\":7,\"saved_at_ns\":${now_ns},\"files\":[{\"path\":\"/qa63_f4/q/q.jsonl\",\"instance_id\":\"q\",\"provider\":\"claude\",\"mtime_sec\":${q_mtime_sec},\"size_bytes\":${q_size},\"byte_offset\":${q_size},\"last_ts_ns\":${now_ns},\"codex_has_turn_records\":false,\"codex_cum_in\":0,\"codex_cum_cached\":0,\"codex_cum_out\":0,\"saw_any_usage\":false}]}"
-        write_fixture(default_quota_cache_path(), partial_s5)?
+        // 2. Even a current-schema cache entry missing last_any_429_ns MUST be treated as uncached & rescanned!
+        let partial_s6 = "{\"schema_version\":${QUOTA_CACHE_SCHEMA_VERSION},\"window_hours\":5,\"weekly_days\":7,\"saved_at_ns\":${now_ns},\"files\":[{\"path\":\"/qa63_f4/q/q.jsonl\",\"instance_id\":\"q\",\"provider\":\"claude\",\"mtime_sec\":${q_mtime_sec},\"size_bytes\":${q_size},\"byte_offset\":${q_size},\"last_ts_ns\":${now_ns},\"codex_has_turn_records\":false,\"codex_cum_in\":0,\"codex_cum_cached\":0,\"codex_cum_out\":0,\"saw_any_usage\":false}]}"
+        write_fixture(default_quota_cache_path(), partial_s6)?
 
         std.sys.Stdio.Capture.clear_stdout()
         assert dispatch_cli([
@@ -3399,7 +3400,7 @@ test "astra_qa63_schema4_upgrade_and_missing_last_any_429_rescan" {
         assert sp_s5m.alerts.len() == 1u64
         assert sp_s5m.alerts[0u64].recovery_detail == "switch_account -> r (54.0% headroom)"
 
-        // 3. Fresh quota scan writes schema_version 5 with explicit last_any_429_ns >= 0 on every file.
+        // 3. Fresh quota scan writes current schema version with explicit last_any_429_ns >= 0 on every file.
         std.sys.Stdio.Capture.clear_stdout()
         assert dispatch_cli([
             "quota",
@@ -3410,7 +3411,7 @@ test "astra_qa63_schema4_upgrade_and_missing_last_any_429_rescan" {
         ]) == 0u8
         let saved_cache = std.sys.Fs.read_text(default_quota_cache_path())?
         let disk = std.json.decode<QuotaCacheDisk>(saved_cache)?
-        assert disk.schema_version == 5u64
+        assert disk.schema_version == QUOTA_CACHE_SCHEMA_VERSION
         let saw_q_429 = false
         for f in disk.files {
             assert f.last_any_429_ns >= 0i64
@@ -4624,5 +4625,361 @@ test "qa13_p1_2_physical_dir_symlink_unifies_across_shared_with_and_account_pool
                 assert mpl.assignments[0u64].builder.model == ""
             }
         }
+    }
+}
+
+priv fn rewrite_in_place_test(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    try {
+        std.sys.Fs.write_all(fd, content)?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+test "cold_stress5_p1_1_incremental_cache_detects_atomic_replace_and_inplace_rewrite" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("broute_cs5_p1_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let home_dir = tmp.join("home")?
+        let cache_a = tmp.join("cache_a")?
+        let cache_i = tmp.join("cache_i")?
+        let cache_t = tmp.join("cache_t")?
+        let dup_a = tmp.join("dup_atomic")?
+        let dup_i = tmp.join("dup_inplace")?
+        let dup_t = tmp.join("dup_append")?
+        std.sys.Fs.make_dir_all(home_dir)?
+        std.sys.Fs.make_dir_all(cache_a)?
+        std.sys.Fs.make_dir_all(cache_i)?
+        std.sys.Fs.make_dir_all(cache_t)?
+        std.sys.Fs.make_dir_all(dup_a)?
+        std.sys.Fs.make_dir_all(dup_i)?
+        std.sys.Fs.make_dir_all(dup_t)?
+
+        let ts = ts_ago(std.time.wall_ns(), 10i64)
+        let base_line = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10},\"content\":[]}}\n"
+        let err_line = "{\"timestamp\":\"${ts}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"HTTP 429.\"}\n"
+        let prepended = "${err_line}${base_line}"
+        let append_line = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"m2\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":200,\"output_tokens\":20},\"content\":[]}}\n"
+
+        let run_a = std.path.join(dup_a, "run.jsonl")
+        let run_i = std.path.join(dup_i, "run.jsonl")
+        let run_t = std.path.join(dup_t, "run.jsonl")
+        write_fixture(run_a, base_line)?
+        write_fixture(run_i, base_line)?
+        write_fixture(run_t, base_line)?
+
+        let fleet_a = tmp.join("fleet_a.json")?
+        let fleet_i = tmp.join("fleet_i.json")?
+        let fleet_t = tmp.join("fleet_t.json")?
+        write_fixture(fleet_a, "{\"instances\":[{\"id\":\"a\",\"provider\":\"claude\",\"dir\":${std.json.encode(dup_a)}}]}")?
+        write_fixture(fleet_i, "{\"instances\":[{\"id\":\"a\",\"provider\":\"claude\",\"dir\":${std.json.encode(dup_i)}}]}")?
+        write_fixture(fleet_t, "{\"instances\":[{\"id\":\"a\",\"provider\":\"claude\",\"dir\":${std.json.encode(dup_t)}}]}")?
+
+        provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("HOME", home_dir)
+
+            // 1. Cold scan warms each mode's own cache file so entries are never pruned by sibling modes.
+            for (fp, cdir) in [(fleet_a.clone(), cache_a.clone()), (fleet_i.clone(), cache_i.clone()), (fleet_t.clone(), cache_t.clone())] {
+                std.sys.Env.Test.set("XDG_CACHE_HOME", cdir)
+                std.sys.Stdio.Capture.clear_stdout()
+                assert dispatch_cli(["quota", "--instances", fp.clone(), "--json"]) == 0u8
+                let q0 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert q0.total_recent_429 == 0u64 && q0.total_tokens_5h == 110u64
+            }
+
+            // 2a. Atomic replace (new inode) with larger file prepending a 429 line.
+            let staging = std.path.join(dup_a, "run.jsonl.tmp")
+            write_fixture(staging, prepended)?
+            std.sys.Fs.rename(staging, run_a)?
+
+            // 2b. In-place rewrite (same inode!) with larger file prepending a 429 line.
+            let ino_before = std.sys.Fs.stat(run_i)?.inode
+            rewrite_in_place_test(run_i, prepended)?
+            let ino_after = std.sys.Fs.stat(run_i)?.inode
+            assert ino_before == ino_after
+
+            // 2c. True append control: MUST remain 100% incremental (reads only appended tail!).
+            append_fixture(run_t, append_line)?
+
+            // 3. Verify BOTH atomic replace and in-place rewrite immediately detect 1 429 across cached CLI & MCP!
+            for (fp, cdir) in [(fleet_a.clone(), cache_a.clone()), (fleet_i.clone(), cache_i.clone())] {
+                std.sys.Env.Test.set("XDG_CACHE_HOME", cdir)
+                std.sys.Stdio.Capture.clear_stdout()
+                assert dispatch_cli(["quota", "--instances", fp.clone(), "--json"]) == 0u8
+                let q1 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert q1.total_recent_429 == 1u64
+                assert q1.cache_incremental == 0u64
+                assert q1.accounts[0u64].models[0u64].cooldown_active
+
+                std.sys.Stdio.Capture.clear_stdout()
+                assert dispatch_cli(["pick", "--task", "fix bug", "--instances", fp.clone(), "--json"]) == 0u8
+                let pk = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert pk.status == "unavailable" && pk.model == ""
+
+                std.sys.Stdio.Capture.clear_stdout()
+                assert dispatch_cli(["plan", "--tasks", "fix bug", "--live-quota", "--instances", fp.clone(), "--json"]) == 0u8
+                let pl = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert pl.assignments[0u64].builder.model == ""
+
+                let mcp_cfg = McpConfig {
+                    stats_path: "",
+                    alerts_dir: "",
+                    instances: load_instances_file(fp)?,
+                    has_explicit_instances: true,
+                    policy_path: "",
+                }
+                let .Some(rm_q) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1401,"method":"tools/call","params":{"name":"broute_quota","arguments":{}}}"#) else { assert false; return }
+                let mq = std.json.decode<QuotaReport>(mcp_tool_text(rm_q)?)?
+                assert mq.total_recent_429 == 1u64
+
+                let .Some(rm_p) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1402,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix bug"}}}"#) else { assert false; return }
+                let mp = std.json.decode<McpPickPayload>(mcp_tool_text(rm_p)?)?
+                assert mp.status == "unavailable" && mp.model == ""
+
+                let .Some(rm_pl) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1403,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix bug"]}}}"#) else { assert false; return }
+                let mpl = std.json.decode<PlanReport>(mcp_tool_text(rm_pl)?)?
+                assert mpl.assignments[0u64].builder.model == ""
+            }
+
+            // 4. Verify true append stays incremental (reads only appended tail bytes).
+            std.sys.Env.Test.set("XDG_CACHE_HOME", cache_t)
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["quota", "--instances", fleet_t, "--json"]) == 0u8
+            let qt = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert qt.cache_incremental == 1u64
+            assert qt.bytes_scanned == append_line.len()
+            assert qt.total_tokens_5h == 330u64
+            assert qt.total_recent_429 == 0u64
+        }
+    }
+}
+
+test "cold_stress5_p1_2_single_instance_fleet_spin_check_never_suggests_unconfigured_model" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/cs5_p2_home")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/cs5_p2_cache")
+        let ts = ts_ago(std.time.wall_ns(), 15i64)
+
+        // Case A: 1-instance Claude fleet with 3x HTTP 429. -> no gpt-6.3-astra, recommends pause_for_human!
+        let log_429 = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10},\"content\":[]}}\n"
+        for _ in 0..3 {
+            log_429.push("{\"timestamp\":\"${ts}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"HTTP 429.\"}\n")
+        }
+        write_fixture("/cs5_p2/dup_429/run.jsonl", log_429)?
+        write_fixture("/cs5_p2/fleet_429.json", r#"{"instances":[{"id":"a","provider":"claude","dir":"/cs5_p2/dup_429"}]}"#)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--instances", "/cs5_p2/fleet_429.json", "--json"]) == 0u8
+        let s429 = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert s429.alerts.len() == 1u64
+        assert s429.alerts[0u64].spin_mode == "quota_backoff"
+        assert s429.alerts[0u64].suggested_fallback == ""
+        assert s429.alerts[0u64].recommended_action == "pause_for_human"
+        assert !s429.alerts[0u64].recovery_detail.contains("gpt-6.3-astra")
+
+        let mcp_429 = McpConfig { stats_path: "", alerts_dir: "", instances: load_instances_file("/cs5_p2/fleet_429.json")?, has_explicit_instances: true, policy_path: "" }
+        let .Some(rm_429) = handle_mcp_request(mcp_429, .None, .None, r#"{"jsonrpc":"2.0","id":1411,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{}}}"#) else { assert false; return }
+        let ms429 = std.json.decode<SpinReport>(mcp_tool_text(rm_429)?)?
+        assert ms429.alerts.len() == 1u64
+        assert ms429.alerts[0u64].suggested_fallback == ""
+        assert ms429.alerts[0u64].recommended_action == "pause_for_human"
+        assert !ms429.alerts[0u64].recovery_detail.contains("gpt-6.3-astra")
+
+        // Case B: 1-instance Claude fleet with 5x failing pytest on multi-file task -> never suggests gpt-6.3-astra, recommends pause_for_human!
+        let log_py = "{\"timestamp\":\"${ts}\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Build multi-file auth architecture\"}}\n"
+        for k in 1u64..6u64 {
+            log_py.push("{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"p_${k}\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":200,\"output_tokens\":20},\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_${k}\",\"name\":\"Bash\",\"input\":{\"command\":\"pytest -q\"}}]}}\n")
+            log_py.push("{\"timestamp\":\"${ts}\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_${k}\",\"is_error\":true,\"content\":\"AssertionError: fail\"}]}}\n")
+        }
+        write_fixture("/cs5_p2/dup_py/run.jsonl", log_py)?
+        write_fixture("/cs5_p2/fleet_py.json", r#"{"instances":[{"id":"a","provider":"claude","dir":"/cs5_p2/dup_py"}]}"#)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--instances", "/cs5_p2/fleet_py.json", "--json"]) == 0u8
+        let spy = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert spy.alerts.len() == 1u64
+        assert spy.alerts[0u64].suggested_fallback == ""
+        assert spy.alerts[0u64].recommended_action == "pause_for_human"
+        assert !spy.alerts[0u64].recovery_detail.contains("gpt-6.3-astra")
+
+        let mcp_py = McpConfig { stats_path: "", alerts_dir: "", instances: load_instances_file("/cs5_p2/fleet_py.json")?, has_explicit_instances: true, policy_path: "" }
+        let .Some(rm_py) = handle_mcp_request(mcp_py, .None, .None, r#"{"jsonrpc":"2.0","id":1412,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{}}}"#) else { assert false; return }
+        let mspy = std.json.decode<SpinReport>(mcp_tool_text(rm_py)?)?
+        assert mspy.alerts.len() == 1u64
+        assert mspy.alerts[0u64].suggested_fallback == ""
+        assert mspy.alerts[0u64].recommended_action == "pause_for_human"
+
+        // Case C: 1-instance Claude fleet with 5x failing pytest on tight_fix AND exhausted snapshot -> pause_for_human, never gpt-6.3-astra!
+        let log_tf = "{\"timestamp\":\"${ts}\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Fix parser bug\"}}\n"
+        for k in 1u64..6u64 {
+            log_tf.push("{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"t_${k}\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":200,\"output_tokens\":20},\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_${k}\",\"name\":\"Bash\",\"input\":{\"command\":\"pytest -q\"}}]}}\n")
+            log_tf.push("{\"timestamp\":\"${ts}\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_${k}\",\"is_error\":true,\"content\":\"AssertionError: fail\"}]}}\n")
+        }
+        write_fixture("/cs5_p2/dup_tf/run.jsonl", log_tf)?
+        write_fixture("/cs5_p2/fleet_tf.json", r#"{"instances":[{"id":"a","provider":"claude","dir":"/cs5_p2/dup_tf"}]}"#)?
+        write_fixture("/cs5_p2/u_exh.json", r#"{"schema":1,"accounts":[{"id":"a","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":100}]}]}"#)?
+
+        // Healthy tight_fix on 1-instance Claude fleet selects in-fleet claude-sonnet-5-6 (NEVER gpt-6.3-astra!).
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--instances", "/cs5_p2/fleet_tf.json", "--json"]) == 0u8
+        let stf_ok = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert stf_ok.alerts.len() == 1u64
+        assert stf_ok.alerts[0u64].suggested_fallback == "claude-sonnet-5-6"
+        assert !stf_ok.alerts[0u64].recovery_detail.contains("gpt-6.3-astra")
+
+        // Exhausted tight_fix on 1-instance Claude fleet -> pause_for_human!
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--instances", "/cs5_p2/fleet_tf.json", "--usage-snapshot", "/cs5_p2/u_exh.json", "--json"]) == 0u8
+        let stf_exh = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert stf_exh.alerts.len() == 1u64
+        assert stf_exh.alerts[0u64].suggested_fallback == ""
+        assert stf_exh.alerts[0u64].recommended_action == "pause_for_human"
+    }
+}
+
+test "cold_stress5_p1_3_rejects_spaced_durations_and_non_429_http_statuses" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/cs5_p3_home")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/cs5_p3_cache")
+
+        // Unit checks on has_http_429_token: negatives
+        assert !has_http_429_token("HTTP 500 after 429 ms")
+        assert !has_http_429_token("request took 429 milliseconds")
+        assert !has_http_429_token("timed out after 429 seconds")
+        assert !has_http_429_token("processed 429 tokens")
+        assert !has_http_429_token("read 429 bytes")
+        assert !has_http_429_token("failed after 429 retries")
+        assert !has_http_429_token("status 502 on worker 429")
+        assert !has_http_429_token("status_code: 503 ref 429")
+        assert !has_http_429_token("timed out after 429ms")
+        assert !has_http_429_token("2026-12-31T22:00:00.429Z")
+        assert !has_http_429_token("port 1429 failed")
+
+        // Unit checks on has_http_429_token: positives
+        assert has_http_429_token("HTTP 429")
+        assert has_http_429_token("HTTP 429.")
+        assert has_http_429_token("HTTP 429. Retry later.")
+        assert has_http_429_token("status 429")
+        assert has_http_429_token("429 Too Many Requests")
+        assert has_http_429_token("HTTP 500 then HTTP 429")
+
+        let ts = ts_ago(std.time.wall_ns(), 10i64)
+        let fp_log = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":200,\"output_tokens\":20},\"content\":[]}}\n"
+        fp_log.push("{\"timestamp\":\"${ts}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"HTTP 500 after 429 ms\"}\n")
+        fp_log.push("{\"timestamp\":\"${ts}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"request took 429 milliseconds\"}\n")
+        fp_log.push("{\"timestamp\":\"${ts}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"status_code: 503 ref 429\"}\n")
+        write_fixture("/cs5_p3/fp/run.jsonl", fp_log)?
+
+        let tp_log = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":200,\"output_tokens\":20},\"content\":[]}}\n"
+        tp_log.push("{\"timestamp\":\"${ts}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"HTTP 429.\"}\n")
+        write_fixture("/cs5_p3/tp/run.jsonl", tp_log)?
+
+        // CLI & MCP quota: false-positive log -> 0 429s; control -> 1 429.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["quota", "--no-cache", "--instance", "c:claude:/cs5_p3/fp", "--json"]) == 0u8
+        let q_fp = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert q_fp.total_recent_429 == 0u64 && !q_fp.accounts[0u64].models[0u64].cooldown_active
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["quota", "--no-cache", "--instance", "c:claude:/cs5_p3/tp", "--json"]) == 0u8
+        let q_tp = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert q_tp.total_recent_429 == 1u64 && q_tp.accounts[0u64].models[0u64].cooldown_active
+
+        let mcp_fp = McpConfig { stats_path: "", alerts_dir: "", instances: [InstanceConfig { id: "c", provider: "claude", dir: "/cs5_p3/fp", enabled: true }], has_explicit_instances: true, policy_path: "" }
+        let .Some(rm_fp) = handle_mcp_request(mcp_fp, .None, .None, r#"{"jsonrpc":"2.0","id":1421,"method":"tools/call","params":{"name":"broute_quota","arguments":{}}}"#) else { assert false; return }
+        let mq_fp = std.json.decode<QuotaReport>(mcp_tool_text(rm_fp)?)?
+        assert mq_fp.total_recent_429 == 0u64
+    }
+}
+
+test "cold_stress5_p2_strict_effort_validation_cli_and_mcp" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/cs5_p4_home")
+
+        // CLI invalid effort -> exit 2, stderr names value and allowed values.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch_cli(["pick", "--task", "fix", "--effort", "nonsense", "--json"]) == 2u8
+        let err_txt = std.sys.Stdio.Capture.stderr_text()?
+        assert err_txt.contains("nonsense") && err_txt.contains("medium") && err_txt.contains("high")
+
+        // Empty effort on CLI -> exit 2.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch_cli(["pick", "--task", "fix", "--effort", "", "--json"]) == 2u8
+
+        // Valid uppercase effort normalizes cleanly.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "fix", "--effort", "LOW", "--json"]) == 0u8
+        let pk_low = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pk_low.recommended_effort == "low"
+
+        // MCP invalid effort on broute_pick and broute_plan -> -32602.
+        let mcp_cfg = McpConfig { stats_path: "", alerts_dir: "", instances: Vec.new<InstanceConfig>(), has_explicit_instances: false, policy_path: "" }
+        let .Some(r_bad_pick) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1431,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix","effort":"nonsense"}}}"#) else { assert false; return }
+        assert std.json.Cursor.new(r_bad_pick).field("error")?.field("code")?.as_i64()? == -32602i64
+        assert std.json.Cursor.new(r_bad_pick).field("error")?.field("message")?.as_str()?.contains("nonsense")
+
+        let .Some(r_bad_plan) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1432,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix"],"effort":"nonsense"}}}"#) else { assert false; return }
+        assert std.json.Cursor.new(r_bad_plan).field("error")?.field("code")?.as_i64()? == -32602i64
+
+        // Valid MCP effort -> succeeds cleanly.
+        let .Some(r_ok_pick) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1433,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix","effort":"medium"}}}"#) else { assert false; return }
+        let mp_ok = std.json.decode<McpPickPayload>(mcp_tool_text(r_ok_pick)?)?
+        assert mp_ok.recommended_effort == "medium"
+    }
+}
+
+test "cold_stress5_bonus_q2_malformed_resets_at_string_skipped_preserving_valid_sibling" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/cs5_q2_home")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/cs5_q2_cache")
+        let ts = ts_ago(std.time.wall_ns(), 10i64)
+        write_fixture("/cs5_q2/codex/s.jsonl", "{\"timestamp\":\"${ts}\",\"type\":\"token_usage_record\",\"payload\":{\"model\":\"gpt-6.3-astra\",\"usage\":{\"input_tokens\":200}}}\n")?
+
+        let snap_bad_str = r#"{"schema":1,"collected_at":"2026-12-31T00:00:00Z","accounts":[
+            {"id":"a","provider":"codex","status":"ok","windows":[
+                {"kind":"session","used_percent":100,"resets_at":"bad"},
+                {"kind":"session","used_percent":15,"resets_at":"2099-01-01T00:00:00Z"}
+            ]}
+        ]}"#
+        let snap_bad_num = r#"{"schema":1,"collected_at":"2026-12-31T00:00:00Z","accounts":[
+            {"id":"a","provider":"codex","status":"ok","windows":[
+                {"kind":"session","used_percent":100,"resets_at":12345},
+                {"kind":"session","used_percent":15,"resets_at":"2099-01-01T00:00:00Z"}
+            ]}
+        ]}"#
+        write_fixture("/cs5_q2/bad_str.json", snap_bad_str)?
+        write_fixture("/cs5_q2/bad_num.json", snap_bad_num)?
+
+        // Both loaders skip the malformed window and preserve the 15%-used (85%-remaining) sibling.
+        for spath in ["/cs5_q2/bad_str.json", "/cs5_q2/bad_num.json"] {
+            let loaded = load_usage_snapshot(spath, .None)
+            assert loaded.schema == 1u64 && loaded.accounts.len() == 1u64
+            assert loaded.accounts[0u64].windows.len() == 1u64
+            assert loaded.accounts[0u64].windows[0u64].used_percent == .Some(15.0)
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["quota", "--no-cache", "--instance", "a:codex:/cs5_q2/codex", "--usage-snapshot", spath.clone(), "--json"]) == 0u8
+            let qrep = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert qrep.accounts.len() == 1u64 && qrep.accounts[0u64].headroom_pct == .Some(85.0)
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["pick", "--task", "fix bug", "--instance", "a:codex:/cs5_q2/codex", "--usage-snapshot", spath.clone(), "--json"]) == 0u8
+            let pk = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert pk.status == "ok" && pk.model == "gpt-6.3-astra" && pk.quota_headroom_pct == .Some(85.0)
+
+            std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", spath)
+            let mcp_cfg = McpConfig { stats_path: "", alerts_dir: "", instances: [InstanceConfig { id: "a", provider: "codex", dir: "/cs5_q2/codex", enabled: true }], has_explicit_instances: true, policy_path: "" }
+            let .Some(rm_p) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1441,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix bug"}}}"#) else { assert false; return }
+            let mp = std.json.decode<McpPickPayload>(mcp_tool_text(rm_p)?)?
+            assert mp.status == "ok" && mp.model == "gpt-6.3-astra" && mp.quota_headroom_pct == .Some(85.0)
+        }
+        std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "")
     }
 }

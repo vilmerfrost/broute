@@ -117,7 +117,7 @@ priv fn mcp_initialize_result() -> str {
 priv fn mcp_tools_list_result() -> str {
     let b = std.bytes.Bytes.with_capacity(3072u64)
     b.push_str("{\"tools\":[")
-    b.push_str("{\"name\":\"broute_pick\",\"description\":\"Supply task, role, lang or cross_audit_of. Advisory fleet qualification-before-quota picker with decision receipts and cross-model QA support. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"role\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"session\":{\"type\":\"string\"},\"task\":{\"type\":\"string\"},\"files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"explicit_model\":{\"type\":\"string\"},\"cross_audit_of\":{\"type\":\"string\",\"description\":\"Exclude this model's family to select a cross-model QA reviewer\"},\"qa_for\":{\"type\":\"string\",\"description\":\"Alias for cross_audit_of\"},\"explain\":{\"type\":\"boolean\",\"description\":\"Include reasons and runner_up_deltas\"},\"tag\":{\"type\":\"string\"},\"compact\":{\"type\":\"boolean\"},\"live_quota\":{\"type\":\"boolean\"},\"quota_json\":{\"type\":\"string\"}}}},")
+    b.push_str("{\"name\":\"broute_pick\",\"description\":\"Supply task, role, lang or cross_audit_of. Advisory fleet qualification-before-quota picker with decision receipts and cross-model QA support. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"role\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\",\"enum\":[\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\",\"max\",\"ultra\"]},\"session\":{\"type\":\"string\"},\"task\":{\"type\":\"string\"},\"files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"explicit_model\":{\"type\":\"string\"},\"cross_audit_of\":{\"type\":\"string\",\"description\":\"Exclude this model's family to select a cross-model QA reviewer\"},\"qa_for\":{\"type\":\"string\",\"description\":\"Alias for cross_audit_of\"},\"explain\":{\"type\":\"boolean\",\"description\":\"Include reasons and runner_up_deltas\"},\"tag\":{\"type\":\"string\"},\"compact\":{\"type\":\"boolean\"},\"live_quota\":{\"type\":\"boolean\"},\"quota_json\":{\"type\":\"string\"}}}},")
     b.push_str("{\"name\":\"broute_plan\",\"description\":\"Balance parallel multi-agent tasks across healthy provider pools with optional cross-model QA pairing. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"tasks\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"List of tasks in the parallel wave\"},\"with_qa\":{\"type\":\"boolean\",\"description\":\"Pair each builder with a different-family cross-model QA reviewer\"},\"max_per_pool\":{\"type\":\"integer\",\"description\":\"Optional max concurrent assignments per pool\"},\"role\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"},\"tag\":{\"type\":\"string\"},\"live_quota\":{\"type\":\"boolean\"},\"quota_json\":{\"type\":\"string\"}},\"required\":[\"tasks\"]}},")
     b.push_str("{\"name\":\"broute_doctor\",\"description\":\"Read-only health check for policy, instances, T3 DB/WAL, quota cache, usage snapshot freshness, skill matrix and spin alerts.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"t3_db\":{\"type\":\"string\"},\"usage_snapshot\":{\"type\":\"string\"},\"alerts_dir\":{\"type\":\"string\"}}}},")
     b.push_str("{\"name\":\"broute_spin_check\",\"description\":\"Detect spinning sessions (failing_tool_loop, edit_oscillation, context_thrash, quota_backoff, read_loop) with concrete recovery actions. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"hours\":{\"type\":\"integer\"},\"session\":{\"type\":\"string\"},\"from_alerts_dir\":{\"type\":\"boolean\"}}}},")
@@ -161,7 +161,20 @@ priv fn handle_tool_pick(
         if args.kind()? is .Object {
             req.role = args.opt_str("role")? ?? ""
             req.language = args.opt_str("lang")? ?? ""
-            req.effort = args.opt_str("effort")? ?? ""
+            if args.opt_str("effort")? is .Some(raw_eff) {
+                if raw_eff != "" {
+                    match normalize_effort(raw_eff) {
+                        .Some(norm) => { req.effort = norm },
+                        .None => {
+                            return mcp_jsonrpc_err(
+                                id_raw,
+                                -32602i64,
+                                "Invalid params: invalid effort '${raw_eff}' (expected one of: ${ALLOWED_EFFORT_VALUES})",
+                            )
+                        },
+                    }
+                }
+            }
             req.session = args.opt_str("session")? ?? ""
             let ca_opt = args.opt_str("cross_audit_of")?
             let qa_opt = args.opt_str("qa_for")?
@@ -387,6 +400,15 @@ priv fn handle_tool_plan(
         }
         role = args.opt_str("role")? ?? ""
         lang = args.opt_str("lang")? ?? ""
+        if args.opt_str("effort")? is .Some(raw_eff) {
+            if raw_eff != "" && normalize_effort(raw_eff).is_none() {
+                return mcp_jsonrpc_err(
+                    id_raw,
+                    -32602i64,
+                    "Invalid params: invalid effort '${raw_eff}' (expected one of: ${ALLOWED_EFFORT_VALUES})",
+                )
+            }
+        }
         tag = (args.opt_str("tag")? ?? "").trim()
         live_quota = args.bool_or("live_quota", false)?
         quota_json_path = args.opt_str("quota_json")? ?? ""

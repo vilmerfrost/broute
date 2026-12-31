@@ -59,11 +59,21 @@ priv fn collect_model_lists(root: std.json.Cursor, mut names: Vec<str>) fails { 
     }
 }
 
-priv fn snapshot_window(w: std.json.Cursor) -> UsageWindow fails { std.json.Bad } {
+priv fn snapshot_window(w: std.json.Cursor) -> UsageWindow fails { std.json.Bad, std.Malformed } {
     let kind = w.str_or("kind", "")?
     let model = w.opt_str("model")?
     let used_percent = w.opt_f64("used_percent")?
     let resets_at = w.opt_str("resets_at")?
+    if resets_at is .Some(raw_ts) {
+        if raw_ts == "" {
+            resets_at = .None
+        } else {
+            let trimmed_ts = raw_ts.trim()
+            let parsed = std.time.parse_rfc3339(trimmed_ts)?
+            if parsed.ns <= 0i64 { fail std.Malformed { at: 0u64 } }
+            resets_at = .Some(trimmed_ts)
+        }
+    }
     let pace = try { w.opt_str("pace")? } catch { std.json.Bad { .. } => .None }
     UsageWindow {
         kind: kind,
@@ -88,7 +98,7 @@ priv fn snapshot_account(item: std.json.Cursor) -> UsageAccount fails { std.json
     if item.get_field("windows")? is .Some(windows) {
         let wcur = windows
         while wcur.next_elem()? is .Some(w) {
-            let win = try { snapshot_window(w)? } catch { std.json.Bad { .. } => continue }
+            let win = try { snapshot_window(w)? } catch { std.json.Bad { .. } | std.Malformed { .. } => continue }
             a.windows.push(move win)
         }
     }
@@ -337,6 +347,7 @@ pub fn apply_usage(data: UsageSnapshot, id: str, provider: str, mapped: str,
             if !window_applies(name, model) { continue }
         } else if !is_acct_win { continue }
         let .Some(used) = w.used_percent else { continue }
+        if w.resets_at is .Some(raw_ts) && raw_ts != "" && usage_time(w.resets_at) <= 0i64 { continue }
         if usage_window_expired(w, now) { continue }
         let expires_ns = usage_time(w.resets_at)
         let w_reset: Option<str> = if expires_ns > 0i64 { w.resets_at.clone() } else { .None }

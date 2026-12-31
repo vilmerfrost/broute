@@ -23,7 +23,7 @@ Routing     --pin-model ID  --allow-model ID  --exclude-model PATTERN  --no-supe
 Sources     --claude-dir PATH  --codex-dir PATH  --instance-map PATH  --usage-snapshot PATH
 
 pick        --task TEXT | --role ROLE | --lang LANG | --cross-audit-of MODEL
-            [--explain] [--qa-for MODEL] [--effort LEVEL] [--files A,B] [--tag TAG]
+            [--explain] [--qa-for MODEL] [--effort minimal|low|medium|high|xhigh|max|ultra] [--files A,B] [--tag TAG]
             [--session PATH] [--stats PATH] [--verbose|--candidates] [--matrix PATH]
             [--outcomes PATH] [--no-auto-learn] [--quota-json PATH|--live-quota]
             [--no-quota-cache]
@@ -560,6 +560,8 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     let has_audit_flag: bool = false
     let audit_first: str = ""
     let audit_conflict: Option<(str, str)> = .None
+    let has_effort_flag: bool = false
+    let raw_effort: str = ""
 
     let i: u64 = 1u64
     while i < args.len() {
@@ -581,7 +583,8 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         } else if take_opt_val(args, mut i, "--lang") is .Some(v) {
             req.language = v
         } else if take_opt_val(args, mut i, "--effort") is .Some(v) {
-            req.effort = v
+            has_effort_flag = true
+            raw_effort = v
         } else if take_opt_val(args, mut i, "--session") is .Some(v) {
             req.session = v
         } else if take_opt_val(args, mut i, "--matrix") is .Some(v) {
@@ -651,6 +654,20 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             return 2u8
         }
         i = i + 1u64
+    }
+
+    if has_effort_flag {
+        match normalize_effort(raw_effort) {
+            .Some(norm) => { req.effort = norm },
+            .None => {
+                let msg = "broute pick: invalid --effort value '${raw_effort}' (expected one of: ${ALLOWED_EFFORT_VALUES})"
+                write_stderr(msg)
+                if as_json {
+                    let _ = write_stdout("${std.json.encode(CliErrorPayload { error: msg, code: 2u8 })}\n")
+                }
+                return 2u8
+            },
+        }
     }
 
     if audit_conflict is .Some((first_v, second_v)) {

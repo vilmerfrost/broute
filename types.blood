@@ -643,13 +643,132 @@ priv fn is_ascii_alpha(b: u8) -> bool {
     (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
 }
 
+priv fn is_ascii_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn is_hard_unit_word(w: str) -> bool {
+    w == "ms" || w == "msec" || w == "msecs" || w == "millisecond" || w == "milliseconds"
+        || w == "us" || w == "usec" || w == "usecs" || w == "microsecond" || w == "microseconds"
+        || w == "ns" || w == "nsec" || w == "nsecs" || w == "nanosecond" || w == "nanoseconds"
+        || w == "s" || w == "sec" || w == "secs" || w == "second" || w == "seconds"
+        || w == "min" || w == "mins" || w == "minute" || w == "minutes"
+        || w == "hr" || w == "hrs" || w == "hour" || w == "hours"
+        || w == "b" || w == "byte" || w == "bytes" || w == "kb" || w == "mb" || w == "gb" || w == "tb"
+        || w == "token" || w == "tokens" || w == "row" || w == "rows"
+        || w == "line" || w == "lines" || w == "item" || w == "items"
+        || w == "attempt" || w == "attempts" || w == "retries"
+}
+
+priv fn is_duration_preposition(w: str) -> bool {
+    w == "after" || w == "took" || w == "in" || w == "for" || w == "within"
+        || w == "elapsed" || w == "latency" || w == "duration" || w == "timeout"
+        || w == "port" || w == "line" || w == "row" || w == "id" || w == "pid"
+}
+
+priv fn following_ascii_word_lower(raw: [u8], pos: u64) -> str {
+    let n = raw.len()
+    let p = pos
+    while p < n && is_ascii_space(raw[p]) { p = p + 1u64 }
+    if p >= n || !is_ascii_alpha(raw[p]) { return "" }
+    let q = p
+    while q < n && is_ascii_alpha(raw[q]) { q = q + 1u64 }
+    if q < n && (is_ascii_digit(raw[q]) || raw[q] == 95u8) { return "" }
+    ascii_lower_str(std.text.from_utf8_lossy(raw[p..q]))
+}
+
+priv fn preceding_ascii_word_lower(raw: [u8], pos: u64) -> str {
+    let p = pos
+    while p > 0u64 && is_ascii_space(raw[p - 1u64]) { p = p - 1u64 }
+    if p == 0u64 || !is_ascii_alpha(raw[p - 1u64]) { return "" }
+    let q = p
+    while q > 0u64 && is_ascii_alpha(raw[q - 1u64]) { q = q - 1u64 }
+    if q > 0u64 && (is_ascii_digit(raw[q - 1u64]) || raw[q - 1u64] == 95u8) { return "" }
+    ascii_lower_str(std.text.from_utf8_lossy(raw[q..p]))
+}
+
+priv fn has_http_status_label_before(raw: [u8], pos: u64, allow_code: bool) -> bool {
+    let p = pos
+    while p > 0u64 && (is_ascii_space(raw[p - 1u64]) || raw[p - 1u64] == 58u8 || raw[p - 1u64] == 61u8
+        || (allow_code && (raw[p - 1u64] == 40u8 || raw[p - 1u64] == 91u8 || raw[p - 1u64] == 45u8))) {
+        p = p - 1u64
+    }
+    if p == 0u64 { return false }
+    let prefix = raw[0..p]
+    let labels: Vec<str> = if allow_code {
+        ["http/1.0", "http/1.1", "http/2.0", "http/2", "http/3", "http",
+            "http_status", "httpstatus", "status_code", "statuscode", "status",
+            "error_code", "errorcode", "code", "rate_limit_error", "rate_limit", "ratelimit"]
+    } else {
+        ["http/1.0", "http/1.1", "http/2.0", "http/2", "http/3", "http",
+            "http_status", "httpstatus", "status_code", "statuscode", "status"]
+    }
+    for lbl in labels {
+        let lb: [u8] = lbl
+        if p >= lb.len() && bytes_ends_with_ci(prefix, lb) {
+            let start = p - lb.len()
+            let left_boundary = start == 0u64 || (!is_ascii_alpha(raw[start - 1u64]) && !is_ascii_digit(raw[start - 1u64]) && raw[start - 1u64] != 95u8)
+            if left_boundary { return true }
+        }
+    }
+    false
+}
+
+priv fn has_rate_limit_phrase_after(raw: [u8], pos: u64) -> bool {
+    let n = raw.len()
+    let p = pos
+    while p < n && (is_ascii_space(raw[p]) || raw[p] == 58u8 || raw[p] == 45u8 || raw[p] == 44u8) {
+        p = p + 1u64
+    }
+    if p >= n { return false }
+    let tail = raw[p..n]
+    for phrase in ["too many requests", "rate limit", "rate_limit", "throttl", "quota", "overloaded"] {
+        let pb: [u8] = phrase
+        if tail.len() >= pb.len() && bytes_ends_with_ci(tail[0..pb.len()], pb) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_explicit_non_429_http_status(raw: [u8]) -> bool {
+    let n = raw.len()
+    if n < 3u64 { return false }
+    let i = 0u64
+    while i + 3u64 <= n {
+        let d0 = raw[i]
+        let d1 = raw[i + 1u64]
+        let d2 = raw[i + 2u64]
+        if d0 >= 49u8 && d0 <= 53u8 && is_ascii_digit(d1) && is_ascii_digit(d2)
+            && !(d0 == 52u8 && d1 == 50u8 && d2 == 57u8)
+        {
+            let left_ok = i == 0u64 || {
+                let b = raw[i - 1u64]
+                !is_ascii_digit(b) && !is_ascii_alpha(b) && b != 46u8
+            }
+            let right_ok = i + 3u64 == n || {
+                let b = raw[i + 3u64]
+                !is_ascii_digit(b) && !is_ascii_alpha(b)
+                    && !(b == 46u8 && i + 4u64 < n && is_ascii_digit(raw[i + 4u64]))
+            }
+            if left_ok && right_ok && has_http_status_label_before(raw, i, false) {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
 // Match HTTP 429 only on clean token boundaries so fractional timestamps like
-// `.429Z`, durations like `429ms`, decimals like `429.5`, larger numbers like
-// `1429`, or hex/UUIDs never manufacture a fake rate-limit hit, while trailing
-// sentence punctuation such as `"HTTP 429. Retry later."` matches cleanly.
+// `.429Z`, durations like `429ms` or `429 ms` or `429 milliseconds`, decimals like
+// `429.5`, larger numbers like `1429`, duration prepositions (`after 429`, `took 429`),
+// non-429 HTTP statuses (`HTTP 500 after 429 ms`), or hex/UUIDs never manufacture a
+// fake rate-limit hit, while trailing sentence punctuation (`"HTTP 429."`) matches cleanly.
 pub fn has_http_429_token(raw: [u8]) -> bool {
     let n = raw.len()
     if n < 3u64 { return false }
+    let has_other_http = has_explicit_non_429_http_status(raw)
     let i = 0u64
     while i + 3u64 <= n {
         if raw[i] == 52u8 && raw[i + 1u64] == 50u8 && raw[i + 2u64] == 57u8 {
@@ -662,7 +781,17 @@ pub fn has_http_429_token(raw: [u8]) -> bool {
                 !is_ascii_digit(b) && !is_ascii_alpha(b)
                     && !(b == 46u8 && i + 4u64 < n && is_ascii_digit(raw[i + 4u64]))
             }
-            if left_ok && right_ok { return true }
+            if left_ok && right_ok {
+                let http_paired = has_http_status_label_before(raw, i, true)
+                    || has_rate_limit_phrase_after(raw, i + 3u64)
+                let next_w = following_ascii_word_lower(raw, i + 3u64)
+                let prev_w = preceding_ascii_word_lower(raw, i)
+                let bad_unit = is_hard_unit_word(next_w) || (next_w == "retry" && !http_paired)
+                let bad_prep = is_duration_preposition(prev_w) && !http_paired
+                if !bad_unit && !bad_prep && (!has_other_http || http_paired) {
+                    return true
+                }
+            }
         }
         i = i + 1u64
     }

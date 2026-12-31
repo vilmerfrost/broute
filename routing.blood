@@ -193,6 +193,17 @@ pub fn restricted_review(role: str, task: str, lang: str, q: QualityPolicy) -> b
     false
 }
 
+pub const ALLOWED_EFFORT_VALUES: str = "minimal, low, medium, high, xhigh, max, ultra"
+
+pub fn normalize_effort(raw: str) -> Option<str> {
+    let level = ascii_lower_str(raw.trim())
+    if level == "minimal" || level == "low" || level == "medium" || level == "high"
+        || level == "xhigh" || level == "max" || level == "ultra" {
+        return .Some(level)
+    }
+    .None
+}
+
 pub fn choose_effort(role: str, task: str, override_effort: str, q: QualityPolicy) -> str {
     let requested = if override_effort != "" { override_effort.clone() } else { q.worker_effort.clone() }
     if !review_role(role) {

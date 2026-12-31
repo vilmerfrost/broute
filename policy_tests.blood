@@ -84,7 +84,7 @@ test "default_policy_watch_spin_and_mcp_refresh_fallbacks_and_quota" {
         write_fixture("/logs/active.jsonl", lines)?
         let ts = ts_ago(std.time.wall_ns(), 60)
         write_fixture("/usage/log.jsonl", "{\"type\":\"assistant\",\"timestamp\":\"$ts\",\"message\":{\"id\":\"a\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10},\"content\":[]}}\n")?
-        let cfg = McpConfig { stats_path: "", alerts_dir: "", instances: instances_from_legacy_dirs("/usage", ""), policy_path: "" }
+        let cfg = McpConfig { stats_path: "", alerts_dir: "", instances: instances_from_legacy_dirs("/usage", "/logs"), policy_path: "" }
         let spin = r#"{"id":1,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{"session":"/logs/active.jsonl"}}}"#
         let quota = r#"{"id":2,"method":"tools/call","params":{"name":"broute_quota"}}"#
         for expected in ["gpt-6.3-astra", "gpt-6.4-astra"] {
