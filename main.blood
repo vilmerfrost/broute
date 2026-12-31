@@ -402,7 +402,7 @@ priv fn cmd_spin_check(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
     let pin_models: Vec<str> = Vec.new<str>()
     let allow_models: Vec<str> = Vec.new<str>()
     let no_supersede: bool = false
-    let hours: u64 = 48u64
+    let hours: u64 = DEFAULT_SPIN_HOURS
     let session_path: str = ""
     let as_json: bool = false
 
@@ -449,6 +449,20 @@ priv fn cmd_spin_check(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
         i = i + 1u64
     }
 
+    if session_path.len() > 0u64 {
+        match validate_readable_session_file(session_path) {
+            .Ok(resolved) => { session_path = resolved },
+            .Err(detail) => {
+                let msg = redact_home_paths("broute spin-check: ${detail}")
+                write_stderr(msg)
+                if as_json {
+                    let _ = write_stdout("${std.json.encode(CliErrorPayload { error: msg, code: 2u8 })}\n")
+                }
+                return 2u8
+            },
+        }
+    }
+
     let insts: Vec<InstanceConfig> = if session_path.len() > 0u64 && !has_explicit_sources {
         Vec.new<InstanceConfig>()
     } else {
@@ -470,12 +484,7 @@ priv fn cmd_spin_check(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
     }
 
     let rep = run_spin_check_instances(insts, hours, session_path, policy_opt)
-    let has_qb = for a in rep.alerts { if a.spin_mode == "quota_backoff" { break true } } else { false }
-    if has_qb {
-        let q = cached_quota_for_policy(insts, default_quota_cache_path(), policy_opt)
-        let u = load_usage_snapshot("", policy_opt)
-        enrich_spin_report_pools(mut rep, q, u, insts, policy_opt)
-    }
+    enrich_spin_report_for_instances(mut rep, insts, policy_opt)
     if as_json {
         let pretty: str = pretty_json(std.json.encode(rep))
         return write_stdout("${pretty}\n")

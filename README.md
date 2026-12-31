@@ -9,7 +9,7 @@
 
 `pick` reads an existing T3 matrix without waiting for a refresh. Run `broute matrix` to refresh a stale matrix. `quota --json` groups models under `accounts[].models`. Read `shared_pool` once per account and treat null headroom as unknown.
 
-Use `broute COMMAND --help` for usage. Invalid flags, repeated single-value options and missing inputs exit 2 with a command-specific example. A quoted task may start with another tool's flag. An empty `--files ""` means there are no changed files. Unavailable picks report counts for exhaustion, cooldowns, policy blocks and declines, plus the earliest known reset.
+Use `broute COMMAND --help` for usage. Exit codes: `0` on success; `1` on runtime/I/O errors, unreadable or malformed config/data files (`--policy`, `--quota-json`, `--instances`, `--instance-map`, `--stats`, `--file`, `--matrix`, `pick --session`), or `doctor` error checks; `2` on invalid flags, repeated single-value options, conflicting options, missing required arguments, invalid option values, or missing/unreadable `spin-check --session` files (with a command-specific example on stderr). A quoted task may start with another tool's flag. An empty `--files ""` means there are no changed files. Unavailable picks report counts for exhaustion, cooldowns, policy blocks and declines, plus the earliest known reset.
 
 Use `--lang go`, `--lang c`, `golang` or a filename to identify Go or C. Plain words such as “go”, “props”, “author” and “format” no longer trigger unrelated routes. TSX and JSX files select UI work while keeping their TypeScript or JavaScript language.
 
@@ -287,7 +287,7 @@ The first scan builds a private cache in `$XDG_CACHE_HOME/broute/quota-cache.jso
 
 ## Stuck agents
 
-`broute spin-check` looks through the last 48 hours of transcripts. Here a test session failed the same way five times (output trimmed):
+`broute spin-check` (and MCP `broute_spin_check`) looks through the last 48 hours of transcripts by default. Supplying a missing or unreadable `--session` path exits `2` in CLI (JSON error with `--json`) and returns JSON-RPC `-32602` in MCP. Here a test session failed the same way five times (output trimmed):
 
 ```console
 $ broute spin-check --session stuck.jsonl

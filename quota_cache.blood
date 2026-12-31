@@ -67,6 +67,7 @@ pub struct CachedQuotaFile {
     pub codex_cum_cached: u64 = 0u64,
     pub codex_cum_out: u64 = 0u64,
     pub saw_any_usage: bool = false,
+    pub last_any_429_ns: i64 = 0i64,
     @std.Json(omit_empty)
     pub models: Vec<CachedFileModelStat> = Vec.new<CachedFileModelStat>(),
 }

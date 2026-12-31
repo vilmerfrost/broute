@@ -289,7 +289,12 @@ pub fn overlay_usage(data: UsageSnapshot, policy: Option<PolicyConfig>, now: i64
             cooldown: !expired && e.cooldown_active,
         }
         let eff = effective_entry_pool(e, policy, pool_map)
-        let mapped = if eff != "" && (eff != default_pool(id, e.provider) || pool_override(policy, id, e.instance_id) != "") {
+        let prov = normalize_provider_str(e.provider, e.model)
+        let is_exp = e.account_pool != ""
+            || pool_override(policy, e.provider_instance_id, e.instance_id) != ""
+            || (prov != "" && e.instance_id != "" && pool_map.explicit_provider_instances.contains(provider_scoped_key(prov, e.instance_id)))
+            || (prov != "" && e.provider_instance_id != "" && pool_map.explicit_provider_instances.contains(provider_scoped_key(prov, e.provider_instance_id)))
+        let mapped = if eff != "" && is_exp {
             eff
         } else {
             ""

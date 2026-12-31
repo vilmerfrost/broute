@@ -501,13 +501,13 @@ priv fn handle_tool_spin_check(
         return mcp_tool_result(id_raw, std.json.encode(payload), false)
     }
 
-    let hours: u64 = 24u64
+    let hours: u64 = DEFAULT_SPIN_HOURS
     let session: str = ""
     let from_alerts_dir: bool = false
 
     if args_opt is .Some(args) {
         if args.kind()? is .Object {
-            hours = args.u64_or("hours", 24u64)?
+            hours = args.u64_or("hours", DEFAULT_SPIN_HOURS)?
             if args.opt_str("session")? is .Some(s) { session = s }
             from_alerts_dir = args.bool_or("from_alerts_dir", false)?
         }
@@ -525,12 +525,17 @@ priv fn handle_tool_spin_check(
         return mcp_tool_result(id_raw, std.json.encode(payload), false)
     }
 
-    let rep = run_spin_check_instances(clone_instances(cfg.instances), hours, session, policy_opt)
-    let has_qb = for a in rep.alerts { if a.spin_mode == "quota_backoff" { break true } } else { false }
-    if has_qb {
-        let q = cached_quota_for_policy(cfg.instances, default_quota_cache_path(), policy_opt)
-        enrich_spin_report_pools(mut rep, q, load_usage_snapshot("", policy_opt), cfg.instances, policy_opt)
+    if session.len() > 0u64 {
+        match validate_readable_session_file(session) {
+            .Ok(resolved) => { session = resolved },
+            .Err(detail) => {
+                return mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: ${detail}")
+            },
+        }
     }
+
+    let rep = run_spin_check_instances(clone_instances(cfg.instances), hours, session, policy_opt)
+    enrich_spin_report_for_instances(mut rep, cfg.instances, policy_opt)
     info.code = 0
     mcp_tool_result(id_raw, std.json.encode(rep), false)
 }

@@ -59,6 +59,7 @@ priv struct FileQuotaState {
     pub codex_cum_cached: u64 = 0u64,
     pub codex_cum_out: u64,
     pub saw_any_usage: bool,
+    pub last_any_429_ns: i64 = 0i64,
     pub bytes_scanned: u64,
     pub malformed_lines: u64,
 }
@@ -172,6 +173,7 @@ priv fn quota_line_interesting(line: [u8]) -> bool {
     if bytes_contains(line, "\"usage\"") { return true }
     if bytes_contains(line, "\"token_count\"") { return true }
     if bytes_contains(line, "\"isApiErrorMessage\"") { return true }
+    if bytes_contains(line, "\"error\"") && is_rate_limit_text(line) { return true }
     false
 }
 
@@ -236,6 +238,9 @@ priv fn add_429_to_agg(
     cutoff_7d_ns: i64,
     cooldown_cutoff_ns: i64,
 ) {
+    if ts_ns > fs.last_any_429_ns {
+        fs.last_any_429_ns = ts_ns
+    }
     if model.len() == 0u64 || model == "<synthetic>" { return }
     let in_7d: bool = cutoff_7d_ns <= 0i64 || ts_ns >= cutoff_7d_ns
     let in_5h: bool = cutoff_5h_ns <= 0i64 || ts_ns >= cutoff_5h_ns
@@ -694,6 +699,15 @@ priv fn process_quota_line(
             return
         }
 
+        if top_type.len() == 0u64 && cur.opt_field("error")?.is_some() && is_rate_limit_text(line) {
+            let row_model = fs.primary_model.clone()
+            if cur.opt_str_raw("model")? is .Some(mraw) && mraw.len() > 0u64 {
+                row_model = std.text.from_utf8_lossy(mraw)
+            }
+            add_429_to_agg(mut agg, mut fs, row_model, ts_ns, cutoff_5h_ns, cutoff_7d_ns, cooldown_cutoff_ns)
+            return
+        }
+
         process_codex_quota(mut fs, mut agg, cur, top_type, ts_ns, cutoff_5h_ns, cutoff_7d_ns, cooldown_cutoff_ns)?
     } catch {
         std.json.Bad { .. } => {
@@ -941,6 +955,7 @@ priv fn restore_file_state_from_cache(
     fs.codex_cum_cached = cached.codex_cum_cached
     fs.codex_cum_out = cached.codex_cum_out
     fs.saw_any_usage = cached.saw_any_usage
+    fs.last_any_429_ns = cached.last_any_429_ns
     for mid in cached.recent_msg_ids {
         let _ = record_seen_msg_id(mut fs, mid)
     }
@@ -1037,6 +1052,7 @@ priv fn build_cached_file_entry(
         codex_cum_cached: fs.codex_cum_cached,
         codex_cum_out: fs.codex_cum_out,
         saw_any_usage: fs.saw_any_usage,
+        last_any_429_ns: fs.last_any_429_ns,
         models: models,
     }
 }
@@ -1646,6 +1662,137 @@ pub fn run_quota_instances(
     policy_opt: Option<PolicyConfig>,
 ) -> QuotaReport needs { std.sys.Fs, std.sys.Clock } {
     run_quota_instances_cached(instances, window_hours, weekly_days, policy_opt, "", "")
+}
+
+// Read-only quota/429 scan for spin-check pool enrichment.
+// Reuses unchanged entries from cache_path when present without overwriting the
+// cache, and scans any cold/uncached/appended transcripts live so recent 429s
+// block rate-limited alternatives even on an empty cache.
+pub fn scan_quota_readonly_for_spin(
+    instances: Vec<InstanceConfig>,
+    policy_opt: Option<PolicyConfig>,
+    cache_path: str,
+) -> Option<QuotaSnapshot> needs { std.sys.Fs, std.sys.Clock } {
+    let now_ns: i64 = std.time.wall_ns()
+    let cutoff_5h_ns = window_cutoff(now_ns, 5u64, 3600i64)
+    let cutoff_7d_ns = window_cutoff(now_ns, 7u64, 86400i64)
+    let cd_span: i64 = COOLDOWN_WINDOW_SECS * 1000000000i64
+    let cooldown_cutoff_ns: i64 = if now_ns > cd_span { now_ns - cd_span } else { 0i64 }
+    let file_cutoff_ns = std.num.min(cutoff_5h_ns, cutoff_7d_ns)
+
+    let tags_by_inst: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    for inst in instances {
+        if !inst.enabled || inst.dir.len() == 0u64 { continue }
+        let tkey = "${normalize_provider_str(inst.provider, "")}:${inst.id}"
+        tags_by_inst.insert(tkey, inst.role_tags.clone())
+    }
+    let files = files_for_roots(instances, file_cutoff_ns)
+    if files.is_empty() { return .None }
+
+    let cache_enabled = cache_path.len() > 0u64
+    let cached_map: Map<str, CachedQuotaFile> = if cache_enabled {
+        load_quota_cache(cache_path, 5u64, 7u64)
+    } else {
+        Map.new<str, CachedQuotaFile>()
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(STREAM_BUF_CAP)
+    let agg: Map<str, ModelQuotaAgg> = Map.new<str, ModelQuotaAgg>()
+    let raw_429_insts: Map<str, (str, str)> = Map.new<str, (str, str)>()
+
+    for fe in files {
+        let prov_str = normalize_provider_str(provider_name(fe.provider), "")
+        let fkey = "${prov_str}:${fe.instance_id}"
+        let rtags: Vec<str> = tags_by_inst.lookup(fkey) ?? Vec.new<str>()
+        let cur_mtime_sec: i64 = fe.mtime_ns / 1000000000i64
+        let cached_opt: Option<CachedQuotaFile> = if cache_enabled {
+            cached_map.remove(fe.path)
+        } else {
+            .None
+        }
+
+        let reuse_exact: bool = false
+        let resume_entry: Option<CachedQuotaFile> = .None
+        if cached_opt is .Some(prev) {
+            let stale_5h = cutoff_5h_ns > 0i64 && fe.mtime_ns > 0i64 && fe.mtime_ns < cutoff_5h_ns && cached_file_has_5h_activity(prev)
+            if !stale_5h && prev.mtime_sec == cur_mtime_sec && prev.size_bytes == fe.size {
+                reuse_exact = true
+                if prev.last_any_429_ns >= cooldown_cutoff_ns {
+                    raw_429_insts.insert(fkey.clone(), (fe.instance_id.clone(), prov_str.clone()))
+                }
+                merge_cached_file_into_agg(prev, fe.instance_id, fe.provider, rtags, cooldown_cutoff_ns, now_ns, mut agg)
+            } else if !stale_5h
+                && fe.size > prev.byte_offset
+                && prev.byte_offset > 0u64
+                && prev.byte_offset == prev.size_bytes
+            {
+                resume_entry = .Some(move prev)
+            }
+        }
+
+        if !reuse_exact {
+            let scanned_opt: Option<(CachedQuotaFile, u64)> = try {
+                .Some(scan_quota_file_cached(
+                    fe,
+                    rtags,
+                    now_ns,
+                    cutoff_5h_ns,
+                    cutoff_7d_ns,
+                    cooldown_cutoff_ns,
+                    resume_entry,
+                    mut buf,
+                )?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if scanned_opt is .Some((entry, _b)) {
+                if entry.last_any_429_ns >= cooldown_cutoff_ns {
+                    raw_429_insts.insert(fkey.clone(), (fe.instance_id.clone(), prov_str.clone()))
+                }
+                merge_cached_file_into_agg(entry, fe.instance_id, fe.provider, rtags, cooldown_cutoff_ns, now_ns, mut agg)
+            }
+        }
+    }
+
+    let entries = pooled_entries(agg, instances, policy_opt, now_ns)
+    if raw_429_insts.len() > 0u64 {
+        let already_blocked = Set.new<str>()
+        for e in entries {
+            if e.rate_limited || e.cooldown_active {
+                let ep = normalize_provider_str(e.provider, e.model)
+                let _ = already_blocked.insert("${ep}:${e.instance_id}")
+            }
+        }
+        let pool_map = build_pool_identity_map(instances, .Some(QuotaSnapshot { entries: entries.clone() }), policy_opt)
+        raw_429_insts.for_each(|k: str, pair: (str, str)| {
+            if already_blocked.contains(k) { return }
+            let (inst_id, prov_s) = pair
+            let prov_inst_id = ""
+            let acc_pool = ""
+            for inst in instances {
+                if inst.id == inst_id && providers_compatible(inst.provider, prov_s) {
+                    prov_inst_id = inst.provider_instance_id.clone()
+                    acc_pool = resolve_instance_pool(inst, policy_opt, pool_map)
+                    break
+                }
+            }
+            entries.push(QuotaEntry {
+                instance_id: inst_id.clone(),
+                provider_instance_id: prov_inst_id,
+                account_pool: acc_pool,
+                model: "_rate_limit",
+                provider: prov_s.clone(),
+                quota_source: "estimate",
+                headroom_pct: 0.0,
+                rate_limited: true,
+                cooldown_active: true,
+                recent_429: 1u64,
+            })
+        })
+    }
+
+    if entries.is_empty() { return .None }
+    .Some(QuotaSnapshot { entries })
 }
 
 pub fn quota_snapshot_from_report(rep: QuotaReport) -> QuotaSnapshot {

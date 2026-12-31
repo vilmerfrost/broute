@@ -763,5 +763,88 @@ sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa6_exp98_mcp_pl
 check_sql "json_extract(readfile('qa6_exp98_mcp_plan'),'$.assignments[0].builder.shared_pool')='q' AND json_extract(readfile('qa6_exp98_mcp_plan'),'$.assignments[0].builder.headroom_pct')=65 AND json_extract(readfile('qa6_exp98_mcp_plan'),'$.assignments[0].builder.risk')='green'"
 checks=$((checks + 5))
 
+# QA-7a. Astra Stress #2 Finding 1: cross-provider implicit pool isolation (no account_pool) in BOTH row orders across CLI pick/plan/quota & MCP.
+printf '%s\n' '{"entries":[{"instance_id":"a","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70,"rate_limited":true},{"instance_id":"a","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":95}]}' >qa7_f1_ord1.json
+printf '%s\n' '{"entries":[{"instance_id":"a","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":95},{"instance_id":"a","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70,"rate_limited":true}]}' >qa7_f1_ord2.json
+printf '%s\n' '{"version":"0.8.0","window_hours":5,"weekly_days":7,"generated_at":"2026-12-31T00:00:00Z","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1,"entries":[{"instance_id":"a","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70,"rate_limited":true},{"instance_id":"a","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":95}]}' >qa7_f1_rep_ord1.json
+printf '%s\n' '{"version":"0.8.0","window_hours":5,"weekly_days":7,"generated_at":"2026-12-31T00:00:00Z","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1,"entries":[{"instance_id":"a","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":95},{"instance_id":"a","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70,"rate_limited":true}]}' >qa7_f1_rep_ord2.json
+for ord in ord1 ord2; do
+    qf="qa7_f1_${ord}.json"
+    qrf="qa7_f1_rep_${ord}.json"
+    "$bin" pick --task fix --quota-json "$qf" --json >"qa7_f1_pick_${ord}"
+    check_sql "json_extract(readfile('qa7_f1_pick_${ord}'),'$.status')='ok' AND json_extract(readfile('qa7_f1_pick_${ord}'),'$.provider')='codex' AND json_extract(readfile('qa7_f1_pick_${ord}'),'$.instance_id')='a' AND json_extract(readfile('qa7_f1_pick_${ord}'),'$.shared_pool')='codex:a' AND json_extract(readfile('qa7_f1_pick_${ord}'),'$.model')='gpt-6.3-astra' AND json_extract(readfile('qa7_f1_pick_${ord}'),'$.quota_headroom_pct')=95"
+    "$bin" plan --tasks fix --quota-json "$qf" --json >"qa7_f1_plan_${ord}"
+    check_sql "json_extract(readfile('qa7_f1_plan_${ord}'),'$.assignments[0].builder.provider')='codex' AND json_extract(readfile('qa7_f1_plan_${ord}'),'$.assignments[0].builder.shared_pool')='codex:a' AND json_extract(readfile('qa7_f1_plan_${ord}'),'$.assignments[0].builder.model')='gpt-6.3-astra' AND json_extract(readfile('qa7_f1_plan_${ord}'),'$.assignments[0].builder.headroom_pct')=95 AND json_extract(readfile('qa7_f1_plan_${ord}'),'$.assignments[0].builder.risk')='green'"
+    "$bin" quota --no-supersede --merge-quota "$qrf" --json >"qa7_f1_q_${ord}"
+    check_sql "json_array_length(readfile('qa7_f1_q_${ord}'),'$.accounts')=2 AND (SELECT json_extract(value,'$.risk') FROM json_each(readfile('qa7_f1_q_${ord}'),'$.accounts') WHERE json_extract(value,'$.shared_pool')='claude:a')='red' AND (SELECT json_extract(value,'$.headroom_pct') FROM json_each(readfile('qa7_f1_q_${ord}'),'$.accounts') WHERE json_extract(value,'$.shared_pool')='codex:a')=95"
+    printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":701,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"fix\",\"quota_json\":\"$root/$qf\"}}}" | "$bin" mcp >"qa7_f1_mcp_pick_${ord}_raw"
+    sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa7_f1_mcp_pick_${ord}_raw'),'$.result.content[0].text');" >"qa7_f1_mcp_pick_${ord}"
+    check_sql "json_extract(readfile('qa7_f1_mcp_pick_${ord}'),'$.status')='ok' AND json_extract(readfile('qa7_f1_mcp_pick_${ord}'),'$.provider')='codex' AND json_extract(readfile('qa7_f1_mcp_pick_${ord}'),'$.model')='gpt-6.3-astra' AND json_extract(readfile('qa7_f1_mcp_pick_${ord}'),'$.quota_headroom_pct')=95"
+    printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":702,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_plan\",\"arguments\":{\"tasks\":[\"fix\"],\"quota_json\":\"$root/$qf\"}}}" | "$bin" mcp >"qa7_f1_mcp_plan_${ord}_raw"
+    sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa7_f1_mcp_plan_${ord}_raw'),'$.result.content[0].text');" >"qa7_f1_mcp_plan_${ord}"
+    check_sql "json_extract(readfile('qa7_f1_mcp_plan_${ord}'),'$.assignments[0].builder.provider')='codex' AND json_extract(readfile('qa7_f1_mcp_plan_${ord}'),'$.assignments[0].builder.shared_pool')='codex:a' AND json_extract(readfile('qa7_f1_mcp_plan_${ord}'),'$.assignments[0].builder.model')='gpt-6.3-astra' AND json_extract(readfile('qa7_f1_mcp_plan_${ord}'),'$.assignments[0].builder.headroom_pct')=95"
+done
+checks=$((checks + 10))
+
+# QA-7b. Astra Stress #2 Findings 2 & 3: relative --session p/s.jsonl resolves owner p (recommends q at 92%, never p at 99%),
+# and cold-cache spin-check with recent 429 in q/q.jsonl excludes q and recommends r at 54% on the VERY FIRST call (CLI + MCP).
+mkdir -p qa7_spin/p qa7_spin/q qa7_spin/r qa7_empty_cache
+now_qa7=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+printf '{"type":"user","message":{"role":"user","content":"Run tests"}}\n' >qa7_spin/p/s.jsonl
+for idx in 1 2 3; do
+    printf '{"timestamp":"%s","type":"assistant","isApiErrorMessage":true,"error":"rate_limit_error 429","message":{"id":"qa7p_%s","model":"claude-opus-5-6","usage":{"input_tokens":200,"output_tokens":20},"content":[]}}\n' "$now_qa7" "$idx" >>qa7_spin/p/s.jsonl
+done
+printf '%s\n' '{"schema":1,"accounts":[{"id":"p","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":1}]},{"id":"q","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":8}]},{"id":"r","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":46}]}]}' >qa7_spin_usage.json
+(
+    cd qa7_spin
+    XDG_CACHE_HOME="$root/qa7_empty_cache" BROUTE_USAGE_SNAPSHOT="$root/qa7_spin_usage.json" "$bin" spin-check --instance "p:claude:$PWD/p" --instance "q:claude:$PWD/q" --instance "r:claude:$PWD/r" --session p/s.jsonl --json >"$root/qa7_f2_cli"
+    printf '%s\n' '{"jsonrpc":"2.0","id":703,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{"session":"p/s.jsonl"}}}' | XDG_CACHE_HOME="$root/qa7_empty_cache" BROUTE_USAGE_SNAPSHOT="$root/qa7_spin_usage.json" "$bin" mcp --instance "p:claude:$PWD/p" --instance "q:claude:$PWD/q" --instance "r:claude:$PWD/r" >"$root/qa7_f2_mcp_raw"
+)
+check_sql "json_array_length(readfile('qa7_f2_cli'),'$.alerts')=1 AND json_extract(readfile('qa7_f2_cli'),'$.alerts[0].instance_id')='p' AND json_extract(readfile('qa7_f2_cli'),'$.alerts[0].recovery_detail')='switch_account -> q (92.0% headroom)'"
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa7_f2_mcp_raw'),'$.result.content[0].text');" >qa7_f2_mcp
+check_sql "json_array_length(readfile('qa7_f2_mcp'),'$.alerts')=1 AND json_extract(readfile('qa7_f2_mcp'),'$.alerts[0].instance_id')='p' AND json_extract(readfile('qa7_f2_mcp'),'$.alerts[0].recovery_detail')='switch_account -> q (92.0% headroom)'"
+# Now add a recent 429 in q/q.jsonl on a completely cold XDG_CACHE_HOME and verify r (54.0%) is picked on the VERY FIRST call!
+printf '{"timestamp":"%s","type":"assistant","isApiErrorMessage":true,"error":"rate_limit_error 429","message":{"id":"qa7q_1","model":"claude-opus-5-6","usage":{"input_tokens":100,"output_tokens":10},"content":[]}}\n' "$now_qa7" >qa7_spin/q/q.jsonl
+(
+    cd qa7_spin
+    XDG_CACHE_HOME="$root/qa7_empty_cache" BROUTE_USAGE_SNAPSHOT="$root/qa7_spin_usage.json" "$bin" spin-check --instance "p:claude:$PWD/p" --instance "q:claude:$PWD/q" --instance "r:claude:$PWD/r" --session p/s.jsonl --json >"$root/qa7_f3_cli"
+    printf '%s\n' '{"jsonrpc":"2.0","id":704,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{"session":"p/s.jsonl"}}}' | XDG_CACHE_HOME="$root/qa7_empty_cache" BROUTE_USAGE_SNAPSHOT="$root/qa7_spin_usage.json" "$bin" mcp --instance "p:claude:$PWD/p" --instance "q:claude:$PWD/q" --instance "r:claude:$PWD/r" >"$root/qa7_f3_mcp_raw"
+)
+check_sql "json_array_length(readfile('qa7_f3_cli'),'$.alerts')=1 AND json_extract(readfile('qa7_f3_cli'),'$.alerts[0].instance_id')='p' AND json_extract(readfile('qa7_f3_cli'),'$.alerts[0].recovery_detail')='switch_account -> r (54.0% headroom)'"
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa7_f3_mcp_raw'),'$.result.content[0].text');" >qa7_f3_mcp
+check_sql "json_array_length(readfile('qa7_f3_mcp'),'$.alerts')=1 AND json_extract(readfile('qa7_f3_mcp'),'$.alerts[0].instance_id')='p' AND json_extract(readfile('qa7_f3_mcp'),'$.alerts[0].recovery_detail')='switch_account -> r (54.0% headroom)'"
+checks=$((checks + 4))
+
+# QA-7c. Astra Stress #2 Finding 4: missing/unreadable --session exits 2 with JSON error in CLI and JSON-RPC -32602 in MCP.
+rc_f4=0
+"$bin" spin-check --session nonexistent.jsonl --json >qa7_f4_cli 2>qa7_f4_err || rc_f4=$?
+[ "$rc_f4" -eq 2 ] || { printf 'FAIL: missing --session exited %s (expected 2)\n' "$rc_f4" >&2; exit 1; }
+check_sql "json_extract(readfile('qa7_f4_cli'),'$.code')=2 AND instr(json_extract(readfile('qa7_f4_cli'),'$.error'),'nonexistent.jsonl')>0"
+printf '%s\n' '{"jsonrpc":"2.0","id":705,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{"session":"nonexistent.jsonl"}}}' | "$bin" mcp >qa7_f4_mcp
+check_sql "json_extract(readfile('qa7_f4_mcp'),'$.error.code')=-32602 AND instr(json_extract(readfile('qa7_f4_mcp'),'$.error.message'),'nonexistent.jsonl')>0"
+if [ "$(id -u)" -ne 0 ]; then
+    printf '%s\n' '{"type":"user"}' >qa7_unreadable.jsonl
+    chmod 000 qa7_unreadable.jsonl
+    rc_f4u=0
+    "$bin" spin-check --session qa7_unreadable.jsonl --json >qa7_f4u_cli 2>qa7_f4u_err || rc_f4u=$?
+    printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":706,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_spin_check\",\"arguments\":{\"session\":\"$root/qa7_unreadable.jsonl\"}}}" | "$bin" mcp >qa7_f4u_mcp
+    chmod 600 qa7_unreadable.jsonl
+    [ "$rc_f4u" -eq 2 ] || { printf 'FAIL: unreadable --session exited %s (expected 2)\n' "$rc_f4u" >&2; exit 1; }
+    check_sql "json_extract(readfile('qa7_f4u_cli'),'$.code')=2"
+    check_sql "json_extract(readfile('qa7_f4u_mcp'),'$.error.code')=-32602"
+fi
+checks=$((checks + 2))
+
+# QA-7d. Astra Stress #2 Finding 5: CLI and MCP default spin window aligned to 48h (36-hour-old session gives identical alerts).
+mkdir -p qa7_w36
+cp qa7_spin/p/s.jsonl qa7_w36/old36.jsonl
+TZ=UTC touch -t "$(TZ=UTC date -v-36H +%Y%m%d%H%M.%S 2>/dev/null || TZ=UTC date -d '36 hours ago' +%Y%m%d%H%M.%S)" qa7_w36/old36.jsonl
+"$bin" spin-check --instance "w36:claude:$root/qa7_w36" --json >qa7_f5_cli
+check_sql "json_extract(readfile('qa7_f5_cli'),'$.hours')=48 AND json_extract(readfile('qa7_f5_cli'),'$.files_scanned')=1 AND json_array_length(readfile('qa7_f5_cli'),'$.alerts')=1"
+printf '%s\n' '{"jsonrpc":"2.0","id":707,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{}}}' | "$bin" mcp --instance "w36:claude:$root/qa7_w36" >qa7_f5_mcp_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa7_f5_mcp_raw'),'$.result.content[0].text');" >qa7_f5_mcp
+check_sql "json_extract(readfile('qa7_f5_mcp'),'$.hours')=48 AND json_extract(readfile('qa7_f5_mcp'),'$.files_scanned')=1 AND json_array_length(readfile('qa7_f5_mcp'),'$.alerts')=1"
+checks=$((checks + 2))
+
 printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3 and QA Audit checks passed\n'
 printf 'PASS %s release checks\n' "$checks"

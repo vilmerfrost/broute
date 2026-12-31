@@ -54,6 +54,8 @@ pub struct PoolIdentityMap {
     pub by_provider_launcher: Map<str, str> = Map.new<str, str>(),
     pub ambiguous_instances: Set<str> = Set.new<str>(),
     pub ambiguous_launchers: Set<str> = Set.new<str>(),
+    pub ambiguous_pools: Set<str> = Set.new<str>(),
+    pub explicit_provider_instances: Set<str> = Set.new<str>(),
 }
 
 pub fn normalize_provider_str(provider: str, model: str) -> str {
@@ -285,13 +287,17 @@ priv fn component_canonical_pool(
     records: Vec<InstanceConfig>,
     members: Vec<u64>,
     policy: Option<PolicyConfig>,
-) -> str {
+) -> (str, bool, str) {
     let best_rank = 99u64
     let best_id = ""
     let best_pool = ""
+    let comp_prov = ""
 
     for idx in members {
         let r = records[idx]
+        if comp_prov == "" && r.provider != "" {
+            comp_prov = r.provider.clone()
+        }
         let is_owner = r.shared_with == ""
         let ov = pool_override(policy, r.provider_instance_id, r.id)
         let rank = 99u64
@@ -327,7 +333,7 @@ priv fn component_canonical_pool(
             best_pool = cand
         }
     }
-    best_pool
+    (best_pool, best_rank <= 5u64, comp_prov)
 }
 
 priv fn record_bare_provider_seen(
@@ -404,25 +410,59 @@ pub fn build_pool_identity_map(
         i = i + 1u64
     }
 
-    // Resolve each component once and populate provider-scoped + unambiguous bare maps.
+    // Resolve each component once, detect cross-provider collisions on bare pool
+    // names, and scope implicit pools by provider when ambiguous across providers.
+    let comp_pools: Vec<str> = Vec.new<str>()
+    let comp_explicit: Vec<bool> = Vec.new<bool>()
+    let comp_provs: Vec<str> = Vec.new<str>()
+    let pool_provs: Map<str, str> = Map.new<str, str>()
     for members in comps {
-        let resolved = component_canonical_pool(records, members, policy)
-        if resolved == "" { continue }
-        for idx in members {
-            let r = records[idx]
-            if r.provider != "" && r.id != "" {
-                out.by_provider_instance.insert(provider_scoped_key(r.provider, r.id), resolved.clone())
-            }
-            if r.id != "" && !out.ambiguous_instances.contains(r.id) {
-                out.by_instance.insert(r.id.clone(), resolved.clone())
-            }
-            if r.provider != "" && r.provider_instance_id != "" {
-                out.by_provider_launcher.insert(provider_scoped_key(r.provider, r.provider_instance_id), resolved.clone())
-            }
-            if r.provider_instance_id != "" && !out.ambiguous_launchers.contains(r.provider_instance_id) {
-                out.by_launcher.insert(r.provider_instance_id.clone(), resolved.clone())
+        let (resolved, is_exp, cprov) = component_canonical_pool(records, members, policy)
+        record_bare_provider_seen(mut pool_provs, mut out.ambiguous_pools, resolved, cprov)
+        comp_pools.push(resolved)
+        comp_explicit.push(is_exp)
+        comp_provs.push(cprov)
+    }
+    if quota is .Some(snap) {
+        for e in snap.entries {
+            if e.instance_id != "" || e.provider_instance_id == "" { continue }
+            let eprov = normalize_provider_str(e.provider, e.model)
+            let mapped = pool_override(policy, e.provider_instance_id, "")
+            let pool = if mapped != "" { mapped } else if e.account_pool != "" { e.account_pool.clone() } else { default_pool(e.provider_instance_id, eprov) }
+            record_bare_provider_seen(mut pool_provs, mut out.ambiguous_pools, pool, eprov)
+        }
+    }
+
+    let ci_out = 0u64
+    while ci_out < comps.len() {
+        let resolved = comp_pools[ci_out].clone()
+        let is_exp = comp_explicit[ci_out]
+        let cprov = comp_provs[ci_out]
+        if resolved != "" && !is_exp && cprov != "" && out.ambiguous_pools.contains(resolved) {
+            resolved = provider_scoped_key(cprov, resolved)
+        }
+        if resolved != "" {
+            for idx in comps[ci_out] {
+                let r = records[idx]
+                if r.provider != "" && r.id != "" {
+                    let pk = provider_scoped_key(r.provider, r.id)
+                    out.by_provider_instance.insert(pk.clone(), resolved.clone())
+                    if is_exp { let _ = out.explicit_provider_instances.insert(pk) }
+                }
+                if r.id != "" && !out.ambiguous_instances.contains(r.id) {
+                    out.by_instance.insert(r.id.clone(), resolved.clone())
+                }
+                if r.provider != "" && r.provider_instance_id != "" {
+                    let lpk = provider_scoped_key(r.provider, r.provider_instance_id)
+                    out.by_provider_launcher.insert(lpk.clone(), resolved.clone())
+                    if is_exp { let _ = out.explicit_provider_instances.insert(lpk) }
+                }
+                if r.provider_instance_id != "" && !out.ambiguous_launchers.contains(r.provider_instance_id) {
+                    out.by_launcher.insert(r.provider_instance_id.clone(), resolved.clone())
+                }
             }
         }
+        ci_out = ci_out + 1u64
     }
 
     if quota is .Some(snap) {
@@ -433,10 +473,15 @@ pub fn build_pool_identity_map(
             let already = if pkey != "" { out.by_provider_launcher.contains(pkey) } else { out.by_launcher.contains(e.provider_instance_id) }
             if already { continue }
             let mapped = pool_override(policy, e.provider_instance_id, "")
-            let pool = if mapped != "" { mapped } else if e.account_pool != "" { e.account_pool.clone() } else { "" }
+            let is_exp = mapped != "" || e.account_pool != ""
+            let pool = if mapped != "" { mapped } else if e.account_pool != "" { e.account_pool.clone() } else { default_pool(e.provider_instance_id, eprov) }
             if pool == "" { continue }
+            if !is_exp && eprov != "" && out.ambiguous_pools.contains(pool) {
+                pool = provider_scoped_key(eprov, pool)
+            }
             if pkey != "" {
-                out.by_provider_launcher.insert(pkey, pool.clone())
+                out.by_provider_launcher.insert(pkey.clone(), pool.clone())
+                if is_exp { let _ = out.explicit_provider_instances.insert(pkey) }
             }
             if !out.ambiguous_launchers.contains(e.provider_instance_id) {
                 out.by_launcher.insert(e.provider_instance_id.clone(), pool)
@@ -445,6 +490,16 @@ pub fn build_pool_identity_map(
     }
 
     out
+}
+
+priv fn scoped_implicit_pool(pool_map: PoolIdentityMap, prov: str, key: str, raw_pool: str) -> str {
+    if raw_pool != "" && prov != ""
+        && (pool_map.ambiguous_pools.contains(raw_pool)
+            || pool_map.ambiguous_instances.contains(key)
+            || pool_map.ambiguous_launchers.contains(key)) {
+        return provider_scoped_key(prov, raw_pool)
+    }
+    raw_pool.clone()
 }
 
 pub fn resolve_instance_pool(
@@ -458,8 +513,9 @@ pub fn resolve_instance_pool(
     if mapped != "" { return mapped }
     let lp = launcher_pool(inst, policy)
     if lp != "" { return lp }
+    let prov = normalize_provider_str(inst.provider, "")
     let key = if inst.provider_instance_id != "" { inst.provider_instance_id.clone() } else { inst.id.clone() }
-    default_pool(key, inst.provider)
+    scoped_implicit_pool(pool_map, prov, key, default_pool(key, inst.provider))
 }
 
 pub fn explicit_instance_pool(
@@ -468,11 +524,13 @@ pub fn explicit_instance_pool(
     pool_map: PoolIdentityMap,
 ) -> str {
     let resolved = resolve_instance_pool(inst, policy, pool_map)
-    let key = if inst.provider_instance_id != "" { inst.provider_instance_id.clone() } else { inst.id.clone() }
-    let has_explicit = pool_override(policy, inst.provider_instance_id, inst.id) != ""
+    let prov = normalize_provider_str(inst.provider, "")
+    let map_explicit = (prov != "" && inst.id != "" && pool_map.explicit_provider_instances.contains(provider_scoped_key(prov, inst.id)))
+        || (prov != "" && inst.provider_instance_id != "" && pool_map.explicit_provider_instances.contains(provider_scoped_key(prov, inst.provider_instance_id)))
+    let has_explicit = map_explicit
+        || pool_override(policy, inst.provider_instance_id, inst.id) != ""
         || inst.account_pool != ""
         || inst.shared_with != ""
-        || resolved != default_pool(key, inst.provider)
     if has_explicit { resolved } else { "" }
 }
 
@@ -487,8 +545,12 @@ pub fn effective_entry_pool(
     let mapped = pool_override(policy, e.provider_instance_id, e.instance_id)
     if mapped != "" { return mapped }
     if e.account_pool != "" { return e.account_pool.clone() }
-    if e.provider_instance_id != "" { return default_pool(e.provider_instance_id, prov) }
-    if e.instance_id != "" { return default_pool(e.instance_id, prov) }
+    if e.provider_instance_id != "" {
+        return scoped_implicit_pool(pool_map, prov, e.provider_instance_id, default_pool(e.provider_instance_id, prov))
+    }
+    if e.instance_id != "" {
+        return scoped_implicit_pool(pool_map, prov, e.instance_id, default_pool(e.instance_id, prov))
+    }
     if prov != "" && prov != "unknown" {
         let dp = default_pool("", prov)
         if dp != "" { return dp }

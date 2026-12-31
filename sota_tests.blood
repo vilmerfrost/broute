@@ -2744,3 +2744,245 @@ test "qa_recheck5_mixed_headroom_roundtrip_and_expired_overlay" {
         std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "")
     }
 }
+
+test "astra_stress2_cross_provider_implicit_pools" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/as2_f1_home")
+
+        // Finding 1: bare instance_id "a" with NO account_pool across Claude (rate_limited) and Codex (95%)
+        // MUST scope implicit pools by provider ("claude:a" vs "codex:a") in BOTH row orders across pick, plan, quota & MCP.
+        let ord1 = r#"{"entries":[
+            {"instance_id":"a","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70,"rate_limited":true},
+            {"instance_id":"a","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":95}
+        ]}"#
+        let ord2 = r#"{"entries":[
+            {"instance_id":"a","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":95},
+            {"instance_id":"a","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70,"rate_limited":true}
+        ]}"#
+        write_fixture("/as2/f1_ord1.json", ord1)?
+        write_fixture("/as2/f1_ord2.json", ord2)?
+
+        let mcp_empty = McpConfig { stats_path: "", alerts_dir: "", instances: Vec.new<InstanceConfig>(), has_explicit_instances: false, policy_path: "" }
+        for qpath in ["/as2/f1_ord1.json", "/as2/f1_ord2.json"] {
+            // CLI pick (tight_fix + Claude-preferred multi_file_impl)
+            for task in ["fix", "build multi-file auth architecture"] {
+                std.sys.Stdio.Capture.clear_stdout()
+                assert dispatch_cli(["pick", "--task", task.clone(), "--quota-json", qpath.clone(), "--json"]) == 0u8
+                let pk = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert pk.status == "ok" && pk.provider == "codex" && pk.instance_id == "a"
+                assert pk.shared_pool == "codex:a" && pk.model == "gpt-6.3-astra" && pk.quota_headroom_pct == .Some(95.0)
+            }
+
+            // CLI plan
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["plan", "--tasks", "fix", "--quota-json", qpath.clone(), "--json"]) == 0u8
+            let pl = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert pl.assignments[0u64].builder.provider == "codex"
+            assert pl.assignments[0u64].builder.instance_id == "a"
+            assert pl.assignments[0u64].builder.shared_pool == "codex:a"
+            assert pl.assignments[0u64].builder.model == "gpt-6.3-astra"
+            assert pl.assignments[0u64].builder.headroom_pct == .Some(95.0)
+            assert pl.assignments[0u64].builder.risk == "green"
+
+            // CLI quota --merge-quota keeps claude:a (red/blocked) and codex:a (green/95%) distinct.
+            let rep_path = "${qpath}.report.json"
+            let rep_json = if qpath == "/as2/f1_ord1.json" {
+                r#"{"version":"0.8.0","window_hours":5,"weekly_days":7,"generated_at":"2026-12-31T00:00:00Z","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1,"entries":[
+                    {"instance_id":"a","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70,"rate_limited":true},
+                    {"instance_id":"a","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":95}
+                ]}"#
+            } else {
+                r#"{"version":"0.8.0","window_hours":5,"weekly_days":7,"generated_at":"2026-12-31T00:00:00Z","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1,"entries":[
+                    {"instance_id":"a","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":95},
+                    {"instance_id":"a","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70,"rate_limited":true}
+                ]}"#
+            }
+            write_fixture(rep_path, rep_json)?
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["quota", "--no-supersede", "--merge-quota", rep_path, "--json"]) == 0u8
+            let qr = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert qr.accounts.len() == 2u64
+            let saw_claude = false
+            let saw_codex = false
+            for acc in qr.accounts {
+                if acc.shared_pool == "claude:a" {
+                    assert acc.status == "blocked" && acc.risk == "red"
+                    saw_claude = true
+                } else if acc.shared_pool == "codex:a" {
+                    assert acc.status == "ok" && acc.risk == "green" && acc.headroom_pct == .Some(95.0)
+                    saw_codex = true
+                } else {
+                    assert false
+                }
+            }
+            assert saw_claude && saw_codex
+
+            // MCP broute_pick & broute_plan parity
+            let req_p = "{\"jsonrpc\":\"2.0\",\"id\":701,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"fix\",\"quota_json\":\"${qpath}\"}}}"
+            let .Some(rp) = handle_mcp_request(mcp_empty, .None, .None, req_p) else { assert false; return }
+            let mp = std.json.decode<McpPickPayload>(mcp_tool_text(rp)?)?
+            assert mp.status == "ok" && mp.provider == "codex" && mp.model == "gpt-6.3-astra" && mp.quota_headroom_pct == .Some(95.0)
+
+            let req_pl = "{\"jsonrpc\":\"2.0\",\"id\":702,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_plan\",\"arguments\":{\"tasks\":[\"fix\"],\"quota_json\":\"${qpath}\"}}}"
+            let .Some(rpl) = handle_mcp_request(mcp_empty, .None, .None, req_pl) else { assert false; return }
+            let mpl = std.json.decode<PlanReport>(mcp_tool_text(rpl)?)?
+            assert mpl.assignments[0u64].builder.provider == "codex" && mpl.assignments[0u64].builder.shared_pool == "codex:a"
+            assert mpl.assignments[0u64].builder.model == "gpt-6.3-astra" && mpl.assignments[0u64].builder.headroom_pct == .Some(95.0)
+        }
+
+        // Control: single-provider bare "a" stays bare "a" (no unnecessary provider prefix).
+        write_fixture("/as2/f1_single.json", r#"{"entries":[{"instance_id":"a","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":95}]}"#)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "fix", "--quota-json", "/as2/f1_single.json", "--json"]) == 0u8
+        let single_pk = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert single_pk.status == "ok" && single_pk.shared_pool == "a"
+    }
+}
+
+test "astra_stress2_spin_ownership_cold_cache_validation_window" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/as2_spin_home")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/as2_empty_cache")
+
+        let now_ns = std.time.wall_ns()
+        let now_ts = format_ns_rfc3339(now_ns)
+
+        // Build p/s.jsonl (3x 429 quota_backoff), q/ (initially clean), r/ (clean).
+        let qb_p = std.bytes.Bytes.with_capacity(1024u64)
+        qb_p.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Run tests\"}}\n")
+        for idx in 1u64..4u64 {
+            qb_p.push_str("{\"timestamp\":\"${now_ts}\",\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit_error 429\",\"message\":{\"id\":\"as2_p_${idx}\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":200,\"output_tokens\":20},\"content\":[]}}\n")
+        }
+        write_fixture("/as2/p/s.jsonl", bytes_to_str(qb_p))?
+        write_fixture("/as2/q/clean.jsonl", "{\"timestamp\":\"${now_ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"as2_q0\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10},\"content\":[]}}\n")?
+        write_fixture("/as2/r/clean.jsonl", "{\"timestamp\":\"${now_ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"as2_r0\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10},\"content\":[]}}\n")?
+
+        let usage_pqr = r#"{"schema":1,"accounts":[
+            {"id":"p","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":1}]},
+            {"id":"q","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":8}]},
+            {"id":"r","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":46}]}
+        ]}"#
+        write_fixture("/as2/usage_pqr.json", usage_pqr)?
+        std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "/as2/usage_pqr.json")
+
+        let insts_pqr: Vec<InstanceConfig> = [
+            InstanceConfig { id: "p", provider: "claude", dir: "/as2/p", enabled: true },
+            InstanceConfig { id: "q", provider: "claude", dir: "/as2/q", enabled: true },
+            InstanceConfig { id: "r", provider: "claude", dir: "/as2/r", enabled: true },
+        ]
+        let mcp_pqr = McpConfig { stats_path: "", alerts_dir: "", instances: clone_instances(insts_pqr), has_explicit_instances: true, policy_path: "" }
+
+        // Finding 2: explicit --session /as2/p/s.jsonl resolves owner "p" and recommends "q" at 92.0% (NEVER "p" at 99.0%!).
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli([
+            "spin-check",
+            "--instance", "p:claude:/as2/p",
+            "--instance", "q:claude:/as2/q",
+            "--instance", "r:claude:/as2/r",
+            "--session", "/as2/p/s.jsonl",
+            "--json",
+        ]) == 0u8
+        let f2_cli = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert f2_cli.alerts.len() == 1u64
+        assert f2_cli.alerts[0u64].instance_id == "p"
+        assert f2_cli.alerts[0u64].recovery_detail == "switch_account -> q (92.0% headroom)"
+
+        let .Some(f2_mcp_raw) = handle_mcp_request(mcp_pqr, .None, .None, r#"{"jsonrpc":"2.0","id":721,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{"session":"/as2/p/s.jsonl"}}}"#) else { assert false; return }
+        let f2_mcp = std.json.decode<SpinReport>(mcp_tool_text(f2_mcp_raw)?)?
+        assert f2_mcp.alerts.len() == 1u64
+        assert f2_mcp.alerts[0u64].instance_id == "p"
+        assert f2_mcp.alerts[0u64].recovery_detail == "switch_account -> q (92.0% headroom)"
+
+        // Finding 2b: longest-prefix match picks nested child instance "p" over parent instance "root".
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli([
+            "spin-check",
+            "--instance", "root:claude:/as2",
+            "--instance", "p:claude:/as2/p",
+            "--instance", "q:claude:/as2/q",
+            "--session", "/as2/p/s.jsonl",
+            "--json",
+        ]) == 0u8
+        let f2_nested = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert f2_nested.alerts.len() == 1u64 && f2_nested.alerts[0u64].instance_id == "p"
+
+        // Finding 3: cold cache (empty XDG_CACHE_HOME) with a recent 429 in q/q.jsonl excludes q and recommends r at 54.0% on the VERY FIRST call!
+        write_fixture("/as2/q/q.jsonl", "{\"timestamp\":\"${now_ts}\",\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit_error 429\",\"message\":{\"id\":\"as2_q429\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10},\"content\":[]}}\n")?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli([
+            "spin-check",
+            "--instance", "p:claude:/as2/p",
+            "--instance", "q:claude:/as2/q",
+            "--instance", "r:claude:/as2/r",
+            "--session", "/as2/p/s.jsonl",
+            "--json",
+        ]) == 0u8
+        let f3_cli = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert f3_cli.alerts.len() == 1u64
+        assert f3_cli.alerts[0u64].instance_id == "p"
+        assert f3_cli.alerts[0u64].recovery_detail == "switch_account -> r (54.0% headroom)"
+        assert !(std.sys.Fs.exists("/as2_empty_cache/broute/quota-cache.json") ?? false)
+
+        let .Some(f3_mcp_raw) = handle_mcp_request(mcp_pqr, .None, .None, r#"{"jsonrpc":"2.0","id":731,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{"session":"/as2/p/s.jsonl"}}}"#) else { assert false; return }
+        let f3_mcp = std.json.decode<SpinReport>(mcp_tool_text(f3_mcp_raw)?)?
+        assert f3_mcp.alerts.len() == 1u64
+        assert f3_mcp.alerts[0u64].instance_id == "p"
+        assert f3_mcp.alerts[0u64].recovery_detail == "switch_account -> r (54.0% headroom)"
+
+        // Finding 3b: model-less 429 line in q/q.jsonl also blocks q on a cold cache.
+        write_fixture("/as2/q/q.jsonl", "{\"timestamp\":\"${now_ts}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"429 rate_limit_error\"}\n")?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli([
+            "spin-check",
+            "--instance", "p:claude:/as2/p",
+            "--instance", "q:claude:/as2/q",
+            "--instance", "r:claude:/as2/r",
+            "--session", "/as2/p/s.jsonl",
+            "--json",
+        ]) == 0u8
+        let f3b_cli = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert f3b_cli.alerts.len() == 1u64 && f3b_cli.alerts[0u64].recovery_detail == "switch_account -> r (54.0% headroom)"
+
+        // Finding 4: missing or directory --session returns exit 2 + JSON error in CLI and JSON-RPC -32602 in MCP.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--session", "/as2/nonexistent.jsonl", "--json"]) == 2u8
+        let f4_json = std.sys.Stdio.Capture.stdout_text()?
+        let f4_cur = std.json.Cursor.new(f4_json)
+        assert f4_cur.field("code")?.as_u64()? == 2u64
+        assert f4_cur.field("error")?.as_str()?.contains("nonexistent.jsonl")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--session", "/as2/p", "--json"]) == 2u8
+
+        let .Some(f4_mcp_raw) = handle_mcp_request(mcp_pqr, .None, .None, r#"{"jsonrpc":"2.0","id":741,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{"session":"/as2/nonexistent.jsonl"}}}"#) else { assert false; return }
+        let f4_mcp_cur = std.json.Cursor.new(f4_mcp_raw)
+        assert f4_mcp_cur.field("error")?.field("code")?.as_i64()? == -32602i64
+        assert f4_mcp_cur.field("error")?.field("message")?.as_str()?.contains("nonexistent.jsonl")
+
+        // Finding 5: CLI and MCP default spin window are both 48 hours (36-hour-old session triggers identical alerts).
+        write_fixture("/as2/w36/old36.jsonl", bytes_to_str(qb_p))?
+        let t36_ns = now_ns - 36i64 * 3600i64 * 1000000000i64
+        let ft36 = std.sys.FileTime.At { value: std.time.Timestamp { ns: t36_ns } }
+        std.sys.Fs.set_times("/as2/w36/old36.jsonl", ft36, ft36)?
+        let mcp_w36 = McpConfig {
+            stats_path: "", alerts_dir: "",
+            instances: [InstanceConfig { id: "w36", provider: "claude", dir: "/as2/w36", enabled: true }],
+            has_explicit_instances: true, policy_path: "",
+        }
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--instance", "w36:claude:/as2/w36", "--json"]) == 0u8
+        let f5_cli = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert f5_cli.hours == 48u64 && f5_cli.files_scanned == 1u64 && f5_cli.alerts.len() == 1u64
+
+        let .Some(f5_mcp_raw) = handle_mcp_request(mcp_w36, .None, .None, r#"{"jsonrpc":"2.0","id":751,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{}}}"#) else { assert false; return }
+        let f5_mcp = std.json.decode<SpinReport>(mcp_tool_text(f5_mcp_raw)?)?
+        assert f5_mcp.hours == 48u64 && f5_mcp.files_scanned == 1u64 && f5_mcp.alerts.len() == 1u64
+
+        // Control: explicit 24h excludes the 36h-old session in both CLI and MCP.
+        let .Some(f5_mcp24_raw) = handle_mcp_request(mcp_w36, .None, .None, r#"{"jsonrpc":"2.0","id":752,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{"hours":24}}}"#) else { assert false; return }
+        let f5_mcp24 = std.json.decode<SpinReport>(mcp_tool_text(f5_mcp24_raw)?)?
+        assert f5_mcp24.hours == 24u64 && f5_mcp24.files_scanned == 0u64 && f5_mcp24.alerts.is_empty()
+
+        std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "")
+    }
+}

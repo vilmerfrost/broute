@@ -4,6 +4,74 @@ namespace broute
 // Detects REPEATED_TOOL_ERROR, ZERO_EDIT_BURN, and TEST_THRASH without leaking private text
 // and never recommends superseded models as fallbacks.
 
+pub const DEFAULT_SPIN_HOURS: u64 = 48u64
+
+// Validate that an explicitly supplied --session path exists and is a readable file.
+pub fn validate_readable_session_file(session_path: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let trimmed = session_path.trim()
+    if trimmed == "" { return .Err("empty --session path") }
+    let path = expand_tilde(trimmed)
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind is std.sys.FileKind.Dir {
+            return .Err("session path is a directory: ${path}")
+        }
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        std.sys.Fs.close_quiet(move fd)
+        .Ok(path)
+    } catch {
+        e => .Err("cannot read session file '${path}': ${e.kind.message()}")
+    }
+}
+
+priv fn canonical_fs_path(path: str) -> str needs { std.sys.Fs } {
+    let trimmed = path.trim()
+    if trimmed == "" { return "" }
+    let resolved = try { std.sys.Fs.resolve(trimmed)? } catch {
+        std.sys.IoError { .. } => std.path.normalize(trimmed)
+    }
+    let norm = std.path.normalize(resolved)
+    if norm.len() > 1u64 && norm.ends_with("/") {
+        let raw: [u8] = norm
+        return std.text.from_utf8_lossy(raw[0..raw.len() - 1u64])
+    }
+    norm
+}
+
+priv fn path_is_within_dir(file_canon: str, dir_canon: str) -> bool {
+    if file_canon == "" || dir_canon == "" { return false }
+    if file_canon == dir_canon { return true }
+    if dir_canon == "/" { return file_canon.starts_with("/") }
+    if !file_canon.starts_with(dir_canon) { return false }
+    file_canon.len() > dir_canon.len() && file_canon.byte(dir_canon.len()) == 47u8
+}
+
+// Match an explicit --session file against configured --instance directories
+// using canonical paths and longest-prefix matching so alerts keep instance/pool ownership.
+priv fn match_session_instance(
+    session_path: str,
+    instances: Vec<InstanceConfig>,
+) -> (str, Provider) needs { std.sys.Fs } {
+    if instances.is_empty() || session_path == "" { return ("", Provider.Unknown) }
+    let sess_canon = canonical_fs_path(session_path)
+    if sess_canon == "" { return ("", Provider.Unknown) }
+    let best_len: u64 = 0u64
+    let best_id: str = ""
+    let best_prov: Provider = Provider.Unknown
+    for inst in instances {
+        if !inst.enabled || inst.dir == "" { continue }
+        let dir_canon = canonical_fs_path(inst.dir)
+        if !path_is_within_dir(sess_canon, dir_canon) { continue }
+        if dir_canon.len() > best_len
+            || (dir_canon.len() == best_len && (best_id == "" || std.bytes.cmp(inst.id, best_id) is .Less)) {
+            best_len = dir_canon.len()
+            best_id = inst.id.clone()
+            best_prov = parse_provider(inst.provider)
+        }
+    }
+    (best_id, best_prov)
+}
+
 // Fold unquoted horizontal whitespace but preserve quoted arguments and digits.
 @overflow(wrap)
 pub fn command_signature(name: [u8], args: [u8]) -> u64 {
@@ -147,19 +215,20 @@ priv fn alert_canonical_pool(
     policy: Option<PolicyConfig>,
     pool_map: PoolIdentityMap,
 ) -> str {
+    let prov = normalize_provider_str(a.provider, a.model)
     if a.instance_id != "" {
-        let from_map = lookup_pool_map(pool_map, a.provider, a.instance_id, a.instance_id)
+        let from_map = lookup_pool_map(pool_map, prov, a.instance_id, a.instance_id)
         if from_map != "" { return from_map }
         for inst in instances {
-            if inst.id == a.instance_id && providers_compatible(inst.provider, a.provider) {
+            if inst.id == a.instance_id && providers_compatible(inst.provider, prov) {
                 return resolve_instance_pool(inst, policy, pool_map)
             }
         }
         let mapped = pool_override(policy, a.instance_id, a.instance_id)
         if mapped != "" { return mapped }
-        return default_pool(a.instance_id, a.provider)
+        return scoped_implicit_pool(pool_map, prov, a.instance_id, default_pool(a.instance_id, prov))
     }
-    default_pool("", a.provider)
+    default_pool("", prov)
 }
 
 priv fn usage_account_canonical_pool(
@@ -167,13 +236,35 @@ priv fn usage_account_canonical_pool(
     policy: Option<PolicyConfig>,
     pool_map: PoolIdentityMap,
 ) -> str {
+    let prov = normalize_provider_str(a.provider, "")
     if a.id != "" {
-        let from_map = lookup_pool_map(pool_map, a.provider, a.id, a.id)
+        let from_map = lookup_pool_map(pool_map, prov, a.id, a.id)
         if from_map != "" { return from_map }
         let mapped = pool_override(policy, a.id, a.id)
         if mapped != "" { return mapped }
+        return scoped_implicit_pool(pool_map, prov, a.id, default_pool(a.id, prov))
     }
-    default_pool(a.id, a.provider)
+    default_pool(a.id, prov)
+}
+
+// Enrich quota_backoff spin alerts with live/cached rate-limit checks across
+// configured instance dirs + local usage snapshot, so blocked alternatives are
+// excluded even on a cold cache.
+pub fn enrich_spin_report_for_instances(
+    mut rep: SpinReport,
+    instances: Vec<InstanceConfig>,
+    policy_opt: Option<PolicyConfig>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let has_qb = for a in rep.alerts { if a.spin_mode == "quota_backoff" { break true } } else { false }
+    if !has_qb { return }
+    let cache_path = default_quota_cache_path()
+    let q = scan_quota_readonly_for_spin(instances, policy_opt, cache_path)
+    if q.is_none() {
+        q = cached_quota_for_policy(instances, cache_path, policy_opt)
+    }
+    share_pool_quota(mut q, instances, policy_opt)
+    let u = load_usage_snapshot("", policy_opt)
+    enrich_spin_report_pools(mut rep, q, u, instances, policy_opt)
 }
 
 // Upgrade quota_backoff alerts with the healthiest known sibling pool from local quota/usage cache,
@@ -289,8 +380,9 @@ pub fn run_spin_check_instances(
     let bytes_scanned: u64 = 0u64
 
     if session_path.len() > 0u64 {
+        let (matched_id, matched_prov) = match_session_instance(session_path, instances)
         let sum_opt: Option<SessionSummary> = try {
-            .Some(analyze_transcript_file_instance(session_path, "", Provider.Unknown, mut buf)?)
+            .Some(analyze_transcript_file_instance(session_path, matched_id, matched_prov, mut buf)?)
         } catch {
             std.sys.IoError { .. } => .None
         }
