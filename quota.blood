@@ -980,10 +980,8 @@ priv fn build_cached_file_entry(
     local_agg: Map<str, ModelQuotaAgg>,
     byte_offset: u64,
     cutoff_5h_ns: i64,
-    prefix_len: u64,
-    prefix_hash: u64,
-    tail_len: u64,
-    tail_hash: u64,
+    has_consumed_hash: bool,
+    consumed_hash: u64,
 ) -> CachedQuotaFile {
     let models: Vec<CachedFileModelStat> = Vec.new<CachedFileModelStat>()
     local_agg.for_each(|_k: str, r: ModelQuotaAgg| {
@@ -1032,10 +1030,8 @@ priv fn build_cached_file_entry(
         inode: fe.inode,
         size_bytes: fe.size,
         byte_offset: byte_offset,
-        prefix_len: prefix_len,
-        prefix_hash: prefix_hash,
-        tail_len: tail_len,
-        tail_hash: tail_hash,
+        has_consumed_hash: has_consumed_hash,
+        consumed_hash: consumed_hash,
         primary_model: fs.primary_model.clone(),
         last_ts_ns: fs.last_ts_ns,
         recent_msg_ids: tail_ids,
@@ -1106,30 +1102,21 @@ priv fn merge_cached_file_into_agg(
     }
 }
 
-priv fn read_fd_range_fingerprint(fd: std.os.Fd, offset: u64, want_len: u64) -> (u64, u64)
+priv fn stream_hash_fd_prefix(fd: std.os.Fd, byte_len: u64, mut scratch: std.bytes.Bytes) -> (u64, u64)
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    if want_len == 0u64 { return (0u64, 0u64) }
-    let fbuf = std.bytes.Bytes.with_capacity(want_len)
-    let cursor = 0u64
-    while cursor < want_len {
-        let got = std.sys.Fs.read_at(fd, offset + cursor, want_len - cursor, mut fbuf)?
+    if byte_len == 0u64 { return (0u64, FNV1A_OFFSET_BASIS) }
+    let cursor: u64 = 0u64
+    let h: u64 = FNV1A_OFFSET_BASIS
+    while cursor < byte_len {
+        scratch.clear()
+        let want = std.num.min(byte_len - cursor, QUOTA_PREFIX_HASH_CHUNK_BYTES)
+        let got = std.sys.Fs.read_at(fd, cursor, want, mut scratch)?
         if got == 0u64 { break }
+        h = fnv1a_update(h, scratch.view_of())
         cursor = cursor + got
     }
-    (fbuf.len(), fnv1a_bytes(fbuf.view_of()))
-}
-
-priv fn read_fd_prefix_fingerprint(fd: std.os.Fd, want_len: u64) -> (u64, u64)
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    let nwant = std.num.min(want_len, QUOTA_PREFIX_FINGERPRINT_BYTES)
-    read_fd_range_fingerprint(fd, 0u64, nwant)?
-}
-
-priv fn read_fd_tail_fingerprint(fd: std.os.Fd, anchor: u64) -> (u64, u64)
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    let nwant = std.num.min(anchor, QUOTA_TAIL_FINGERPRINT_BYTES)
-    if nwant == 0u64 { return (0u64, 0u64) }
-    read_fd_range_fingerprint(fd, anchor - nwant, nwant)?
+    scratch.clear()
+    (cursor, h)
 }
 
 priv fn cached_entry_has_valid_429_state(prev: CachedQuotaFile, cutoff_5h_ns: i64, cooldown_cutoff_ns: i64) -> bool {
@@ -1165,8 +1152,6 @@ priv fn cached_entry_can_try_resume(
 ) -> bool {
     let stale_5h = cutoff_5h_ns > 0i64 && fe.mtime_ns > 0i64 && fe.mtime_ns < cutoff_5h_ns && cached_file_has_5h_activity(prev)
     let has_429_ts = cached_entry_has_valid_429_state(prev, cutoff_5h_ns, cooldown_cutoff_ns)
-    let expected_plen = std.num.min(prev.byte_offset, QUOTA_PREFIX_FINGERPRINT_BYTES)
-    let expected_tlen = std.num.min(prev.byte_offset, QUOTA_TAIL_FINGERPRINT_BYTES)
     has_429_ts
         && !stale_5h
         && prev.dev == fe.dev
@@ -1174,10 +1159,7 @@ priv fn cached_entry_can_try_resume(
         && fe.size > prev.byte_offset
         && prev.byte_offset > 0u64
         && prev.byte_offset == prev.size_bytes
-        && prev.prefix_len == expected_plen
-        && prev.prefix_len > 0u64
-        && prev.tail_len == expected_tlen
-        && prev.tail_len > 0u64
+        && prev.has_consumed_hash
 }
 
 priv fn scan_quota_file_cached(
@@ -1213,59 +1195,32 @@ priv fn scan_quota_file_cached(
 
     let start_offset: u64 = 0u64
     let did_incremental: bool = false
-    let verified_prefix: Option<(u64, u64)> = .None
+    let consumed_hash: u64 = FNV1A_OFFSET_BASIS
     let (fs, local_agg) = match resume_opt {
         .Some(prev) => {
-            let expected_plen = std.num.min(prev.byte_offset, QUOTA_PREFIX_FINGERPRINT_BYTES)
-            let expected_tlen = std.num.min(prev.byte_offset, QUOTA_TAIL_FINGERPRINT_BYTES)
             let identity_ok = prev.dev == eff_fe.dev
                 && prev.inode == eff_fe.inode
                 && eff_fe.size > prev.byte_offset
                 && prev.byte_offset > 0u64
                 && prev.byte_offset == prev.size_bytes
-                && prev.prefix_len == expected_plen
-                && prev.prefix_len > 0u64
-                && prev.tail_len == expected_tlen
-                && prev.tail_len > 0u64
-            let fingerprint_ok = if identity_ok {
-                let (plen, phash) = try {
-                    read_fd_prefix_fingerprint(fd, expected_plen)?
+                && prev.has_consumed_hash
+            let prefix_ok = if identity_ok {
+                let (hashed_len, hashed_val) = try {
+                    stream_hash_fd_prefix(fd, prev.byte_offset, mut buf)?
                 } catch {
                     e => {
                         std.sys.Fs.close_quiet(move fd)
                         fail e
                     }
                 }
-                if plen == prev.prefix_len && phash == prev.prefix_hash {
-                    let (tlen, thash) = if prev.byte_offset <= QUOTA_TAIL_FINGERPRINT_BYTES && expected_tlen == plen {
-                        (plen, phash)
-                    } else {
-                        try {
-                            read_fd_tail_fingerprint(fd, prev.byte_offset)?
-                        } catch {
-                            e => {
-                                std.sys.Fs.close_quiet(move fd)
-                                fail e
-                            }
-                        }
-                    }
-                    if tlen == prev.tail_len && thash == prev.tail_hash {
-                        if plen == QUOTA_PREFIX_FINGERPRINT_BYTES {
-                            verified_prefix = .Some((plen, phash))
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
+                hashed_len == prev.byte_offset && hashed_val == prev.consumed_hash
             } else {
                 false
             }
-            if fingerprint_ok {
+            if prefix_ok {
                 did_incremental = true
                 start_offset = prev.byte_offset
+                consumed_hash = prev.consumed_hash
                 restore_file_state_from_cache(prev, eff_fe.instance_id, eff_fe.provider, role_tags, fallback_ts)
             } else {
                 (
@@ -1280,6 +1235,7 @@ priv fn scan_quota_file_cached(
         ),
     }
 
+    buf.clear()
     fs.burn_cutoff = now_ns - BURN_WINDOW_NS
     let skipping_oversized: bool = false
     let read_cursor: u64 = start_offset
@@ -1326,16 +1282,19 @@ priv fn scan_quota_file_cached(
         }
 
         if pos > 0u64 {
+            consumed_hash = fnv1a_update(consumed_hash, buf.view_of()[0u64..pos])
             complete_offset = complete_offset + pos
             buf.consume(pos)
         }
 
         if buf.len() >= STREAM_BUF_CAP {
             if skipping_oversized {
+                consumed_hash = fnv1a_update(consumed_hash, buf.view_of())
                 complete_offset = complete_offset + buf.len()
                 buf.clear()
             } else if should_skip_line_fast(buf.view_of()) || buf.len() >= MAX_LINE_BYTES {
                 skipping_oversized = true
+                consumed_hash = fnv1a_update(consumed_hash, buf.view_of())
                 complete_offset = complete_offset + buf.len()
                 buf.clear()
             }
@@ -1360,33 +1319,6 @@ priv fn scan_quota_file_cached(
         }
     }
 
-    let anchor = if complete_offset > 0u64 { complete_offset } else { eff_fe.size }
-    let (prefix_len, prefix_hash) = match verified_prefix {
-        .Some(pair) => pair,
-        .None => {
-            let want_p = std.num.min(anchor, QUOTA_PREFIX_FINGERPRINT_BYTES)
-            try {
-                read_fd_prefix_fingerprint(fd, want_p)?
-            } catch {
-                e => {
-                    std.sys.Fs.close_quiet(move fd)
-                    fail e
-                }
-            }
-        },
-    }
-    let (tail_len, tail_hash) = if anchor <= QUOTA_TAIL_FINGERPRINT_BYTES && anchor == prefix_len {
-        (prefix_len, prefix_hash)
-    } else {
-        try {
-            read_fd_tail_fingerprint(fd, anchor)?
-        } catch {
-            e => {
-                std.sys.Fs.close_quiet(move fd)
-                fail e
-            }
-        }
-    }
     std.sys.Fs.close_quiet(move fd)
 
     if !fs.codex_has_turn_records {
@@ -1403,7 +1335,7 @@ priv fn scan_quota_file_cached(
     hydrate_factory_quota_settings(eff_fe.path, mut fs, mut local_agg, cutoff_5h_ns, cutoff_7d_ns)
 
     let entry = build_cached_file_entry(
-        eff_fe, fs, local_agg, complete_offset, cutoff_5h_ns, prefix_len, prefix_hash, tail_len, tail_hash,
+        eff_fe, fs, local_agg, complete_offset, cutoff_5h_ns, true, consumed_hash,
     )
     (entry, fs.bytes_scanned, did_incremental)
 }
@@ -1653,7 +1585,7 @@ pub fn cached_quota_for_policy(instances: Vec<InstanceConfig>, cache_path: str, 
             .Some(std.json.decode<PickQuotaCache>(std.sys.Fs.read_text(projection)?)?)
         } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None }
         if hit is .Some(c) {
-            if c.key == "v7/$key/$mapping/$live_sig" && c.created_ns <= now && now < c.expires_ns { return .Some(c.snapshot) }
+            if c.key == "v8/$key/$mapping/$live_sig" && c.created_ns <= now && now < c.expires_ns { return .Some(c.snapshot) }
         }
     }
     let files = read_quota_files(cache_path, 5u64, 7u64, true)
@@ -1680,7 +1612,7 @@ pub fn cached_quota_for_policy(instances: Vec<InstanceConfig>, cache_path: str, 
                 fresh_exp = quota_expiry(f, now, fresh_exp)
             }
             let data = PickQuotaCache {
-                key: "v7/$new_key/$mapping/$live_sig",
+                key: "v8/$new_key/$mapping/$live_sig",
                 created_ns: now,
                 expires_ns: fresh_exp,
                 snapshot: snapshot.clone(),
@@ -1713,7 +1645,7 @@ pub fn cached_quota_for_policy(instances: Vec<InstanceConfig>, cache_path: str, 
     if agg.len() == 0u64 { return .None }
     let snapshot = QuotaSnapshot { entries: pooled_entries(agg, instances, policy, now) }
     if key != "" && key == quota_projection_key(cache_path, instances) {
-        let data = PickQuotaCache { key: "v7/$key/$mapping/$live_sig", created_ns: now, expires_ns: expires, snapshot: snapshot.clone() }
+        let data = PickQuotaCache { key: "v8/$key/$mapping/$live_sig", created_ns: now, expires_ns: expires, snapshot: snapshot.clone() }
         let _ = try {
             write_private_atomic(projection, std.json.encode(data))?
             true

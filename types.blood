@@ -459,10 +459,12 @@ pub struct FileEntry {
     pub inode: u64 = 0u64,
 }
 
-// Fast FNV-1a 64-bit hash over raw bytes.
+// Fast FNV-1a 64-bit streaming hash over raw bytes.
+pub const FNV1A_OFFSET_BASIS: u64 = 14695981039346656037u64
+
 @overflow(wrap)
-pub fn fnv1a_bytes(data: [u8]) -> u64 {
-    let h: u64 = 14695981039346656037u64
+pub fn fnv1a_update(seed: u64, data: [u8]) -> u64 {
+    let h: u64 = seed
     let i: u64 = 0u64
     let n: u64 = data.len()
     while i < n {
@@ -470,6 +472,10 @@ pub fn fnv1a_bytes(data: [u8]) -> u64 {
         i = i + 1u64
     }
     h
+}
+
+pub fn fnv1a_bytes(data: [u8]) -> u64 {
+    fnv1a_update(FNV1A_OFFSET_BASIS, data)
 }
 
 // Normalized FNV-1a hash ignoring digits and excess whitespace (for error signatures).

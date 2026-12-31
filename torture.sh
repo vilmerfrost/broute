@@ -1441,5 +1441,136 @@ assert_exit 2 "$bin" plan --tasks "fix" --effort nonsense --json
 check_sql "json_extract(readfile('qa14_p3_pick_empty'),'$.error.code')=-32602 AND json_extract(readfile('qa14_p3_plan_empty'),'$.error.code')=-32602 AND json_extract(readfile('qa14_p3_pick_null'),'$.recommended_effort')='high' AND json_extract(readfile('qa14_p3_plan_low'),'$.assignments[0].builder.effort')='low' AND json_extract(readfile('qa14_p3_cli_plan_low'),'$.assignments[0].builder.effort')='low'"
 checks=$((checks + 3))
 
-printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3, QA Audit, Stress Test #4, QA-12, QA-13, Cold Stress #5, and QA-14 checks passed\n'
+# CS6-1 (P1): 20+20 repeated {"type":"progress"} lines with inserted 429 at byte ~527 on same inode ->
+# CLI quota/pick/plan AND live persistent stdio MCP immediately detect 429 and exclude Claude!
+cs6_prog=""
+for _cs6_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    cs6_prog="${cs6_prog}{\"type\":\"progress\"}\n"
+done
+cs6_asst_110="{\"timestamp\":\"${now_cs5}\",\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10},\"content\":[]}}"
+cs6_asst_198="{\"timestamp\":\"${now_cs5}\",\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":188,\"output_tokens\":10},\"content\":[]}}"
+cs6_asst_210="{\"timestamp\":\"${now_cs5}\",\"type\":\"assistant\",\"message\":{\"id\":\"m2\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":200,\"output_tokens\":10},\"content\":[]}}"
+cs6_asst_50="{\"timestamp\":\"${now_cs5}\",\"type\":\"assistant\",\"message\":{\"id\":\"m3\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":40,\"output_tokens\":10},\"content\":[]}}"
+
+for mode in quota pick_cli plan_cli; do
+    mkdir -p "cs6_r1/${mode}/dup" "cs6_r1/${mode}/cache"
+    printf "${cs6_prog}%s\n${cs6_prog}" "$cs6_asst_110" >"cs6_r1/${mode}/dup/run.jsonl"
+    printf '{"instances":[{"id":"a","provider":"claude","dir":"%s/cs6_r1/%s/dup"}]}\n' "$root" "$mode" >"cs6_r1/${mode}/fleet.json"
+    cdir="$root/cs6_r1/${mode}/cache"
+    XDG_CACHE_HOME="$cdir" "$bin" quota --instances "cs6_r1/${mode}/fleet.json" --json >"cs6_r1_q0_${mode}"
+    check_sql "json_extract(readfile('cs6_r1_q0_${mode}'),'$.total_recent_429')=0 AND json_extract(readfile('cs6_r1_q0_${mode}'),'$.total_tokens_5h')=110"
+    printf "${cs6_prog}%s\n%s\n${cs6_prog}" "$cs6_asst_110" "$cs5_err" >"cs6_r1/${mode}/dup/run.jsonl"
+    case "$mode" in
+        quota)
+            XDG_CACHE_HOME="$cdir" "$bin" quota --instances "cs6_r1/${mode}/fleet.json" --json >"cs6_r1_out_${mode}"
+            check_sql "json_extract(readfile('cs6_r1_out_${mode}'),'$.cache_incremental')=0 AND json_extract(readfile('cs6_r1_out_${mode}'),'$.total_recent_429')=1 AND json_extract(readfile('cs6_r1_out_${mode}'),'$.accounts[0].models[0].cooldown_active')=1"
+            ;;
+        pick_cli)
+            XDG_CACHE_HOME="$cdir" "$bin" pick --instances "cs6_r1/${mode}/fleet.json" --task "fix bug" --json >"cs6_r1_out_${mode}"
+            check_sql "json_extract(readfile('cs6_r1_out_${mode}'),'$.status')='unavailable' AND json_extract(readfile('cs6_r1_out_${mode}'),'$.model')=''"
+            ;;
+        plan_cli)
+            XDG_CACHE_HOME="$cdir" "$bin" plan --instances "cs6_r1/${mode}/fleet.json" --tasks "fix bug" --json >"cs6_r1_out_${mode}"
+            check_sql "json_extract(readfile('cs6_r1_out_${mode}'),'$.assignments[0].builder.model')=''"
+            ;;
+    esac
+done
+
+# Persistent live stdio MCP check for CS6-1 (20+20 progress insertion): warm quota + pick -> mutate same inode -> pick + quota on SAME MCP process!
+mkdir -p cs6_r1_mcp/dup cs6_r1_mcp/cache
+printf "${cs6_prog}%s\n${cs6_prog}" "$cs6_asst_110" >cs6_r1_mcp/dup/run.jsonl
+printf '{"instances":[{"id":"a","provider":"claude","dir":"%s/cs6_r1_mcp/dup"}]}\n' "$root" >cs6_r1_mcp/fleet.json
+mkfifo cs6_r1_mcp/in cs6_r1_mcp/out
+XDG_CACHE_HOME="$root/cs6_r1_mcp/cache" "$bin" mcp --instances cs6_r1_mcp/fleet.json <cs6_r1_mcp/in >cs6_r1_mcp/out &
+cs6_mcp_pid=$!
+exec 3>cs6_r1_mcp/in
+exec 4<cs6_r1_mcp/out
+printf '%s\n' '{"jsonrpc":"2.0","id":1711,"method":"tools/call","params":{"name":"broute_quota","arguments":{}}}' >&3
+IFS= read -r cs6_r1_m0 <&4
+printf '%s\n' "$cs6_r1_m0" >cs6_r1_m0_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('cs6_r1_m0_raw'),'$.result.content[0].text');" >cs6_r1_m0
+printf '%s\n' '{"jsonrpc":"2.0","id":1712,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix bug"}}}' >&3
+IFS= read -r cs6_r1_m1 <&4
+printf '%s\n' "$cs6_r1_m1" >cs6_r1_m1_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('cs6_r1_m1_raw'),'$.result.content[0].text');" >cs6_r1_m1
+printf "${cs6_prog}%s\n%s\n${cs6_prog}" "$cs6_asst_110" "$cs5_err" >cs6_r1_mcp/dup/run.jsonl
+printf '%s\n' '{"jsonrpc":"2.0","id":1713,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix bug"}}}' >&3
+IFS= read -r cs6_r1_m2 <&4
+printf '%s\n' "$cs6_r1_m2" >cs6_r1_m2_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('cs6_r1_m2_raw'),'$.result.content[0].text');" >cs6_r1_m2
+printf '%s\n' '{"jsonrpc":"2.0","id":1714,"method":"tools/call","params":{"name":"broute_quota","arguments":{}}}' >&3
+IFS= read -r cs6_r1_m3 <&4
+printf '%s\n' "$cs6_r1_m3" >cs6_r1_m3_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('cs6_r1_m3_raw'),'$.result.content[0].text');" >cs6_r1_m3
+exec 3>&-
+exec 4<&-
+wait "$cs6_mcp_pid"
+check_sql "json_extract(readfile('cs6_r1_m0'),'$.total_recent_429')=0 AND json_extract(readfile('cs6_r1_m1'),'$.model')='claude-opus-5-6' AND json_extract(readfile('cs6_r1_m2'),'$.status')='unavailable' AND json_extract(readfile('cs6_r1_m2'),'$.model')='' AND json_extract(readfile('cs6_r1_m3'),'$.total_recent_429')=1"
+checks=$((checks + 4))
+
+# CS6-2 (P1): Same-width middle token edit (100->188) + append (210) -> 408 tokens matching --no-cache across CLI & persistent MCP!
+mkdir -p cs6_r2/cli/dup cs6_r2/cli/cache cs6_r2/mcp/dup cs6_r2/mcp/cache
+printf "${cs6_prog}%s\n${cs6_prog}" "$cs6_asst_110" >cs6_r2/cli/dup/run.jsonl
+printf '{"instances":[{"id":"a","provider":"claude","dir":"%s/cs6_r2/cli/dup"}]}\n' "$root" >cs6_r2/cli/fleet.json
+XDG_CACHE_HOME="$root/cs6_r2/cli/cache" "$bin" quota --instances cs6_r2/cli/fleet.json --json >cs6_r2_q0
+printf "${cs6_prog}%s\n${cs6_prog}%s\n" "$cs6_asst_198" "$cs6_asst_210" >cs6_r2/cli/dup/run.jsonl
+XDG_CACHE_HOME="$root/cs6_r2/cli/cache" "$bin" quota --no-cache --instances cs6_r2/cli/fleet.json --json >cs6_r2_nocache
+XDG_CACHE_HOME="$root/cs6_r2/cli/cache" "$bin" quota --instances cs6_r2/cli/fleet.json --json >cs6_r2_q1
+check_sql "json_extract(readfile('cs6_r2_q0'),'$.total_tokens_5h')=110 AND json_extract(readfile('cs6_r2_nocache'),'$.total_tokens_5h')=408 AND json_extract(readfile('cs6_r2_q1'),'$.total_tokens_5h')=408 AND json_extract(readfile('cs6_r2_q1'),'$.cache_incremental')=0"
+
+printf "${cs6_prog}%s\n${cs6_prog}" "$cs6_asst_110" >cs6_r2/mcp/dup/run.jsonl
+printf '{"instances":[{"id":"a","provider":"claude","dir":"%s/cs6_r2/mcp/dup"}]}\n' "$root" >cs6_r2/mcp/fleet.json
+mkfifo cs6_r2/mcp/in cs6_r2/mcp/out
+XDG_CACHE_HOME="$root/cs6_r2/mcp/cache" "$bin" mcp --instances cs6_r2/mcp/fleet.json <cs6_r2/mcp/in >cs6_r2/mcp/out &
+cs6_mcp2_pid=$!
+exec 3>cs6_r2/mcp/in
+exec 4<cs6_r2/mcp/out
+printf '%s\n' '{"jsonrpc":"2.0","id":1721,"method":"tools/call","params":{"name":"broute_quota","arguments":{}}}' >&3
+IFS= read -r cs6_r2_m0 <&4
+printf '%s\n' "$cs6_r2_m0" >cs6_r2_m0_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('cs6_r2_m0_raw'),'$.result.content[0].text');" >cs6_r2_m0
+printf "${cs6_prog}%s\n${cs6_prog}%s\n" "$cs6_asst_198" "$cs6_asst_210" >cs6_r2/mcp/dup/run.jsonl
+printf '%s\n' '{"jsonrpc":"2.0","id":1722,"method":"tools/call","params":{"name":"broute_quota","arguments":{}}}' >&3
+IFS= read -r cs6_r2_m1 <&4
+printf '%s\n' "$cs6_r2_m1" >cs6_r2_m1_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('cs6_r2_m1_raw'),'$.result.content[0].text');" >cs6_r2_m1
+exec 3>&-
+exec 4<&-
+wait "$cs6_mcp2_pid"
+check_sql "json_extract(readfile('cs6_r2_m0'),'$.total_tokens_5h')=110 AND json_extract(readfile('cs6_r2_m1'),'$.total_tokens_5h')=408 AND json_extract(readfile('cs6_r2_m1'),'$.cache_incremental')=0"
+checks=$((checks + 2))
+
+# CS6-3 (P1 control): True consecutive appends still use cache_incremental=1 and skip re-parsing prior bytes.
+mkdir -p cs6_r3/dup cs6_r3/cache
+printf "${cs6_prog}%s\n${cs6_prog}" "$cs6_asst_110" >cs6_r3/dup/run.jsonl
+printf '{"instances":[{"id":"a","provider":"claude","dir":"%s/cs6_r3/dup"}]}\n' "$root" >cs6_r3/fleet.json
+XDG_CACHE_HOME="$root/cs6_r3/cache" "$bin" quota --instances cs6_r3/fleet.json --json >cs6_r3_q0
+printf '%s\n' "$cs6_asst_210" >>cs6_r3/dup/run.jsonl
+XDG_CACHE_HOME="$root/cs6_r3/cache" "$bin" quota --instances cs6_r3/fleet.json --json >cs6_r3_q1
+printf '%s\n' "$cs6_asst_50" >>cs6_r3/dup/run.jsonl
+XDG_CACHE_HOME="$root/cs6_r3/cache" "$bin" quota --instances cs6_r3/fleet.json --json >cs6_r3_q2
+XDG_CACHE_HOME="$root/cs6_r3/cache" "$bin" quota --instances cs6_r3/fleet.json --json >cs6_r3_q3
+cs6_len210=$(( ${#cs6_asst_210} + 1 ))
+cs6_len50=$(( ${#cs6_asst_50} + 1 ))
+check_sql "json_extract(readfile('cs6_r3_q1'),'$.cache_incremental')=1 AND json_extract(readfile('cs6_r3_q1'),'$.bytes_scanned')=${cs6_len210} AND json_extract(readfile('cs6_r3_q1'),'$.total_tokens_5h')=320 AND json_extract(readfile('cs6_r3_q2'),'$.cache_incremental')=1 AND json_extract(readfile('cs6_r3_q2'),'$.bytes_scanned')=${cs6_len50} AND json_extract(readfile('cs6_r3_q2'),'$.total_tokens_5h')=370 AND json_extract(readfile('cs6_r3_q3'),'$.cache_hits')=1 AND json_extract(readfile('cs6_r3_q3'),'$.bytes_scanned')=0"
+checks=$((checks + 1))
+
+# CS6-4 (P2): pick & plan --effort "" --json (and --effort=) exit 2 with structured JSON error payload on stdout.
+set +e
+"$bin" pick --role worker --effort "" --json >cs6_p2_pick_empty 2>cs6_p2_pick_empty_err
+cs6_rc_pe=$?
+"$bin" pick --role worker --effort= --json >cs6_p2_pick_eq 2>cs6_p2_pick_eq_err
+cs6_rc_peq=$?
+"$bin" pick --role worker --effort nonsense --json >cs6_p2_pick_bad 2>cs6_p2_pick_bad_err
+cs6_rc_pb=$?
+"$bin" plan --tasks "fix" --effort "" --json >cs6_p2_plan_empty 2>cs6_p2_plan_empty_err
+cs6_rc_ple=$?
+"$bin" plan --tasks "fix" --effort= --json >cs6_p2_plan_eq 2>cs6_p2_plan_eq_err
+cs6_rc_pleq=$?
+set -e
+[ "$cs6_rc_pe" -eq 2 ] && [ "$cs6_rc_peq" -eq 2 ] && [ "$cs6_rc_pb" -eq 2 ] && [ "$cs6_rc_ple" -eq 2 ] && [ "$cs6_rc_pleq" -eq 2 ] || { echo "CS6-4 exit code mismatch: $cs6_rc_pe $cs6_rc_peq $cs6_rc_pb $cs6_rc_ple $cs6_rc_pleq"; exit 1; }
+check_sql "json_extract(readfile('cs6_p2_pick_empty'),'$.code')=2 AND instr(json_extract(readfile('cs6_p2_pick_empty'),'$.error'),'invalid --effort')>0 AND json_extract(readfile('cs6_p2_pick_eq'),'$.code')=2 AND json_extract(readfile('cs6_p2_pick_bad'),'$.code')=2 AND json_extract(readfile('cs6_p2_plan_empty'),'$.code')=2 AND instr(json_extract(readfile('cs6_p2_plan_empty'),'$.error'),'invalid --effort')>0 AND json_extract(readfile('cs6_p2_plan_eq'),'$.code')=2"
+checks=$((checks + 1))
+
+printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3, QA Audit, Stress Test #4, QA-12, QA-13, Cold Stress #5, QA-14, and Cold Stress #6 checks passed\n'
 printf 'PASS %s release checks\n' "$checks"

@@ -5192,3 +5192,200 @@ test "qa_audit_p2_mcp_empty_effort_rejected_and_plan_effort_honored" {
         assert dispatch_cli(["plan", "--tasks", "fix", "--effort", "nonsense", "--json"]) == 2u8
     }
 }
+
+test "cs6_p1_full_consumed_prefix_hash_catches_progress_insertion_and_same_width_middle_edit" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("broute_cs6_p1_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let home_dir = tmp.join("home")?
+        std.sys.Fs.make_dir_all(home_dir)?
+
+        let ts = ts_ago(std.time.wall_ns(), 10i64)
+        let prog_line = "{\"type\":\"progress\"}\n"
+        let prog20_b = std.bytes.Bytes.with_capacity(400u64)
+        for _ in 0..20 { prog20_b.push_bytes(prog_line) }
+        let prog20 = bytes_to_str(prog20_b)
+
+        // Initial assistant line (110 tokens), edited same-width line (198 tokens), and appended line (210 tokens -> 408 total).
+        let asst_110 = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10},\"content\":[]}}\n"
+        let asst_198 = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":188,\"output_tokens\":10},\"content\":[]}}\n"
+        assert asst_110.len() == asst_198.len()
+        let asst_210 = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"m2\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":200,\"output_tokens\":10},\"content\":[]}}\n"
+        let asst_50 = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"m3\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":40,\"output_tokens\":10},\"content\":[]}}\n"
+        // Length-aligned (multiple of 20 bytes) 429 line so both [0..256] and [old_offset-256..old_offset] stay identical under sampling.
+        let err_429 = "{\"timestamp\":\"${ts}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"HTTP 429.\"}\n"
+
+        // Repro 1: 20 progress lines + assistant + 20 progress lines, inserting 429 right after assistant (~byte 527).
+        let initial_2020 = "${prog20}${asst_110}${prog20}"
+        let inserted_2020 = "${prog20}${asst_110}${err_429}${prog20}"
+
+        // Repro 2: same-width middle token edit (100->188) + append (210) -> 408 tokens.
+        let edited_408 = "${prog20}${asst_198}${prog20}${asst_210}"
+
+        provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("HOME", home_dir)
+
+            // 1. Repeated 20+20 progress insertion repro across CLI quota, pick, plan, and MCP.
+            for mode in ["quota", "pick_cli", "pick_mcp", "plan_cli", "plan_mcp"] {
+                let dup = tmp.join("rep1_${mode}")?
+                let cdir = tmp.join("cache1_${mode}")?
+                std.sys.Fs.make_dir_all(dup)?
+                std.sys.Fs.make_dir_all(cdir)?
+                let run_path = std.path.join(dup, "run.jsonl")
+                write_fixture(run_path, initial_2020)?
+                let fleet = tmp.join("fleet1_${mode}.json")?
+                write_fixture(fleet, "{\"instances\":[{\"id\":\"a\",\"provider\":\"claude\",\"dir\":${std.json.encode(dup)}}]}")?
+
+                std.sys.Env.Test.set("XDG_CACHE_HOME", cdir)
+                std.sys.Stdio.Capture.clear_stdout()
+                assert dispatch_cli(["quota", "--instances", fleet.clone(), "--json"]) == 0u8
+                let q0 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert q0.total_recent_429 == 0u64 && q0.total_tokens_5h == 110u64
+
+                // Verify schema 8 cache stores has_consumed_hash = true.
+                let disk0 = std.json.decode<QuotaCacheDisk>(std.sys.Fs.read_text("${cdir}/broute/quota-cache.json")?)?
+                assert disk0.schema_version == 8u64 && disk0.files.len() == 1u64
+                assert disk0.files[0u64].has_consumed_hash
+
+                // Rewrite same inode inserting 429 inside the repeated 20+20 progress lines.
+                let ino_before = std.sys.Fs.stat(run_path)?.inode
+                rewrite_in_place_test(run_path, inserted_2020)?
+                assert std.sys.Fs.stat(run_path)?.inode == ino_before
+
+                if mode == "quota" {
+                    std.sys.Stdio.Capture.clear_stdout()
+                    assert dispatch_cli(["quota", "--instances", fleet.clone(), "--json"]) == 0u8
+                    let q1 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+                    assert q1.cache_incremental == 0u64
+                    assert q1.total_recent_429 == 1u64
+                    assert q1.accounts[0u64].models[0u64].cooldown_active
+                } else if mode == "pick_cli" {
+                    std.sys.Stdio.Capture.clear_stdout()
+                    assert dispatch_cli(["pick", "--instances", fleet.clone(), "--task", "fix bug", "--json"]) == 0u8
+                    let pk = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+                    assert pk.status == "unavailable" && pk.model == ""
+                } else if mode == "pick_mcp" {
+                    let mcp_cfg = McpConfig { stats_path: "", alerts_dir: "", instances: load_instances_file(fleet)?, has_explicit_instances: true, policy_path: "" }
+                    let .Some(rm_p) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1701,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix bug"}}}"#) else { assert false; return }
+                    let mp = std.json.decode<McpPickPayload>(mcp_tool_text(rm_p)?)?
+                    assert mp.status == "unavailable" && mp.model == ""
+                } else if mode == "plan_cli" {
+                    std.sys.Stdio.Capture.clear_stdout()
+                    assert dispatch_cli(["plan", "--instances", fleet.clone(), "--tasks", "fix bug", "--json"]) == 0u8
+                    let pl = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+                    assert pl.assignments[0u64].builder.model == ""
+                } else {
+                    let mcp_cfg = McpConfig { stats_path: "", alerts_dir: "", instances: load_instances_file(fleet)?, has_explicit_instances: true, policy_path: "" }
+                    let .Some(rm_pl) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1702,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix bug"]}}}"#) else { assert false; return }
+                    let mpl = std.json.decode<PlanReport>(mcp_tool_text(rm_pl)?)?
+                    assert mpl.assignments[0u64].builder.model == ""
+                }
+            }
+
+            // 2. Same-width middle token edit + append repro -> exact 408 tokens matching --no-cache across CLI & MCP.
+            for mode in ["cli", "mcp"] {
+                let dup = tmp.join("rep2_${mode}")?
+                let cdir = tmp.join("cache2_${mode}")?
+                std.sys.Fs.make_dir_all(dup)?
+                std.sys.Fs.make_dir_all(cdir)?
+                let run_path = std.path.join(dup, "run.jsonl")
+                write_fixture(run_path, initial_2020)?
+                let fleet = tmp.join("fleet2_${mode}.json")?
+                write_fixture(fleet, "{\"instances\":[{\"id\":\"a\",\"provider\":\"claude\",\"dir\":${std.json.encode(dup)}}]}")?
+
+                std.sys.Env.Test.set("XDG_CACHE_HOME", cdir)
+                std.sys.Stdio.Capture.clear_stdout()
+                assert dispatch_cli(["quota", "--instances", fleet.clone(), "--json"]) == 0u8
+                let q0 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert q0.total_tokens_5h == 110u64
+
+                let ino_before = std.sys.Fs.stat(run_path)?.inode
+                rewrite_in_place_test(run_path, edited_408)?
+                assert std.sys.Fs.stat(run_path)?.inode == ino_before
+
+                std.sys.Stdio.Capture.clear_stdout()
+                assert dispatch_cli(["quota", "--no-cache", "--instances", fleet.clone(), "--json"]) == 0u8
+                let q_nocache = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert q_nocache.total_tokens_5h == 408u64
+
+                if mode == "cli" {
+                    std.sys.Stdio.Capture.clear_stdout()
+                    assert dispatch_cli(["quota", "--instances", fleet.clone(), "--json"]) == 0u8
+                    let q1 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+                    assert q1.cache_incremental == 0u64
+                    assert q1.total_tokens_5h == q_nocache.total_tokens_5h
+                    assert q1.total_tokens_5h == 408u64
+                } else {
+                    let mcp_cfg = McpConfig { stats_path: "", alerts_dir: "", instances: load_instances_file(fleet)?, has_explicit_instances: true, policy_path: "" }
+                    let .Some(rm_q) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1703,"method":"tools/call","params":{"name":"broute_quota","arguments":{}}}"#) else { assert false; return }
+                    let mq = std.json.decode<QuotaReport>(mcp_tool_text(rm_q)?)?
+                    assert mq.cache_incremental == 0u64
+                    assert mq.total_tokens_5h == 408u64
+                }
+            }
+
+            // 3. True append control (two consecutive appends): cache_incremental=1 and rolling consumed_hash stays valid.
+            let dup3 = tmp.join("rep3_ctrl")?
+            let cdir3 = tmp.join("cache3_ctrl")?
+            std.sys.Fs.make_dir_all(dup3)?
+            std.sys.Fs.make_dir_all(cdir3)?
+            let run3 = std.path.join(dup3, "run.jsonl")
+            write_fixture(run3, initial_2020)?
+            let fleet3 = tmp.join("fleet3.json")?
+            write_fixture(fleet3, "{\"instances\":[{\"id\":\"a\",\"provider\":\"claude\",\"dir\":${std.json.encode(dup3)}}]}")?
+
+            std.sys.Env.Test.set("XDG_CACHE_HOME", cdir3)
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["quota", "--instances", fleet3.clone(), "--json"]) == 0u8
+            let q3_0 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert q3_0.total_tokens_5h == 110u64
+
+            append_fixture(run3, asst_210)?
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["quota", "--instances", fleet3.clone(), "--json"]) == 0u8
+            let q3_1 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert q3_1.cache_incremental == 1u64
+            assert q3_1.bytes_scanned == asst_210.len()
+            assert q3_1.total_tokens_5h == 320u64
+
+            append_fixture(run3, asst_50)?
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["quota", "--instances", fleet3.clone(), "--json"]) == 0u8
+            let q3_2 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert q3_2.cache_incremental == 1u64
+            assert q3_2.bytes_scanned == asst_50.len()
+            assert q3_2.total_tokens_5h == 370u64
+
+            // Unchanged stat-only exact reuse reads 0 bytes.
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["quota", "--instances", fleet3.clone(), "--json"]) == 0u8
+            let q3_3 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert q3_3.cache_hits == 1u64
+            assert q3_3.bytes_scanned == 0u64
+            assert q3_3.total_tokens_5h == 370u64
+        }
+    }
+}
+
+test "cs6_p2_empty_effort_json_emits_structured_error_payload_on_pick_and_plan" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/cs6_p2_home")
+        let cases: Vec<Vec<str>> = [
+            ["pick", "--role", "worker", "--effort", "", "--json"],
+            ["pick", "--role", "worker", "--effort=", "--json"],
+            ["pick", "--role", "worker", "--effort", "nonsense", "--json"],
+            ["plan", "--tasks", "fix", "--effort", "", "--json"],
+            ["plan", "--tasks", "fix", "--effort=", "--json"],
+            ["plan", "--tasks", "fix", "--effort", "nonsense", "--json"],
+        ]
+        for argv in cases {
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(argv.clone()) == 2u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.len() > 0u64
+            let payload = std.json.decode<CliErrorPayload>(out)?
+            assert payload.code == 2u8
+            assert payload.error.contains("invalid --effort")
+        }
+    }
+}
