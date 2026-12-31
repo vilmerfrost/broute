@@ -178,32 +178,42 @@ priv fn find_bucket_stat(rep: LearnReport, bname: str, model: str) -> Option<Buc
     .None
 }
 
+priv struct QuotaLookupTarget {
+    instance_id: str,
+    provider: str,
+    pool: str,
+    model: str,
+}
+
 priv fn lookup_quota_for_instance(
     q: Option<QuotaSnapshot>,
-    instance_id: str,
-    target_pool: str,
-    model: str,
+    target_slot: QuotaLookupTarget,
     policy: Option<PolicyConfig>,
     pool_map: PoolIdentityMap,
     now: i64,
 ) -> QuotaReading {
+    let instance_id = target_slot.instance_id
+    let provider = target_slot.provider
+    let target_pool = target_slot.pool
+    let model = target_slot.model
     let .Some(snap) = q else { return QuotaReading { pct: 80.0 } }
     let r = QuotaReading { pct: if instance_id == "" { 80.0 } else { 100.0 } }
     let target = base_model_name(model)
     let pool_hits = 0u64
     for e in snap.entries {
+        let eprov = normalize_provider_str(e.provider, e.model)
         let same_instance = instance_id != "" && e.instance_id == instance_id
+            && providers_compatible(provider, eprov)
         let same_pool = instance_id != "" && target_pool != ""
             && effective_entry_pool(e, policy, pool_map) == target_pool
         if instance_id != "" {
             if !same_instance && !same_pool { continue }
         } else if e.model != model && base_model_name(e.model) != target { continue }
-        let reset = usage_time(e.resets_at)
-        if reset > 0i64 && reset <= now && (e.quota_source == "snapshot" || e.quota_source == "provider") { continue }
-        // Pool/account-level rate limits and active cooldowns block every model on that canonical pool,
-        // while a per-model 0%-headroom snapshot (without rate_limited) only blocks that model.
-        let pool_wide_cooldown = e.rate_limited
-            || (e.cooldown_active && (e.quota_source != "snapshot" || e.headroom_pct > 0.0))
+        if quota_entry_expired(e, now) { continue }
+        // Pool/account-level rate limits and active cooldowns block every model on that canonical pool
+        // regardless of headroom (0% or >0%), while a per-model 0% snapshot without cooldown/rate_limited
+        // only blocks that model.
+        let pool_wide_cooldown = e.rate_limited || e.cooldown_active
         if pool_wide_cooldown {
             r.cooldown = true
             if e.rate_limited || e.quota_source == "snapshot" || e.quota_source == "provider" {
@@ -242,11 +252,13 @@ priv fn reading_age(at: i64, now: i64) -> Option<i64> {
     .Some(std.num.max(0i64, now - at) / 1000000000i64)
 }
 
-priv fn instance_has_quota_for_model(q: Option<QuotaSnapshot>, instance_id: str, model: str) -> bool {
+priv fn instance_has_quota_for_model(q: Option<QuotaSnapshot>, instance_id: str, provider: str, model: str) -> bool {
     let target_base = base_model_name(model)
     if q is .Some(snap) {
         for e in snap.entries {
-            if e.instance_id == instance_id && (e.model == model || base_model_name(e.model) == target_base) {
+            let eprov = normalize_provider_str(e.provider, e.model)
+            if e.instance_id == instance_id && providers_compatible(provider, eprov)
+                && (e.model == model || base_model_name(e.model) == target_base) {
                 return true
             }
         }
@@ -260,17 +272,21 @@ priv fn build_effective_instances(
     required_tag: str,
 ) -> Vec<InstanceConfig> {
     let out: Vec<InstanceConfig> = Vec.new<InstanceConfig>()
-    let seen_ids: Set<str> = Set.new<str>()
+    let seen_keys: Set<str> = Set.new<str>()
 
     for inst in instances {
         if !inst.enabled { continue }
         if !instance_has_tag(inst, required_tag) { continue }
-        if seen_ids.insert(inst.id.clone()) {
+        let prov_norm = normalize_provider_str(inst.provider, "")
+        let ikey = "${prov_norm}:${inst.id}"
+        if seen_keys.insert(ikey) {
             let prov_inst = inst.provider_instance_id.clone()
             let acc_pool = inst.account_pool.clone()
             if quota is .Some(snap) {
                 for e in snap.entries {
                     if e.instance_id != inst.id { continue }
+                    let eprov = normalize_provider_str(e.provider, e.model)
+                    if !providers_compatible(prov_norm, eprov) { continue }
                     if prov_inst == "" && e.provider_instance_id != "" {
                         prov_inst = e.provider_instance_id.clone()
                     }
@@ -297,11 +313,8 @@ priv fn build_effective_instances(
         if quota is .Some(snap) {
             for e in snap.entries {
                 if e.instance_id.len() == 0u64 { continue }
-                let prov_str = if e.provider.len() > 0u64 {
-                    provider_name(parse_provider(e.provider))
-                } else {
-                    provider_name(model_provider(e.model))
-                }
+                let prov_norm = normalize_provider_str(e.provider, e.model)
+                let prov_str = if prov_norm != "" { prov_norm.clone() } else { "unknown" }
                 let synth = InstanceConfig {
                     id: e.instance_id.clone(),
                     provider_instance_id: e.provider_instance_id.clone(),
@@ -312,12 +325,13 @@ priv fn build_effective_instances(
                     enabled: true,
                 }
                 if !instance_has_tag(synth, required_tag) { continue }
-                if seen_ids.insert(e.instance_id.clone()) {
+                let ikey = "${prov_norm}:${e.instance_id}"
+                if seen_keys.insert(ikey) {
                     out.push(synth)
                 } else {
                     let k = 0u64
                     while k < out.len() {
-                        if out[k].id == e.instance_id {
+                        if out[k].id == e.instance_id && providers_compatible(out[k].provider, prov_norm) {
                             if out[k].provider_instance_id == "" && e.provider_instance_id != "" {
                                 out[k].provider_instance_id = e.provider_instance_id.clone()
                             }
@@ -514,7 +528,7 @@ pub fn route_fleet(
                 let inst = eff_instances[j]
                 j = j + 1u64
                 if (m_prov is Provider.Unknown || parse_provider(inst.provider) != m_prov)
-                    && !instance_has_quota_for_model(quota, inst.id, model) { continue }
+                    && !instance_has_quota_for_model(quota, inst.id, inst.provider, model) { continue }
                 id = inst.id.clone()
                 label = inst.provider_instance_id.clone()
                 provider = inst.provider.clone()
@@ -522,7 +536,13 @@ pub fn route_fleet(
             let key = if label != "" { label.clone() } else { id.clone() }
             let mapped = if use_fleet { explicit_instance_pool(eff_instances[j - 1], policy, pool_map) } else { pool_override(policy, label, id) }
             let pool = if use_fleet { resolve_instance_pool(eff_instances[j - 1], policy, pool_map) } else if mapped != "" { mapped.clone() } else { default_pool(key, provider) }
-            let reading = lookup_quota_for_instance(quota, id, pool, model, policy, pool_map, now)
+            let reading = lookup_quota_for_instance(
+                quota,
+                QuotaLookupTarget { instance_id: id.clone(), provider: provider.clone(), pool: pool.clone(), model: model.clone() },
+                policy,
+                pool_map,
+                now,
+            )
             apply_usage(request.usage, key, provider, mapped, now, model, mut reading)
             let status = quota_status(reading.source, reading.pct, reading.cooldown)
             let unavailable = status == "blocked" || reading.cooldown
@@ -554,12 +574,14 @@ pub fn route_fleet(
     let burn = 0.0
     if available {
         for inst in instances {
-            if inst.id == top_instance { provider_id = inst.provider_instance_id.clone() }
+            if inst.id == top_instance && providers_compatible(top_provider, inst.provider) {
+                provider_id = inst.provider_instance_id.clone()
+            }
         }
         if quota is .Some(snap) {
             let top_pool = candidates[0u64].shared_pool.clone()
             for e in snap.entries {
-                if e.instance_id == top_instance && provider_id == "" {
+                if e.instance_id == top_instance && providers_compatible(top_provider, normalize_provider_str(e.provider, e.model)) && provider_id == "" {
                     provider_id = e.provider_instance_id.clone()
                 }
                 let epk = effective_entry_pool(e, policy, pool_map)
@@ -664,12 +686,12 @@ pub fn load_learn_report(path: str) -> LearnReport needs { std.sys.Fs } fails { 
     std.json.decode<LearnReport>(text)?
 }
 
-pub fn load_quota_snapshot(path: str) -> QuotaSnapshot needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+pub fn load_quota_snapshot(path: str) -> QuotaSnapshot needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     load_mapped_quota(path, .None)?
 }
 
 pub fn load_mapped_quota(path: str, policy: Option<PolicyConfig>) -> QuotaSnapshot
-    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     load_mapped_quota_for_instances(path, policy, Vec.new<InstanceConfig>())?
 }
 
@@ -678,8 +700,9 @@ pub fn load_mapped_quota_for_instances(
     policy: Option<PolicyConfig>,
     instances: Vec<InstanceConfig>,
 ) -> QuotaSnapshot
-    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let text = std.sys.Fs.read_text(path)?
+    let now_ns = std.time.wall_ns()
     let snap = if std.json.Cursor.new(text).opt_field("accounts")?.is_some() {
         quota_snapshot_from_report(decode_quota_report(text)?)
     } else { std.json.decode<QuotaSnapshot>(text)? }
@@ -694,26 +717,18 @@ pub fn load_mapped_quota_for_instances(
             } else {
                 snap.entries[i].instance_id.clone()
             }
-            let prov = if snap.entries[i].provider != "" {
-                snap.entries[i].provider.clone()
-            } else {
-                provider_name(model_provider(snap.entries[i].model))
-            }
+            let prov = normalize_provider_str(snap.entries[i].provider, snap.entries[i].model)
             if eff != "" && (pool_override(policy, snap.entries[i].provider_instance_id, snap.entries[i].instance_id) != ""
-                || eff != default_pool(key, prov)) {
+                || eff != default_pool(key, prov)
+                || snap.entries[i].account_pool != "") {
                 snap.entries[i].account_pool = eff
             }
         }
         i = i + 1u64
     }
     let pools = Map.new<str, AccountPool>()
-    if instances.is_empty() && policy.is_none() {
-        collect_account_usage(mut pools, snap.entries)
-        apply_account_usage(pools, mut snap.entries)
-    } else {
-        collect_account_usage_with_pools(mut pools, snap.entries, policy, pool_map)
-        apply_account_usage_with_pools(pools, mut snap.entries, policy, pool_map)
-    }
+    collect_account_usage_with_pools(mut pools, snap.entries, policy, pool_map, now_ns)
+    apply_account_usage_with_pools(pools, mut snap.entries, policy, pool_map, now_ns)
     snap
 }
 

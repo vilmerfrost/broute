@@ -148,14 +148,10 @@ priv fn alert_canonical_pool(
     pool_map: PoolIdentityMap,
 ) -> str {
     if a.instance_id != "" {
-        if pool_map.by_instance.lookup(a.instance_id) is .Some(p) {
-            if p != "" { return p }
-        }
-        if pool_map.by_provider_instance.lookup(a.instance_id) is .Some(p) {
-            if p != "" { return p }
-        }
+        let from_map = lookup_pool_map(pool_map, a.provider, a.instance_id, a.instance_id)
+        if from_map != "" { return from_map }
         for inst in instances {
-            if inst.id == a.instance_id {
+            if inst.id == a.instance_id && providers_compatible(inst.provider, a.provider) {
                 return resolve_instance_pool(inst, policy, pool_map)
             }
         }
@@ -172,12 +168,8 @@ priv fn usage_account_canonical_pool(
     pool_map: PoolIdentityMap,
 ) -> str {
     if a.id != "" {
-        if pool_map.by_instance.lookup(a.id) is .Some(p) {
-            if p != "" { return p }
-        }
-        if pool_map.by_provider_instance.lookup(a.id) is .Some(p) {
-            if p != "" { return p }
-        }
+        let from_map = lookup_pool_map(pool_map, a.provider, a.id, a.id)
+        if from_map != "" { return from_map }
         let mapped = pool_override(policy, a.id, a.id)
         if mapped != "" { return mapped }
     }
@@ -185,13 +177,25 @@ priv fn usage_account_canonical_pool(
 }
 
 // Upgrade quota_backoff alerts with the healthiest known sibling pool from local quota/usage cache,
-// always excluding the failing alert's own canonical pool and any rate-limited/blocked pools.
+// always excluding the failing alert's own canonical pool, any rate-limited/blocked pools,
+// and any expired quota entries or usage windows.
 pub fn enrich_spin_report_pools(
     mut rep: SpinReport,
     quota: Option<QuotaSnapshot>,
     usage: UsageSnapshot,
     instances: Vec<InstanceConfig>,
     policy: Option<PolicyConfig>,
+) needs { std.sys.Clock } {
+    enrich_spin_report_pools_at(mut rep, quota, usage, instances, policy, std.time.wall_ns())
+}
+
+pub fn enrich_spin_report_pools_at(
+    mut rep: SpinReport,
+    quota: Option<QuotaSnapshot>,
+    usage: UsageSnapshot,
+    instances: Vec<InstanceConfig>,
+    policy: Option<PolicyConfig>,
+    now_ns: i64,
 ) {
     let pool_map = build_pool_identity_map(instances, quota, policy)
     let blocked_pools = Set.new<str>()
@@ -206,6 +210,7 @@ pub fn enrich_spin_report_pools(
 
     if quota is .Some(snap) {
         for e in snap.entries {
+            if quota_entry_expired(e, now_ns) { continue }
             let pool = effective_entry_pool(e, policy, pool_map)
             if pool == "" { continue }
             let st = quota_status(e.quota_source, e.headroom_pct, e.cooldown_active)
@@ -233,6 +238,7 @@ pub fn enrich_spin_report_pools(
             if a.windows.is_empty() { continue }
             let max_used = -1.0
             for w in a.windows {
+                if usage_window_expired(w, now_ns) { continue }
                 if w.used_percent is .Some(u) && u > max_used { max_used = u }
             }
             if max_used < 0.0 { continue }

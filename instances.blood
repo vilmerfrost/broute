@@ -101,6 +101,7 @@ pub fn parse_instances_toml(text: str) -> Vec<InstanceConfig> needs { std.sys.En
     let cur_tags: Vec<str> = Vec.new<str>()
     let cur_enabled: bool = true
     let cur_prov_inst: str = ""
+    let cur_shared_with: str = ""
     let cur_account_pool: str = ""
 
     for raw_line in text.lines() {
@@ -117,6 +118,7 @@ pub fn parse_instances_toml(text: str) -> Vec<InstanceConfig> needs { std.sys.En
                     role_tags: cur_tags,
                     enabled: cur_enabled,
                     provider_instance_id: cur_prov_inst.clone(),
+                    shared_with: cur_shared_with.clone(),
                     account_pool: cur_account_pool.clone(),
                 })
                 cur_id = ""
@@ -125,6 +127,7 @@ pub fn parse_instances_toml(text: str) -> Vec<InstanceConfig> needs { std.sys.En
                 cur_tags = Vec.new<str>()
                 cur_enabled = true
                 cur_prov_inst = ""
+                cur_shared_with = ""
                 cur_account_pool = ""
             }
             let raw: [u8] = line
@@ -145,6 +148,8 @@ pub fn parse_instances_toml(text: str) -> Vec<InstanceConfig> needs { std.sys.En
                     cur_tags = parse_toml_string_array(v)
                 } else if k == "provider_instance_id" || k == "t3_instance" || k == "label" {
                     cur_prov_inst = unquote_toml_str(v)
+                } else if k == "shared_with" {
+                    cur_shared_with = unquote_toml_str(v)
                 } else if k == "account_pool" || k == "shared_pool" {
                     cur_account_pool = unquote_toml_str(v)
                 } else if k == "enabled" {
@@ -164,6 +169,7 @@ pub fn parse_instances_toml(text: str) -> Vec<InstanceConfig> needs { std.sys.En
             role_tags: cur_tags,
             enabled: cur_enabled,
             provider_instance_id: cur_prov_inst,
+            shared_with: cur_shared_with,
             account_pool: cur_account_pool,
         })
     }
@@ -753,15 +759,21 @@ pub fn share_pool_quota(mut quota: Option<QuotaSnapshot>, instances: Vec<Instanc
         if !inst.enabled { continue }
         let pool = resolve_instance_pool(inst, policy, pool_map)
         let source = ""
+        let source_prov = ""
         for e in snapshot.entries {
-            if e.instance_id == inst.id { source = ""; break }
+            let eprov = normalize_provider_str(e.provider, e.model)
+            if e.instance_id == inst.id && providers_compatible(inst.provider, eprov) { source = ""; break }
             let key = effective_entry_pool(e, policy, pool_map)
-            if source == "" && pool == key { source = e.instance_id.clone() }
+            if source == "" && pool == key {
+                source = e.instance_id.clone()
+                source_prov = eprov
+            }
         }
         if source == "" { continue }
         let rows = Vec.new<QuotaEntry>()
         for e in snapshot.entries {
-            if e.instance_id != source { continue }
+            let eprov = normalize_provider_str(e.provider, e.model)
+            if e.instance_id != source || !providers_compatible(source_prov, eprov) { continue }
             let row = e.clone()
             row.instance_id = inst.id.clone()
             row.provider_instance_id = inst.provider_instance_id.clone()

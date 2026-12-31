@@ -125,10 +125,12 @@ pub fn pool_override(policy: Option<PolicyConfig>, label: str, id: str) -> str {
 }
 
 // Resolve identity before checking health. An errored exact match must not
-// silently borrow a different account's reading.
+// silently borrow a different account's reading, and bare IDs must stay isolated
+// across distinct providers unless explicitly pooled.
 priv fn usage_index(data: UsageSnapshot, id: str, provider: str, mapped: str) -> Option<u64> {
     let kind = parse_provider(provider)
     let pool = default_pool(id, provider)
+    let by_mapped_cross: Option<u64> = .None
     let by_id: Option<u64> = .None
     let by_pool: Option<u64> = .None
     let plan: Option<u64> = .None
@@ -139,10 +141,15 @@ priv fn usage_index(data: UsageSnapshot, id: str, provider: str, mapped: str) ->
         let idx = i
         i = i + 1u64
         if a.id == "" { continue }
-        if mapped != "" && a.id == mapped { return .Some(idx) }
+        let akind = parse_provider(a.provider)
+        let same_prov = (kind == akind) && (!(kind is Provider.Unknown) || provider == a.provider || provider == "" || a.provider == "")
+        if mapped != "" && a.id == mapped {
+            if same_prov { return .Some(idx) }
+            if by_mapped_cross.is_none() { by_mapped_cross = .Some(idx) }
+        }
+        if !same_prov { continue }
         if a.id == id { by_id = .Some(idx) }
         if a.id == pool { by_pool = .Some(idx) }
-        if kind != parse_provider(a.provider) || (kind is Provider.Unknown && provider != a.provider) { continue }
         if a.status == "ok" {
             count = count + 1u64
             only = .Some(idx)
@@ -154,6 +161,7 @@ priv fn usage_index(data: UsageSnapshot, id: str, provider: str, mapped: str) ->
             }
         }
     }
+    if by_mapped_cross.is_some() { return by_mapped_cross }
     if by_id.is_some() { return by_id }
     if by_pool.is_some() { return by_pool }
     if count == 1u64 { return only }
@@ -165,6 +173,21 @@ pub fn usage_time(value: Option<str>) -> i64 {
         return try { std.time.parse_rfc3339(s)?.ns } catch { std.Malformed { .. } => 0i64 }
     }
     0i64
+}
+
+// Shared window/quota expiry helpers used across pick, plan, quota, spin-check, cache and MCP.
+pub fn timestamp_expired(ts: Option<str>, now_ns: i64) -> bool {
+    if now_ns <= 0i64 { return false }
+    let reset = usage_time(ts)
+    reset > 0i64 && reset <= now_ns
+}
+
+pub fn quota_entry_expired(e: QuotaEntry, now_ns: i64) -> bool {
+    timestamp_expired(e.resets_at, now_ns)
+}
+
+pub fn usage_window_expired(w: UsageWindow, now_ns: i64) -> bool {
+    timestamp_expired(w.resets_at, now_ns)
 }
 
 pub fn reset_minutes(reset: i64, now: i64) -> Option<i64> {
@@ -218,14 +241,12 @@ pub fn apply_usage(data: UsageSnapshot, id: str, provider: str, mapped: str,
             if !window_applies(name, model) { continue }
         } else if w.kind != "session" && w.kind != "week" { continue }
         let .Some(used) = w.used_percent else { continue }
-        let expires: Option<i64> = if w.resets_at is .Some(s) {
-            try { .Some(std.time.parse_rfc3339(s)?.ns) } catch { std.Malformed { .. } => .None }
-        } else { .None }
-        if expires is .Some(t) && t <= now { continue }
+        if usage_window_expired(w, now) { continue }
+        let expires_ns = usage_time(w.resets_at)
         let pct = std.num.clamp(used, 0.0, 100.0)
         if pct > max_used {
             max_used = pct
-            reset = if expires.is_some() { w.resets_at.clone() } else { .None }
+            reset = if expires_ns > 0i64 { w.resets_at.clone() } else { .None }
         }
     }
     if max_used < 0.0 { return }
@@ -247,8 +268,9 @@ pub fn overlay_usage(data: UsageSnapshot, policy: Option<PolicyConfig>, now: i64
     while i < rows.len() {
         let e = rows[i]
         let id = if e.provider_instance_id != "" { e.provider_instance_id.clone() } else { e.instance_id.clone() }
-        let r = QuotaReading { pct: e.headroom_pct, source: e.quota_source.clone(), reset: e.resets_at.clone(),
-            at: e.reading_ns, limited: e.rate_limited, cooldown: e.cooldown_active }
+        let expired = quota_entry_expired(e, now)
+        let r = QuotaReading { pct: e.headroom_pct, source: e.quota_source.clone(), reset: if expired { .None } else { e.resets_at.clone() },
+            at: e.reading_ns, limited: !expired && e.rate_limited, cooldown: !expired && e.cooldown_active }
         let eff = effective_entry_pool(e, policy, pool_map)
         let mapped = if eff != "" && (eff != default_pool(id, e.provider) || pool_override(policy, id, e.instance_id) != "") {
             eff

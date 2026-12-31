@@ -95,6 +95,17 @@ test "usage snapshot constraints, model matching, identity, per-account fallback
     assert fresh.pct == 88.0 && fresh.source == "snapshot"
 }
 
+priv fn pool_rows_in_test(mut rows: Vec<QuotaEntry>) {
+    let pool_map = build_pool_identity_map(
+        Vec.new<InstanceConfig>(),
+        .Some(QuotaSnapshot { entries: rows.clone() }),
+        .None,
+    )
+    let pools = Map.new<str, AccountPool>()
+    collect_account_usage_with_pools(mut pools, rows, .None, pool_map, 0i64)
+    apply_account_usage_with_pools(pools, mut rows, .None, pool_map, 0i64)
+}
+
 test "usage pool totals cover fenced and custom profiles without joining separate accounts" {
     let rows = Vec.new<QuotaEntry>()
     for id in ["antigravity", "antigravity-fenced", "muse", "muse-fenced", "factory", "acpRegistry_factory_droid", "custom"] {
@@ -104,9 +115,7 @@ test "usage pool totals cover fenced and custom profiles without joining separat
     for id in ["claudeAgent", "claudeAgent_2", "codex", "codex_100"] {
         rows.push(QuotaEntry { instance_id: id.clone(), provider: provider_name(parse_provider(id)), model: "test", headroom_pct: 80.0, tokens_5h: 25u64 })
     }
-    let pools = Map.new<str, AccountPool>()
-    collect_account_usage(mut pools, rows)
-    apply_account_usage(pools, mut rows)
+    pool_rows_in_test(mut rows)
     for e in rows {
         if e.provider == "claude" || e.provider == "codex" {
             assert e.account_tokens_5h == 25u64 && e.headroom_pct == 80.0
@@ -223,14 +232,10 @@ test "usage newest provider reading supersedes older exhaustion but a real 429 s
         QuotaEntry { instance_id: "a", model: "old", quota_source: "provider", headroom_pct: 0.0, cooldown_active: true, reading_ns: 1i64 },
         QuotaEntry { instance_id: "a", model: "new", quota_source: "provider", headroom_pct: 88.0, reading_ns: 2i64 },
     ]
-    let healthy = Map.new<str, AccountPool>()
-    collect_account_usage(mut healthy, rows)
-    apply_account_usage(healthy, mut rows)
+    pool_rows_in_test(mut rows)
     for e in rows { assert e.headroom_pct == 88.0 && !e.cooldown_active }
     rows.push(QuotaEntry { instance_id: "a", model: "other", headroom_pct: 0.0, rate_limited: true, recent_429: 1u64 })
-    let blocked = Map.new<str, AccountPool>()
-    collect_account_usage(mut blocked, rows)
-    apply_account_usage(blocked, mut rows)
+    pool_rows_in_test(mut rows)
     for e in rows { assert e.headroom_pct == 88.0 && e.cooldown_active && e.quota_source == "provider" }
 }
 

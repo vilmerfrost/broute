@@ -151,12 +151,6 @@ priv struct EffectivePoolHealth {
     risk: str = "green",
 }
 
-priv fn entry_expired(e: QuotaEntry, now_ns: i64) -> bool {
-    let reset = usage_time(e.resets_at)
-    reset > 0i64 && now_ns > 0i64 && reset <= now_ns
-        && (e.quota_source == "snapshot" || e.quota_source == "provider")
-}
-
 priv fn candidate_pool_signals(
     quota: Option<QuotaSnapshot>,
     policy: Option<PolicyConfig>,
@@ -183,9 +177,8 @@ priv fn candidate_pool_signals(
         if !found || e.burn_tokens_per_min > best_burn { best_burn = e.burn_tokens_per_min }
         if !found || tok5 > best_tok5 { best_tok5 = tok5 }
         if e.cap_5h > best_cap5 { best_cap5 = e.cap_5h }
-        if !entry_expired(e, now_ns) {
-            let st = quota_status(e.quota_source, e.headroom_pct, e.cooldown_active)
-            if st != "unknown" && (e.cooldown_active || e.rate_limited) {
+        if !quota_entry_expired(e, now_ns) {
+            if e.cooldown_active || e.rate_limited {
                 pool_cooldown = true
             }
             if e.recent_429 > pool_429 { pool_429 = e.recent_429 }
@@ -235,15 +228,15 @@ priv fn plan_quota_snapshot(
     else { cached_quota_for_policy(insts, cache, policy_opt) }
 }
 
-priv fn candidate_provider_id(instances: Vec<InstanceConfig>, quota: Option<QuotaSnapshot>, inst_id: str) -> str {
+priv fn candidate_provider_id(instances: Vec<InstanceConfig>, quota: Option<QuotaSnapshot>, inst_id: str, provider: str) -> str {
     for inst in instances {
-        if inst.id == inst_id && inst.provider_instance_id != "" {
+        if inst.id == inst_id && providers_compatible(provider, inst.provider) && inst.provider_instance_id != "" {
             return inst.provider_instance_id.clone()
         }
     }
     if quota is .Some(snap) {
         for e in snap.entries {
-            if e.instance_id == inst_id && e.provider_instance_id != "" {
+            if e.instance_id == inst_id && providers_compatible(provider, normalize_provider_str(e.provider, e.model)) && e.provider_instance_id != "" {
                 return e.provider_instance_id.clone()
             }
         }
@@ -272,7 +265,7 @@ priv fn pool_known_headroom(
     }
     if quota is .Some(snap) {
         for e in snap.entries {
-            if entry_expired(e, now_ns) { continue }
+            if quota_entry_expired(e, now_ns) { continue }
             let st = quota_status(e.quota_source, e.headroom_pct, e.cooldown_active)
             if st == "unknown" { continue }
             let h = round2(std.num.clamp(e.headroom_pct, 0.0, 100.0))
@@ -548,7 +541,7 @@ pub fn run_wave_plan(
                 PlanRoleAssignment {
                     model: c.model.clone(),
                     instance_id: c.instance_id.clone(),
-                    provider_instance_id: candidate_provider_id(instances, quota, c.instance_id),
+                    provider_instance_id: candidate_provider_id(instances, quota, c.instance_id, c.provider),
                     provider: c.provider.clone(),
                     shared_pool: pk,
                     effort: picked.recommended_effort.clone(),
@@ -604,7 +597,7 @@ pub fn run_wave_plan(
                     .Some(PlanRoleAssignment {
                         model: qc.model.clone(),
                         instance_id: qc.instance_id.clone(),
-                        provider_instance_id: candidate_provider_id(instances, quota, qc.instance_id),
+                        provider_instance_id: candidate_provider_id(instances, quota, qc.instance_id, qc.provider),
                         provider: qc.provider.clone(),
                         shared_pool: qpk,
                         effort: qa_pick.recommended_effort.clone(),

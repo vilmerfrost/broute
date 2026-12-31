@@ -2235,3 +2235,338 @@ test "qa_recheck3_unified_pool_map_precedence_rate_limit_and_spin_exclusion" {
         assert spin_alias.alerts[0u64].recovery_detail == "switch_account -> q (65.0% headroom)"
     }
 }
+
+priv fn mcp_tool_text(resp: str) -> str fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(resp)
+    let arr = cur.field("result")?.field("content")?
+    let .Some(el) = arr.next_elem()? else { return "" }
+    el.field("text")?.as_str()?
+}
+
+test "qa_recheck4_shared_with_unification_cooldown_zero_and_expired_rate_limit" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/qa_recheck4_home")
+
+        // Defect 1: shared_with launcher/pool unification (a with launcher "launcher", pool "p"; b with shared_with "a"; policy {"launcher":"p","a":"alias"}).
+        let d1_insts_ab = r#"{"instances":[
+            {"id":"a","provider":"codex","dir":"/qa4/d1_logs_a","provider_instance_id":"launcher","account_pool":"p"},
+            {"id":"b","provider":"codex","dir":"","shared_with":"a"}
+        ]}"#
+        let d1_insts_ba = r#"{"instances":[
+            {"id":"b","provider":"codex","dir":"","shared_with":"a"},
+            {"id":"a","provider":"codex","dir":"/qa4/d1_logs_a","provider_instance_id":"launcher","account_pool":"p"}
+        ]}"#
+        let d1_pol = r#"{"account_pools":{"launcher":"p","a":"alias"}}"#
+        let d1_quota = r#"{"version":"0.8.0","window_hours":5,"weekly_days":7,"generated_at":"2026-12-31T00:00:00Z","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1,"entries":[
+            {"instance_id":"a","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":70,"rate_limited":true},
+            {"instance_id":"b","provider":"codex","model":"gpt-6.2-sol","quota_source":"snapshot","headroom_pct":95}
+        ]}"#
+        write_fixture("/qa4/d1_insts_ab.json", d1_insts_ab)?
+        write_fixture("/qa4/d1_insts_ba.json", d1_insts_ba)?
+        write_fixture("/qa4/d1_pol.json", d1_pol)?
+        write_fixture("/qa4/d1_quota.json", d1_quota)?
+
+        let pol_d1 = read_opt_policy("/qa4/d1_pol.json")?
+        for ipath in ["/qa4/d1_insts_ab.json", "/qa4/d1_insts_ba.json"] {
+            let insts_d1 = load_instances_file(ipath)?
+            let pmap = build_pool_identity_map(insts_d1, .None, pol_d1)
+            assert lookup_pool_map(pmap, "codex", "a", "launcher") == "p"
+            assert lookup_pool_map(pmap, "codex", "b", "") == "p"
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["pick", "--task", "fix", "--instances", ipath.clone(), "--policy", "/qa4/d1_pol.json", "--quota-json", "/qa4/d1_quota.json", "--json"]) == 0u8
+            let d1_pick = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert d1_pick.status == "unavailable" && d1_pick.model == "" && d1_pick.instance_id == ""
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["plan", "--tasks", "fix", "--instances", ipath.clone(), "--policy", "/qa4/d1_pol.json", "--quota-json", "/qa4/d1_quota.json", "--json"]) == 0u8
+            let d1_plan = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert d1_plan.assignments[0u64].builder.model == "" && d1_plan.assignments[0u64].builder.status == "unassigned"
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["quota", "--no-supersede", "--instances", ipath.clone(), "--policy", "/qa4/d1_pol.json", "--merge-quota", "/qa4/d1_quota.json", "--json"]) == 0u8
+            let d1_q = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert d1_q.accounts.len() == 1u64 && d1_q.accounts[0u64].shared_pool == "p" && d1_q.accounts[0u64].risk == "red"
+
+            let mcp_d1 = McpConfig { stats_path: "", alerts_dir: "", instances: clone_instances(insts_d1), policy_path: "/qa4/d1_pol.json" }
+            let .Some(r1p) = handle_mcp_request(mcp_d1, .None, .None, r#"{"jsonrpc":"2.0","id":411,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix","quota_json":"/qa4/d1_quota.json"}}}"#) else { assert false; return }
+            let m1p = std.json.decode<McpPickPayload>(mcp_tool_text(r1p)?)?
+            assert m1p.status == "unavailable" && m1p.model == "" && m1p.recommended_model == ""
+
+            let .Some(r1pl) = handle_mcp_request(mcp_d1, .None, .None, r#"{"jsonrpc":"2.0","id":412,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix"],"quota_json":"/qa4/d1_quota.json"}}}"#) else { assert false; return }
+            let m1pl = std.json.decode<PlanReport>(mcp_tool_text(r1pl)?)?
+            assert m1pl.assignments[0u64].builder.model == "" && m1pl.assignments[0u64].builder.status == "unassigned"
+        }
+
+        // Defect 1 spin-check parity: b at 99% headroom shares pool "p" with failing a, so spin-check NEVER recommends "alias" or "p".
+        let qb1 = std.bytes.Bytes.with_capacity(1024u64)
+        qb1.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Run tests\"}}\n")
+        for idx in 1u64..4u64 {
+            qb1.push_str("{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit_error 429\",\"message\":{\"id\":\"d1_${idx}\",\"model\":\"gpt-6.3-astra\",\"usage\":{\"input_tokens\":200,\"output_tokens\":20},\"content\":[]}}\n")
+        }
+        write_fixture("/qa4/d1_logs_a/s.jsonl", bytes_to_str(qb1))?
+        write_fixture("/qa4/d1_usage.json", r#"{"schema":1,"accounts":[{"id":"b","provider":"codex","status":"ok","windows":[{"kind":"session","used_percent":1}]}]}"#)?
+        std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "/qa4/d1_usage.json")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--instances", "/qa4/d1_insts_ab.json", "--policy", "/qa4/d1_pol.json", "--json"]) == 0u8
+        let d1_spin = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert d1_spin.alerts.len() == 1u64
+        assert !d1_spin.alerts[0u64].recovery_detail.contains("alias")
+        assert !d1_spin.alerts[0u64].recovery_detail.contains("99.0% headroom")
+
+        let mcp_d1_spin = McpConfig { stats_path: "", alerts_dir: "", instances: load_instances_file("/qa4/d1_insts_ab.json")?, policy_path: "/qa4/d1_pol.json" }
+        let .Some(r1s) = handle_mcp_request(mcp_d1_spin, .None, .None, r#"{"jsonrpc":"2.0","id":413,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{"hours":24}}}"#) else { assert false; return }
+        let m1s = std.json.decode<SpinReport>(mcp_tool_text(r1s)?)?
+        assert m1s.alerts.len() == 1u64
+        assert !m1s.alerts[0u64].recovery_detail.contains("alias")
+        assert !m1s.alerts[0u64].recovery_detail.contains("99.0% headroom")
+        std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "")
+
+        // Defect 2: active cooldown_active:true at 0% headroom (reset in 2099) blocks Sol at 95% on same pool.
+        let d2_cd_zero = r#"{"entries":[
+            {"instance_id":"a","account_pool":"p","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":0,"cooldown_active":true,"resets_at":"2099-01-01T00:00:00Z"},
+            {"instance_id":"a","account_pool":"p","provider":"codex","model":"gpt-6.2-sol","quota_source":"snapshot","headroom_pct":95}
+        ]}"#
+        write_fixture("/qa4/d2_cd_zero.json", d2_cd_zero)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "fix", "--quota-json", "/qa4/d2_cd_zero.json", "--json"]) == 0u8
+        let d2_pick = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert d2_pick.status == "unavailable" && d2_pick.model == ""
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["plan", "--tasks", "fix", "--quota-json", "/qa4/d2_cd_zero.json", "--json"]) == 0u8
+        let d2_plan = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert d2_plan.assignments[0u64].builder.model == "" && d2_plan.assignments[0u64].builder.status == "unassigned"
+
+        let mcp_empty = McpConfig { stats_path: "", alerts_dir: "", instances: Vec.new<InstanceConfig>(), has_explicit_instances: false, policy_path: "" }
+        let .Some(r2p) = handle_mcp_request(mcp_empty, .None, .None, r#"{"jsonrpc":"2.0","id":421,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix","quota_json":"/qa4/d2_cd_zero.json"}}}"#) else { assert false; return }
+        let m2p = std.json.decode<McpPickPayload>(mcp_tool_text(r2p)?)?
+        assert m2p.status == "unavailable" && m2p.model == "" && m2p.recommended_model == ""
+
+        let .Some(r2pl) = handle_mcp_request(mcp_empty, .None, .None, r#"{"jsonrpc":"2.0","id":422,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix"],"quota_json":"/qa4/d2_cd_zero.json"}}}"#) else { assert false; return }
+        let m2pl = std.json.decode<PlanReport>(mcp_tool_text(r2pl)?)?
+        assert m2pl.assignments[0u64].builder.model == "" && m2pl.assignments[0u64].builder.status == "unassigned"
+
+        // Defect 2 control: per-model 0% headroom WITHOUT cooldown_active/rate_limited still allows Sol at 95%.
+        let d2_ctrl = r#"{"entries":[
+            {"instance_id":"a","account_pool":"p","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":0,"resets_at":"2099-01-01T00:00:00Z"},
+            {"instance_id":"a","account_pool":"p","provider":"codex","model":"gpt-6.2-sol","quota_source":"snapshot","headroom_pct":95}
+        ]}"#
+        write_fixture("/qa4/d2_ctrl.json", d2_ctrl)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "fix", "--quota-json", "/qa4/d2_ctrl.json", "--json"]) == 0u8
+        let d2_ctrl_pick = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert d2_ctrl_pick.status == "ok" && d2_ctrl_pick.model == "gpt-6.2-sol" && d2_ctrl_pick.quota_headroom_pct == .Some(95.0)
+
+        // Defect 3: expired rate_limited (resets_at in 2020) on a@p MUST NOT propagate onto Sol on b@p (95%).
+        let d3_exp = r#"{"version":"0.8.0","window_hours":5,"weekly_days":7,"generated_at":"2026-12-31T00:00:00Z","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1,"entries":[
+            {"instance_id":"a","account_pool":"p","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":70,"rate_limited":true,"resets_at":"2020-01-01T00:00:00Z"},
+            {"instance_id":"b","account_pool":"p","provider":"codex","model":"gpt-6.2-sol","quota_source":"snapshot","headroom_pct":95}
+        ]}"#
+        write_fixture("/qa4/d3_exp.json", d3_exp)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "fix", "--quota-json", "/qa4/d3_exp.json", "--verbose", "--json"]) == 0u8
+        let d3_pick = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert d3_pick.status != "unavailable" && d3_pick.model != ""
+        let saw_sol_ok = false
+        for c in d3_pick.candidates {
+            if c.instance_id == "b" && c.model == "gpt-6.2-sol" {
+                assert !c.blocked && !c.cooldown_active && c.status == "ok" && c.quota_headroom_pct == .Some(95.0)
+                saw_sol_ok = true
+            }
+        }
+        assert saw_sol_ok
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["plan", "--tasks", "fix", "--quota-json", "/qa4/d3_exp.json", "--json"]) == 0u8
+        let d3_plan = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert d3_plan.assignments[0u64].builder.model != "" && d3_plan.assignments[0u64].builder.shared_pool == "p"
+        assert d3_plan.assignments[0u64].builder.risk == "green" && d3_plan.assignments[0u64].builder.headroom_pct == .Some(95.0)
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["quota", "--no-supersede", "--merge-quota", "/qa4/d3_exp.json", "--json"]) == 0u8
+        let d3_q = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert d3_q.accounts.len() == 1u64 && d3_q.accounts[0u64].shared_pool == "p" && d3_q.accounts[0u64].risk == "green"
+        for m in d3_q.accounts[0u64].models {
+            assert !m.rate_limited && !m.cooldown_active
+        }
+
+        let .Some(r3p) = handle_mcp_request(mcp_empty, .None, .None, r#"{"jsonrpc":"2.0","id":431,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix","quota_json":"/qa4/d3_exp.json"}}}"#) else { assert false; return }
+        let m3p = std.json.decode<McpPickPayload>(mcp_tool_text(r3p)?)?
+        assert m3p.status != "unavailable" && m3p.model != ""
+
+        let .Some(r3pl) = handle_mcp_request(mcp_empty, .None, .None, r#"{"jsonrpc":"2.0","id":432,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix"],"quota_json":"/qa4/d3_exp.json"}}}"#) else { assert false; return }
+        let m3pl = std.json.decode<PlanReport>(mcp_tool_text(r3pl)?)?
+        assert m3pl.assignments[0u64].builder.model != "" && m3pl.assignments[0u64].builder.risk == "green"
+    }
+}
+
+test "qa_recheck4_cross_provider_isolation_and_spin_expired_windows" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/qa_recheck4b_home")
+
+        // Defect 4: rate-limited Claude a@p and healthy Codex a@q share bare instance_id "a" in BOTH row orders.
+        let d4_ord1 = r#"{"version":"0.8.0","window_hours":5,"weekly_days":7,"generated_at":"2026-12-31T00:00:00Z","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1,"entries":[
+            {"instance_id":"a","account_pool":"p","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70,"rate_limited":true},
+            {"instance_id":"a","account_pool":"q","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":95}
+        ]}"#
+        let d4_ord2 = r#"{"version":"0.8.0","window_hours":5,"weekly_days":7,"generated_at":"2026-12-31T00:00:00Z","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1,"entries":[
+            {"instance_id":"a","account_pool":"q","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":95},
+            {"instance_id":"a","account_pool":"p","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70,"rate_limited":true}
+        ]}"#
+        write_fixture("/qa4/d4_ord1.json", d4_ord1)?
+        write_fixture("/qa4/d4_ord2.json", d4_ord2)?
+
+        let mcp_empty = McpConfig { stats_path: "", alerts_dir: "", instances: Vec.new<InstanceConfig>(), has_explicit_instances: false, policy_path: "" }
+        for qpath in ["/qa4/d4_ord1.json", "/qa4/d4_ord2.json"] {
+            let snap4 = load_quota_snapshot(qpath)?
+            let pmap4 = build_pool_identity_map(Vec.new<InstanceConfig>(), .Some(snap4.clone()), .None)
+            assert pmap4.ambiguous_instances.contains("a")
+            assert !pmap4.by_instance.contains("a")
+            assert lookup_pool_map(pmap4, "claude", "a", "") == "p"
+            assert lookup_pool_map(pmap4, "codex", "a", "") == "q"
+
+            // Pick on Claude-preferred multi-file auth task falls through blocked Claude a@p to healthy Codex a@q.
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["pick", "--task", "build multi-file auth architecture", "--quota-json", qpath.clone(), "--verbose", "--json"]) == 0u8
+            let d4_pick = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert d4_pick.status == "ok" && d4_pick.provider == "codex" && d4_pick.instance_id == "a"
+            assert d4_pick.shared_pool == "q" && d4_pick.model == "gpt-6.3-astra" && d4_pick.quota_headroom_pct == .Some(95.0)
+            let saw_claude_p_blocked = false
+            for c in d4_pick.candidates {
+                if c.provider == "claude" && c.instance_id == "a" {
+                    assert c.shared_pool == "p" && c.blocked && c.cooldown_active
+                    saw_claude_p_blocked = true
+                }
+            }
+            assert saw_claude_p_blocked
+
+            // Plan assigns Codex a@q (green, 95%) cleanly.
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["plan", "--tasks", "build multi-file auth architecture", "--quota-json", qpath.clone(), "--json"]) == 0u8
+            let d4_plan = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert d4_plan.assignments[0u64].builder.provider == "codex"
+            assert d4_plan.assignments[0u64].builder.shared_pool == "q"
+            assert d4_plan.assignments[0u64].builder.risk == "green"
+            assert d4_plan.assignments[0u64].builder.headroom_pct == .Some(95.0)
+
+            // Quota keeps p (red) and q (green, 95%) as 2 completely independent pools.
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["quota", "--no-supersede", "--merge-quota", qpath.clone(), "--json"]) == 0u8
+            let d4_q = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert d4_q.accounts.len() == 2u64
+            let saw_p = false
+            let saw_q = false
+            for acc in d4_q.accounts {
+                if acc.shared_pool == "p" {
+                    assert acc.risk == "red" && acc.status == "blocked"
+                    saw_p = true
+                } else if acc.shared_pool == "q" {
+                    assert acc.risk == "green" && acc.status == "ok" && acc.headroom_pct == .Some(95.0)
+                    saw_q = true
+                } else {
+                    assert false
+                }
+            }
+            assert saw_p && saw_q
+
+            // MCP broute_pick + broute_plan parity in BOTH orders.
+            let req4p = "{\"jsonrpc\":\"2.0\",\"id\":441,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"build multi-file auth architecture\",\"quota_json\":\"${qpath}\"}}}"
+            let .Some(r4p) = handle_mcp_request(mcp_empty, .None, .None, req4p) else { assert false; return }
+            let m4p = std.json.decode<McpPickPayload>(mcp_tool_text(r4p)?)?
+            assert m4p.status == "ok" && m4p.provider == "codex" && m4p.model == "gpt-6.3-astra" && m4p.quota_headroom_pct == .Some(95.0)
+
+            let req4pl = "{\"jsonrpc\":\"2.0\",\"id\":442,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_plan\",\"arguments\":{\"tasks\":[\"build multi-file auth architecture\"],\"quota_json\":\"${qpath}\"}}}"
+            let .Some(r4pl) = handle_mcp_request(mcp_empty, .None, .None, req4pl) else { assert false; return }
+            let m4pl = std.json.decode<PlanReport>(mcp_tool_text(r4pl)?)?
+            assert m4pl.assignments[0u64].builder.provider == "codex" && m4pl.assignments[0u64].builder.shared_pool == "q" && m4pl.assignments[0u64].builder.risk == "green"
+
+            // Spin-check enrichment keeps Claude a@p blocked and recommends Codex a@q (95.0% headroom).
+            let rep4s = SpinReport {
+                hours: 24u64, files_scanned: 1u64, bytes_scanned: 100u64, elapsed_ms: 1.0,
+                alerts: [SpinAlert {
+                    kind: "QUOTA_BACKOFF", spin_mode: "quota_backoff", signature: "429:3x",
+                    instance_id: "a", provider: "claude", model: "claude-opus-5-6", bucket: "tight_fix",
+                    session_tag: "t4", metric: 3u64, tool: "api", action: "switch_account",
+                    recommended_action: "switch_account", recovery_detail: "switch_account -> fallback",
+                    diagnosis: "429", suggested_fallback: "gpt-6.3-astra",
+                }],
+            }
+            enrich_spin_report_pools(mut rep4s, .Some(snap4), UsageSnapshot {}, Vec.new<InstanceConfig>(), .None)
+            assert rep4s.alerts[0u64].recovery_detail == "switch_account -> q (95.0% headroom)"
+        }
+
+        // Defect 5: spin-check ignores expired quota windows (CLI + MCP parity).
+        let qb5 = std.bytes.Bytes.with_capacity(1024u64)
+        qb5.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Run tests\"}}\n")
+        for idx in 1u64..4u64 {
+            qb5.push_str("{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit_error 429\",\"message\":{\"id\":\"d5_${idx}\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":200,\"output_tokens\":20},\"content\":[]}}\n")
+        }
+        write_fixture("/qa4/d5_logs/s.jsonl", bytes_to_str(qb5))?
+
+        // 5a. Expired 98% alternative (reset in 2020) MUST NOT beat live q at 65%.
+        let u5a = r#"{"schema":1,"accounts":[
+            {"id":"p","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":10}]},
+            {"id":"stale_hi","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":2,"resets_at":"2020-01-01T00:00:00Z"}]},
+            {"id":"q","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":35,"resets_at":"2099-01-01T00:00:00Z"}]}
+        ]}"#
+        write_fixture("/qa4/u5a.json", u5a)?
+        std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "/qa4/u5a.json")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--instance", "p:claude:/qa4/d5_logs", "--json"]) == 0u8
+        let s5a = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert s5a.alerts.len() == 1u64 && s5a.alerts[0u64].recovery_detail == "switch_account -> q (65.0% headroom)"
+
+        let mcp_s5 = McpConfig {
+            stats_path: "", alerts_dir: "",
+            instances: [InstanceConfig { id: "p", provider: "claude", dir: "/qa4/d5_logs", enabled: true }],
+            policy_path: "",
+        }
+        let .Some(r5a) = handle_mcp_request(mcp_s5, .None, .None, r#"{"jsonrpc":"2.0","id":451,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{"hours":24}}}"#) else { assert false; return }
+        let m5a = std.json.decode<SpinReport>(mcp_tool_text(r5a)?)?
+        assert m5a.alerts.len() == 1u64 && m5a.alerts[0u64].recovery_detail == "switch_account -> q (65.0% headroom)"
+
+        // 5b. Expired exhausted window (100% used, reset in 2020) MUST NOT suppress live healthy reading (65%) on q.
+        let u5b = r#"{"schema":1,"accounts":[
+            {"id":"p","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":10}]},
+            {"id":"q","provider":"claude","status":"ok","windows":[
+                {"kind":"session","used_percent":100,"resets_at":"2020-01-01T00:00:00Z"},
+                {"kind":"week","used_percent":35,"resets_at":"2099-01-01T00:00:00Z"}
+            ]}
+        ]}"#
+        write_fixture("/qa4/u5b.json", u5b)?
+        std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "/qa4/u5b.json")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--instance", "p:claude:/qa4/d5_logs", "--json"]) == 0u8
+        let s5b = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert s5b.alerts.len() == 1u64 && s5b.alerts[0u64].recovery_detail == "switch_account -> q (65.0% headroom)"
+
+        let .Some(r5b) = handle_mcp_request(mcp_s5, .None, .None, r#"{"jsonrpc":"2.0","id":452,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{"hours":24}}}"#) else { assert false; return }
+        let m5b = std.json.decode<SpinReport>(mcp_tool_text(r5b)?)?
+        assert m5b.alerts.len() == 1u64 && m5b.alerts[0u64].recovery_detail == "switch_account -> q (65.0% headroom)"
+
+        // 5c. Expired quota entries (98% expired + exhausted expired) also ignored in enrich_spin_report_pools.
+        let snap5c = QuotaSnapshot { entries: [
+            QuotaEntry { instance_id: "stale_hi", provider: "claude", model: "claude-opus-5-6", quota_source: "snapshot", headroom_pct: 98.0, resets_at: .Some("2020-01-01T00:00:00Z") },
+            QuotaEntry { instance_id: "q", provider: "claude", model: "claude-sonnet-5-6", quota_source: "snapshot", headroom_pct: 0.0, cooldown_active: true, rate_limited: true, resets_at: .Some("2020-01-01T00:00:00Z") },
+            QuotaEntry { instance_id: "q", provider: "claude", model: "claude-opus-5-6", quota_source: "snapshot", headroom_pct: 65.0, resets_at: .Some("2099-01-01T00:00:00Z") },
+        ] }
+        let rep5c = SpinReport {
+            hours: 24u64, files_scanned: 1u64, bytes_scanned: 100u64, elapsed_ms: 1.0,
+            alerts: [SpinAlert {
+                kind: "QUOTA_BACKOFF", spin_mode: "quota_backoff", signature: "429:3x",
+                instance_id: "p", provider: "claude", model: "claude-opus-5-6", bucket: "tight_fix",
+                session_tag: "t5", metric: 3u64, tool: "api", action: "switch_account",
+                recommended_action: "switch_account", recovery_detail: "switch_account -> fallback",
+                diagnosis: "429", suggested_fallback: "gpt-6.3-astra",
+            }],
+        }
+        enrich_spin_report_pools(mut rep5c, .Some(snap5c), UsageSnapshot {}, Vec.new<InstanceConfig>(), .None)
+        assert rep5c.alerts[0u64].recovery_detail == "switch_account -> q (65.0% headroom)"
+    }
+}

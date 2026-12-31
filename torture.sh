@@ -624,5 +624,93 @@ sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa4_mcp_spin_two
 check_sql "json_array_length(readfile('qa4_mcp_spin_two'),'$.alerts')=1 AND json_extract(readfile('qa4_mcp_spin_two'),'$.alerts[0].recovery_detail')='switch_account -> q (65.0% headroom)'"
 checks=$((checks + 4))
 
+# QA-5a. Astra Re-Check #4 Defect 1: shared_with launcher/pool unification (CLI pick/plan/quota/spin-check + MCP).
+mkdir -p qa5_d1_logs
+printf '{"type":"user","message":{"role":"user","content":"Run tests"}}\n' >qa5_d1_logs/s.jsonl
+for idx in 1 2 3; do
+    printf '{"type":"assistant","isApiErrorMessage":true,"error":"rate_limit_error 429","message":{"id":"qa5d1_%s","model":"gpt-6.3-astra","usage":{"input_tokens":200,"output_tokens":20},"content":[]}}\n' "$idx" >>qa5_d1_logs/s.jsonl
+done
+printf '%s\n' "{\"instances\":[{\"id\":\"a\",\"provider\":\"codex\",\"dir\":\"$root/qa5_d1_logs\",\"provider_instance_id\":\"launcher\",\"account_pool\":\"p\"},{\"id\":\"b\",\"provider\":\"codex\",\"dir\":\"\",\"shared_with\":\"a\"}]}" >qa5_d1_insts.json
+printf '%s\n' '{"account_pools":{"launcher":"p","a":"alias"}}' >qa5_d1_pol.json
+printf '%s\n' '{"version":"0.8.0","window_hours":5,"weekly_days":7,"generated_at":"2026-12-31T00:00:00Z","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1,"entries":[{"instance_id":"a","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":70,"rate_limited":true},{"instance_id":"b","provider":"codex","model":"gpt-6.2-sol","quota_source":"snapshot","headroom_pct":95}]}' >qa5_d1_quota.json
+printf '%s\n' '{"schema":1,"accounts":[{"id":"b","provider":"codex","status":"ok","windows":[{"kind":"session","used_percent":1}]}]}' >qa5_d1_usage.json
+"$bin" pick --task fix --instances qa5_d1_insts.json --policy qa5_d1_pol.json --quota-json qa5_d1_quota.json --json >qa5_d1_pick
+check_sql "json_extract(readfile('qa5_d1_pick'),'$.status')='unavailable' AND json_extract(readfile('qa5_d1_pick'),'$.model')=''"
+"$bin" plan --tasks fix --instances qa5_d1_insts.json --policy qa5_d1_pol.json --quota-json qa5_d1_quota.json --json >qa5_d1_plan
+check_sql "json_extract(readfile('qa5_d1_plan'),'$.assignments[0].builder.model')='' AND json_extract(readfile('qa5_d1_plan'),'$.assignments[0].builder.status')='unassigned'"
+"$bin" quota --no-supersede --instances qa5_d1_insts.json --policy qa5_d1_pol.json --merge-quota qa5_d1_quota.json --json >qa5_d1_q
+check_sql "json_array_length(readfile('qa5_d1_q'),'$.accounts')=1 AND json_extract(readfile('qa5_d1_q'),'$.accounts[0].shared_pool')='p' AND json_extract(readfile('qa5_d1_q'),'$.accounts[0].risk')='red'"
+BROUTE_USAGE_SNAPSHOT="$root/qa5_d1_usage.json" "$bin" spin-check --instances qa5_d1_insts.json --policy qa5_d1_pol.json --json >qa5_d1_spin
+check_sql "json_array_length(readfile('qa5_d1_spin'),'$.alerts')=1 AND instr(json_extract(readfile('qa5_d1_spin'),'$.alerts[0].recovery_detail'),'alias')=0 AND instr(json_extract(readfile('qa5_d1_spin'),'$.alerts[0].recovery_detail'),'99.0% headroom')=0"
+printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":501,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"fix\",\"quota_json\":\"$root/qa5_d1_quota.json\"}}}" | "$bin" mcp --instances qa5_d1_insts.json --policy qa5_d1_pol.json >qa5_d1_mcp_pick_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa5_d1_mcp_pick_raw'),'$.result.content[0].text');" >qa5_d1_mcp_pick
+check_sql "json_extract(readfile('qa5_d1_mcp_pick'),'$.status')='unavailable' AND json_extract(readfile('qa5_d1_mcp_pick'),'$.model')=''"
+printf '%s\n' '{"jsonrpc":"2.0","id":502,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{"hours":24}}}' | BROUTE_USAGE_SNAPSHOT="$root/qa5_d1_usage.json" "$bin" mcp --instances qa5_d1_insts.json --policy qa5_d1_pol.json >qa5_d1_mcp_spin_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa5_d1_mcp_spin_raw'),'$.result.content[0].text');" >qa5_d1_mcp_spin
+check_sql "json_array_length(readfile('qa5_d1_mcp_spin'),'$.alerts')=1 AND instr(json_extract(readfile('qa5_d1_mcp_spin'),'$.alerts[0].recovery_detail'),'alias')=0 AND instr(json_extract(readfile('qa5_d1_mcp_spin'),'$.alerts[0].recovery_detail'),'99.0% headroom')=0"
+checks=$((checks + 6))
+
+# QA-5b. Astra Re-Check #4 Defect 2: active cooldown_active:true at 0% headroom blocks Sol at 95% (CLI + MCP).
+printf '%s\n' '{"entries":[{"instance_id":"a","account_pool":"p","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":0,"cooldown_active":true,"resets_at":"2099-01-01T00:00:00Z"},{"instance_id":"a","account_pool":"p","provider":"codex","model":"gpt-6.2-sol","quota_source":"snapshot","headroom_pct":95}]}' >qa5_d2_cd0.json
+"$bin" pick --task fix --quota-json qa5_d2_cd0.json --json >qa5_d2_pick
+check_sql "json_extract(readfile('qa5_d2_pick'),'$.status')='unavailable' AND json_extract(readfile('qa5_d2_pick'),'$.model')=''"
+"$bin" plan --tasks fix --quota-json qa5_d2_cd0.json --json >qa5_d2_plan
+check_sql "json_extract(readfile('qa5_d2_plan'),'$.assignments[0].builder.model')='' AND json_extract(readfile('qa5_d2_plan'),'$.assignments[0].builder.status')='unassigned'"
+printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":503,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"fix\",\"quota_json\":\"$root/qa5_d2_cd0.json\"}}}" | "$bin" mcp >qa5_d2_mcp_pick_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa5_d2_mcp_pick_raw'),'$.result.content[0].text');" >qa5_d2_mcp_pick
+check_sql "json_extract(readfile('qa5_d2_mcp_pick'),'$.status')='unavailable' AND json_extract(readfile('qa5_d2_mcp_pick'),'$.model')=''"
+printf '%s\n' '{"entries":[{"instance_id":"a","account_pool":"p","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":0,"resets_at":"2099-01-01T00:00:00Z"},{"instance_id":"a","account_pool":"p","provider":"codex","model":"gpt-6.2-sol","quota_source":"snapshot","headroom_pct":95}]}' >qa5_d2_ctrl.json
+"$bin" pick --task fix --quota-json qa5_d2_ctrl.json --json >qa5_d2_ctrl_pick
+check_sql "json_extract(readfile('qa5_d2_ctrl_pick'),'$.status')='ok' AND json_extract(readfile('qa5_d2_ctrl_pick'),'$.model')='gpt-6.2-sol' AND json_extract(readfile('qa5_d2_ctrl_pick'),'$.quota_headroom_pct')=95"
+checks=$((checks + 4))
+
+# QA-5c. Astra Re-Check #4 Defect 3: expired rate_limited (resets_at 2020) does NOT propagate onto sibling b@p (CLI + MCP).
+printf '%s\n' '{"version":"0.8.0","window_hours":5,"weekly_days":7,"generated_at":"2026-12-31T00:00:00Z","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1,"entries":[{"instance_id":"a","account_pool":"p","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":70,"rate_limited":true,"resets_at":"2020-01-01T00:00:00Z"},{"instance_id":"b","account_pool":"p","provider":"codex","model":"gpt-6.2-sol","quota_source":"snapshot","headroom_pct":95}]}' >qa5_d3_exp.json
+"$bin" pick --task fix --quota-json qa5_d3_exp.json --json >qa5_d3_pick
+check_sql "json_extract(readfile('qa5_d3_pick'),'$.status')!='unavailable' AND json_extract(readfile('qa5_d3_pick'),'$.model')!=''"
+"$bin" plan --tasks fix --quota-json qa5_d3_exp.json --json >qa5_d3_plan
+check_sql "json_extract(readfile('qa5_d3_plan'),'$.assignments[0].builder.model')!='' AND json_extract(readfile('qa5_d3_plan'),'$.assignments[0].builder.risk')='green' AND json_extract(readfile('qa5_d3_plan'),'$.assignments[0].builder.headroom_pct')=95"
+"$bin" quota --no-supersede --merge-quota qa5_d3_exp.json --json >qa5_d3_q
+check_sql "json_array_length(readfile('qa5_d3_q'),'$.accounts')=1 AND json_extract(readfile('qa5_d3_q'),'$.accounts[0].risk')='green'"
+printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":504,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"fix\",\"quota_json\":\"$root/qa5_d3_exp.json\"}}}" | "$bin" mcp >qa5_d3_mcp_pick_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa5_d3_mcp_pick_raw'),'$.result.content[0].text');" >qa5_d3_mcp_pick
+check_sql "json_extract(readfile('qa5_d3_mcp_pick'),'$.status')!='unavailable' AND json_extract(readfile('qa5_d3_mcp_pick'),'$.model')!=''"
+printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":505,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_plan\",\"arguments\":{\"tasks\":[\"fix\"],\"quota_json\":\"$root/qa5_d3_exp.json\"}}}" | "$bin" mcp >qa5_d3_mcp_plan_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa5_d3_mcp_plan_raw'),'$.result.content[0].text');" >qa5_d3_mcp_plan
+check_sql "json_extract(readfile('qa5_d3_mcp_plan'),'$.assignments[0].builder.model')!='' AND json_extract(readfile('qa5_d3_mcp_plan'),'$.assignments[0].builder.risk')='green'"
+checks=$((checks + 5))
+
+# QA-5d. Astra Re-Check #4 Defect 4: cross-provider bare instance_id "a" isolation in BOTH row orders (CLI + MCP).
+printf '%s\n' '{"version":"0.8.0","window_hours":5,"weekly_days":7,"generated_at":"2026-12-31T00:00:00Z","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1,"entries":[{"instance_id":"a","account_pool":"p","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70,"rate_limited":true},{"instance_id":"a","account_pool":"q","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":95}]}' >qa5_d4_ord1.json
+printf '%s\n' '{"version":"0.8.0","window_hours":5,"weekly_days":7,"generated_at":"2026-12-31T00:00:00Z","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1,"entries":[{"instance_id":"a","account_pool":"q","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":95},{"instance_id":"a","account_pool":"p","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70,"rate_limited":true}]}' >qa5_d4_ord2.json
+for ord in ord1 ord2; do
+    qf="qa5_d4_${ord}.json"
+    "$bin" pick --task 'build multi-file auth architecture' --quota-json "$qf" --json >"qa5_d4_pick_${ord}"
+    check_sql "json_extract(readfile('qa5_d4_pick_${ord}'),'$.status')='ok' AND json_extract(readfile('qa5_d4_pick_${ord}'),'$.provider')='codex' AND json_extract(readfile('qa5_d4_pick_${ord}'),'$.shared_pool')='q' AND json_extract(readfile('qa5_d4_pick_${ord}'),'$.model')='gpt-6.3-astra'"
+    "$bin" plan --tasks 'build multi-file auth architecture' --quota-json "$qf" --json >"qa5_d4_plan_${ord}"
+    check_sql "json_extract(readfile('qa5_d4_plan_${ord}'),'$.assignments[0].builder.provider')='codex' AND json_extract(readfile('qa5_d4_plan_${ord}'),'$.assignments[0].builder.shared_pool')='q' AND json_extract(readfile('qa5_d4_plan_${ord}'),'$.assignments[0].builder.risk')='green'"
+    "$bin" quota --no-supersede --merge-quota "$qf" --json >"qa5_d4_q_${ord}"
+    check_sql "json_array_length(readfile('qa5_d4_q_${ord}'),'$.accounts')=2 AND (SELECT json_extract(value,'$.risk') FROM json_each(readfile('qa5_d4_q_${ord}'),'$.accounts') WHERE json_extract(value,'$.shared_pool')='p')='red' AND (SELECT json_extract(value,'$.risk') FROM json_each(readfile('qa5_d4_q_${ord}'),'$.accounts') WHERE json_extract(value,'$.shared_pool')='q')='green'"
+    printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":506,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"build multi-file auth architecture\",\"quota_json\":\"$root/$qf\"}}}" | "$bin" mcp >"qa5_d4_mcp_${ord}_raw"
+    sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa5_d4_mcp_${ord}_raw'),'$.result.content[0].text');" >"qa5_d4_mcp_${ord}"
+    check_sql "json_extract(readfile('qa5_d4_mcp_${ord}'),'$.status')='ok' AND json_extract(readfile('qa5_d4_mcp_${ord}'),'$.provider')='codex' AND json_extract(readfile('qa5_d4_mcp_${ord}'),'$.model')='gpt-6.3-astra'"
+done
+checks=$((checks + 8))
+
+# QA-5e. Astra Re-Check #4 Defect 5: spin-check ignores expired quota windows (CLI + MCP).
+printf '%s\n' '{"schema":1,"accounts":[{"id":"p","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":10}]},{"id":"stale_hi","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":2,"resets_at":"2020-01-01T00:00:00Z"}]},{"id":"q","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":35,"resets_at":"2099-01-01T00:00:00Z"}]}]}' >qa5_d5a.json
+BROUTE_USAGE_SNAPSHOT="$root/qa5_d5a.json" "$bin" spin-check --instance "p:claude:$root/qa4_logs" --json >qa5_d5a_spin
+check_sql "json_array_length(readfile('qa5_d5a_spin'),'$.alerts')=1 AND json_extract(readfile('qa5_d5a_spin'),'$.alerts[0].recovery_detail')='switch_account -> q (65.0% headroom)'"
+printf '%s\n' '{"jsonrpc":"2.0","id":507,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{"hours":24}}}' | BROUTE_USAGE_SNAPSHOT="$root/qa5_d5a.json" "$bin" mcp --instance "p:claude:$root/qa4_logs" >qa5_d5a_mcp_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa5_d5a_mcp_raw'),'$.result.content[0].text');" >qa5_d5a_mcp
+check_sql "json_array_length(readfile('qa5_d5a_mcp'),'$.alerts')=1 AND json_extract(readfile('qa5_d5a_mcp'),'$.alerts[0].recovery_detail')='switch_account -> q (65.0% headroom)'"
+printf '%s\n' '{"schema":1,"accounts":[{"id":"p","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":10}]},{"id":"q","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":100,"resets_at":"2020-01-01T00:00:00Z"},{"kind":"week","used_percent":35,"resets_at":"2099-01-01T00:00:00Z"}]}]}' >qa5_d5b.json
+BROUTE_USAGE_SNAPSHOT="$root/qa5_d5b.json" "$bin" spin-check --instance "p:claude:$root/qa4_logs" --json >qa5_d5b_spin
+check_sql "json_array_length(readfile('qa5_d5b_spin'),'$.alerts')=1 AND json_extract(readfile('qa5_d5b_spin'),'$.alerts[0].recovery_detail')='switch_account -> q (65.0% headroom)'"
+printf '%s\n' '{"jsonrpc":"2.0","id":508,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{"hours":24}}}' | BROUTE_USAGE_SNAPSHOT="$root/qa5_d5b.json" "$bin" mcp --instance "p:claude:$root/qa4_logs" >qa5_d5b_mcp_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa5_d5b_mcp_raw'),'$.result.content[0].text');" >qa5_d5b_mcp
+check_sql "json_array_length(readfile('qa5_d5b_mcp'),'$.alerts')=1 AND json_extract(readfile('qa5_d5b_mcp'),'$.alerts[0].recovery_detail')='switch_account -> q (65.0% headroom)'"
+checks=$((checks + 4))
+
 printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3 and QA Audit checks passed\n'
 printf 'PASS %s release checks\n' "$checks"

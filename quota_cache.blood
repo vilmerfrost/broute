@@ -332,20 +332,12 @@ priv fn pool_key_with_map(e: QuotaEntry, policy: Option<PolicyConfig>, pool_map:
     "account:${effective_entry_pool(e, policy, pool_map)}"
 }
 
-pub fn collect_account_usage(mut pools: Map<str, AccountPool>, rows: Vec<QuotaEntry>) {
-    let pool_map = build_pool_identity_map(
-        Vec.new<InstanceConfig>(),
-        .Some(QuotaSnapshot { entries: rows.clone() }),
-        .None,
-    )
-    collect_account_usage_with_pools(mut pools, rows, .None, pool_map)
-}
-
 pub fn collect_account_usage_with_pools(
     mut pools: Map<str, AccountPool>,
     rows: Vec<QuotaEntry>,
     policy: Option<PolicyConfig>,
     pool_map: PoolIdentityMap,
+    now_ns: i64,
 ) {
     let accounted = Set.new<str>()
     for e in rows {
@@ -366,48 +358,43 @@ pub fn collect_account_usage_with_pools(
             p.weighted = p.weighted || e.billed_5h.is_some()
             p.burn = p.burn + e.burn_tokens_per_min
         }
-        if e.quota_source == "supplied" {
-            p.supplied = .Some(std.num.min(p.supplied ?? 100.0, e.headroom_pct))
-        }
-        let mkey = quota_model(e.model)
-        // Provider limits (e.g. Codex rate_limits) apply account-wide; snapshot windows
-        // are per-model and must never overwrite another model's unknown headroom.
-        if e.quota_source == "provider" {
-            let rd = PoolReading {
-                pct: e.headroom_pct, ns: e.reading_ns, cooldown: e.cooldown_active,
-                reset: e.resets_at.clone(), minutes: e.resets_in_min,
+        // Expired rows (resets_at <= now) must NEVER propagate rate_limited,
+        // cooldown_active, or stale headroom onto sibling rows or the pool.
+        if !quota_entry_expired(e, now_ns) {
+            if e.quota_source == "supplied" {
+                p.supplied = .Some(std.num.min(p.supplied ?? 100.0, e.headroom_pct))
             }
-            if reading_supersedes(p.provider_reading, rd.ns, rd.pct, rd.cooldown) {
-                p.provider_reading = .Some(rd.clone())
+            let mkey = quota_model(e.model)
+            // Provider limits (e.g. Codex rate_limits) apply account-wide; snapshot windows
+            // are per-model and must never overwrite another model's unknown headroom.
+            if e.quota_source == "provider" {
+                let rd = PoolReading {
+                    pct: e.headroom_pct, ns: e.reading_ns, cooldown: e.cooldown_active,
+                    reset: e.resets_at.clone(), minutes: e.resets_in_min,
+                }
+                if reading_supersedes(p.provider_reading, rd.ns, rd.pct, rd.cooldown) {
+                    p.provider_reading = .Some(rd.clone())
+                }
+                if reading_supersedes(p.model_providers.lookup(mkey), rd.ns, rd.pct, rd.cooldown) {
+                    p.model_providers.insert(mkey.clone(), move rd)
+                }
+            } else if e.quota_source == "snapshot" {
+                let rd = PoolReading {
+                    pct: e.headroom_pct, ns: e.reading_ns, cooldown: e.cooldown_active,
+                    reset: e.resets_at.clone(), minutes: e.resets_in_min,
+                }
+                if reading_supersedes(p.model_snapshots.lookup(mkey), rd.ns, rd.pct, rd.cooldown) {
+                    p.model_snapshots.insert(move mkey, move rd)
+                }
             }
-            if reading_supersedes(p.model_providers.lookup(mkey), rd.ns, rd.pct, rd.cooldown) {
-                p.model_providers.insert(mkey.clone(), move rd)
+            p.had_429 = p.had_429 || e.recent_429 > 0u64
+            p.cooldown = p.cooldown || e.rate_limited || (e.cooldown_active && e.quota_source != "provider" && e.quota_source != "snapshot")
+            if e.quota_source != "snapshot" {
+                p.headroom = std.num.min(p.headroom, e.headroom_pct)
             }
-        } else if e.quota_source == "snapshot" {
-            let rd = PoolReading {
-                pct: e.headroom_pct, ns: e.reading_ns, cooldown: e.cooldown_active,
-                reset: e.resets_at.clone(), minutes: e.resets_in_min,
-            }
-            if reading_supersedes(p.model_snapshots.lookup(mkey), rd.ns, rd.pct, rd.cooldown) {
-                p.model_snapshots.insert(move mkey, move rd)
-            }
-        }
-        p.had_429 = p.had_429 || e.recent_429 > 0u64
-        p.cooldown = p.cooldown || e.rate_limited || (e.cooldown_active && e.quota_source != "provider" && e.quota_source != "snapshot")
-        if e.quota_source != "snapshot" {
-            p.headroom = std.num.min(p.headroom, e.headroom_pct)
         }
         pools.insert(move key, move p)
     }
-}
-
-pub fn apply_account_usage(pools: Map<str, AccountPool>, mut rows: Vec<QuotaEntry>) {
-    let pool_map = build_pool_identity_map(
-        Vec.new<InstanceConfig>(),
-        .Some(QuotaSnapshot { entries: rows.clone() }),
-        .None,
-    )
-    apply_account_usage_with_pools(pools, mut rows, .None, pool_map)
 }
 
 pub fn apply_account_usage_with_pools(
@@ -415,11 +402,13 @@ pub fn apply_account_usage_with_pools(
     mut rows: Vec<QuotaEntry>,
     policy: Option<PolicyConfig>,
     pool_map: PoolIdentityMap,
+    now_ns: i64,
 ) {
     let i = 0u64
     while i < rows.len() {
         let key = pool_key_with_map(rows[i], policy, pool_map)
         if pools.lookup(key) is .Some(p) {
+            let expired = quota_entry_expired(rows[i], now_ns)
             let used = std.num.max(p.billed5.to_f64() / p.cap5, p.billed7.to_f64() / p.cap7)
             let remaining = std.num.clamp(100.0 * (1.0 - used), 0.0, 100.0)
             let hr = round2(std.num.min(p.headroom, remaining))
@@ -455,16 +444,14 @@ pub fn apply_account_usage_with_pools(
                 chosen_reading = .Some(prov.clone())
             }
             let limited = false
-            let has_reading = false
             if chosen_reading is .Some(rd) {
                 hr = rd.pct
                 limited = rd.cooldown
-                has_reading = true
-                rows[i].quota_source = chosen_source
+                rows[i].quota_source = chosen_source.clone()
                 rows[i].reading_ns = rd.ns
                 rows[i].resets_at = rd.reset.clone()
                 rows[i].resets_in_min = rd.minutes
-            } else if !is_explicit_unknown && p.supplied is .Some(pct) {
+            } else if !is_explicit_unknown && !expired && p.supplied is .Some(pct) {
                 rows[i].quota_source = "supplied"
                 hr = std.num.min(hr, pct)
             }
@@ -475,7 +462,9 @@ pub fn apply_account_usage_with_pools(
             rows[i].cap_5h = p.cap5
             rows[i].cap_7d = p.cap7
             rows[i].rate_limited = p.cooldown
-            rows[i].cooldown_active = p.cooldown || limited || (hr == 0.0 && has_reading)
+            // Preserve per-model 0% snapshot headroom WITHOUT explicit cooldown_active;
+            // only account-wide provider 0% or explicit cooldown/rate_limited sets cooldown_active.
+            rows[i].cooldown_active = p.cooldown || limited || (chosen_source == "provider" && hr == 0.0)
             rows[i].burn_tokens_per_min = p.burn
             // Raw burn is not a forecast of weighted billing units.
             rows[i].eta_to_5h_cap_min = if rows[i].quota_source != "estimate" || p.tokens5 != p.billed5 {
@@ -559,14 +548,17 @@ pub fn merge_quota_reports_with_context(
             }
         }
 
-        collect_account_usage_with_pools(mut pools, rep.entries, policy, pool_map)
+        collect_account_usage_with_pools(mut pools, rep.entries, policy, pool_map, now_ns)
         for e in rep.entries {
             let model = quota_model(e.model)
-            let key = "${e.instance_id}\t${model}"
+            let prov = normalize_provider_str(e.provider, e.model)
+            let key = "${prov}\t${e.instance_id}\t${model}"
+            let e_expired = quota_entry_expired(e, now_ns)
             let row = match by_key.remove(key) {
                 .Some(prev) => {
                     let r = prev
-                    if e.quota_source == "snapshot" && (r.quota_source != "snapshot" || e.reading_ns > r.reading_ns
+                    let r_expired = quota_entry_expired(r, now_ns)
+                    if !e_expired && e.quota_source == "snapshot" && (r_expired || r.quota_source != "snapshot" || e.reading_ns > r.reading_ns
                         || (e.reading_ns == r.reading_ns && (e.headroom_pct < r.headroom_pct
                             || (e.headroom_pct == r.headroom_pct && e.cooldown_active)))) {
                         r.quota_source = "snapshot"
@@ -607,7 +599,7 @@ pub fn merge_quota_reports_with_context(
 
     let entries: Vec<QuotaEntry> = Vec.new<QuotaEntry>()
     by_key.for_each(|_k: str, e: QuotaEntry| { entries.push(e.clone()) })
-    apply_account_usage_with_pools(pools, mut entries, policy, pool_map)
+    apply_account_usage_with_pools(pools, mut entries, policy, pool_map, now_ns)
     let ei = 0u64
     while ei < entries.len() {
         if entries[ei].instance_id != "" || entries[ei].provider_instance_id != "" {

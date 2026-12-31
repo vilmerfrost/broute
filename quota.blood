@@ -1395,7 +1395,7 @@ priv fn pooled_entries(agg: Map<str, ModelQuotaAgg>, instances: Vec<InstanceConf
     agg.for_each(|_k: str, r: ModelQuotaAgg| {
         let e = compute_quota_entry(r, now)
         for inst in instances {
-            if inst.id == r.instance_id {
+            if inst.id == r.instance_id && providers_compatible(inst.provider, provider_name(r.provider)) {
                 e.provider_instance_id = inst.provider_instance_id.clone()
                 e.account_pool = resolve_instance_pool(inst, policy, pool_map)
                 break
@@ -1404,8 +1404,8 @@ priv fn pooled_entries(agg: Map<str, ModelQuotaAgg>, instances: Vec<InstanceConf
         rows.push(move e)
     })
     let pools = Map.new<str, AccountPool>()
-    collect_account_usage_with_pools(mut pools, rows, policy, pool_map)
-    apply_account_usage_with_pools(pools, mut rows, policy, pool_map)
+    collect_account_usage_with_pools(mut pools, rows, policy, pool_map, now)
+    apply_account_usage_with_pools(pools, mut rows, policy, pool_map, now)
     rows
 }
 
@@ -1476,7 +1476,8 @@ pub fn scan_quota(
     let tags_by_inst: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
     for inst in instances {
         if !inst.enabled || inst.dir.len() == 0u64 { continue }
-        tags_by_inst.insert(inst.id.clone(), inst.role_tags.clone())
+        let tkey = "${normalize_provider_str(inst.provider, "")}:${inst.id}"
+        tags_by_inst.insert(tkey, inst.role_tags.clone())
     }
     let files = discovered ?? files_for_roots(instances, file_cutoff_ns)
 
@@ -1499,7 +1500,8 @@ pub fn scan_quota(
     let cache_misses: u64 = 0u64
 
     for fe in files {
-        let rtags: Vec<str> = match tags_by_inst.lookup(fe.instance_id) {
+        let fkey = "${normalize_provider_str(provider_name(fe.provider), "")}:${fe.instance_id}"
+        let rtags: Vec<str> = match tags_by_inst.lookup(fkey) {
             .Some(tv) => tv,
             .None => Vec.new<str>(),
         }
