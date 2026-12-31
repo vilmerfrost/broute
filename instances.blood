@@ -422,39 +422,56 @@ pub fn canonical_fs_path(path: str) -> str needs { std.sys.Fs } {
     norm
 }
 
+pub fn physical_dir_key(path: str) -> str needs { std.sys.Fs } {
+    let trimmed = path.trim()
+    if trimmed == "" { return "" }
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(trimmed))?
+        if st.inode != 0u64 { "ino:${st.dev}:${st.inode}" } else { canonical_fs_path(trimmed) }
+    } catch {
+        std.sys.IoError { .. } => canonical_fs_path(trimmed)
+    }
+}
+
 // Link enabled launchers that resolve to the exact same physical transcript directory
-// (including through symlinks) onto one canonical owner via `shared_with` when not
-// already explicitly mapped, so quota/429 state propagates across all launchers sharing
-// the physical directory.
+// (via canonical path or `(dev, inode)`, including through symlinks) onto one canonical
+// owner via `shared_with` — even when a launcher sets a custom `account_pool` — so
+// quota/429 state propagates across EVERY launcher sharing that physical directory
+// while global counts still scan the directory once.
 pub fn link_shared_dir_instances(instances: Vec<InstanceConfig>) -> Vec<InstanceConfig> needs { std.sys.Fs } {
     let out = clone_instances(instances)
-    let owner_by_dir: Map<str, str> = Map.new<str, str>()
-    let canon_dirs: Vec<str> = Vec.new<str>()
+    let owner_by_dir: Map<str, u64> = Map.new<str, u64>()
+    let dir_keys: Vec<str> = Vec.new<str>()
     for inst in out {
-        canon_dirs.push(if inst.enabled && inst.dir != "" { canonical_fs_path(inst.dir) } else { "" })
+        dir_keys.push(if inst.enabled && inst.dir != "" { physical_dir_key(inst.dir) } else { "" })
     }
     for pass in [0u64, 1u64] {
         let i = 0u64
         while i < out.len() {
             let inst = out[i]
             let is_primary = inst.shared_with == "" && !inst.id.ends_with("-fenced")
-            if !inst.enabled || canon_dirs[i] == "" || (pass == 0u64 && !is_primary) || (pass == 1u64 && is_primary) {
+            if !inst.enabled || dir_keys[i] == "" || (pass == 0u64 && !is_primary) || (pass == 1u64 && is_primary) {
                 i = i + 1u64
                 continue
             }
-            let dkey = "${normalize_provider_str(inst.provider, "")}\t${canon_dirs[i]}"
+            let dkey = "${normalize_provider_str(inst.provider, "")}\t${dir_keys[i]}"
             if !owner_by_dir.contains(dkey) {
-                owner_by_dir.insert(move dkey, inst.id.clone())
+                owner_by_dir.insert(move dkey, i)
             }
             i = i + 1u64
         }
     }
     let i = 0u64
     while i < out.len() {
-        if out[i].enabled && canon_dirs[i] != "" && out[i].shared_with == "" && out[i].account_pool == "" {
-            let dkey = "${normalize_provider_str(out[i].provider, "")}\t${canon_dirs[i]}"
-            if owner_by_dir.lookup(dkey) is .Some(owner_id) && owner_id != out[i].id {
-                out[i].shared_with = owner_id
+        if out[i].enabled && dir_keys[i] != "" {
+            let dkey = "${normalize_provider_str(out[i].provider, "")}\t${dir_keys[i]}"
+            if owner_by_dir.lookup(dkey) is .Some(owner_idx) && owner_idx != i {
+                let owner_id = out[owner_idx].id.clone()
+                if out[i].shared_with == "" {
+                    out[i].shared_with = owner_id
+                } else if out[owner_idx].shared_with == "" && out[i].shared_with != owner_id {
+                    out[owner_idx].shared_with = out[i].id.clone()
+                }
             }
         }
         i = i + 1u64
@@ -473,7 +490,7 @@ pub fn scan_owner_instances(instances: Vec<InstanceConfig>) -> Vec<InstanceConfi
             if !inst.enabled || inst.dir == "" { continue }
             let is_primary = inst.shared_with == "" && !inst.id.ends_with("-fenced")
             if (pass == 0u64 && !is_primary) || (pass == 1u64 && is_primary) { continue }
-            let cdir = canonical_fs_path(inst.dir)
+            let cdir = physical_dir_key(inst.dir)
             if cdir == "" { continue }
             let dkey = "${normalize_provider_str(inst.provider, "")}\t${cdir}"
             if seen_dirs.insert(dkey) {

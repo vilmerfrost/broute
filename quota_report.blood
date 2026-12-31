@@ -773,9 +773,22 @@ pub fn grouped_quota_for_instances(
                     rep.accounts[idx].account_headroom_pct = .Some(ap)
                     rep.accounts[idx].account_exhausted = acct_win_exhausted
                     rep.accounts[idx].account_resets_at = acct_win_reset
+                } else if acct_win_exhausted && rep.accounts[idx].account_exhausted {
+                    rep.accounts[idx].account_resets_at = conservative_exhausted_reset(
+                        rep.accounts[idx].account_resets_at,
+                        acct_win_reset,
+                    )
                 }
             } else if acct_win_exhausted {
-                rep.accounts[idx].account_exhausted = true
+                if rep.accounts[idx].account_exhausted {
+                    rep.accounts[idx].account_resets_at = conservative_exhausted_reset(
+                        rep.accounts[idx].account_resets_at,
+                        acct_win_reset,
+                    )
+                } else {
+                    rep.accounts[idx].account_exhausted = true
+                    rep.accounts[idx].account_resets_at = acct_win_reset
+                }
             }
             if e.burn_tokens_per_min > rep.accounts[idx].burn_tokens_per_min {
                 rep.accounts[idx].burn_tokens_per_min = e.burn_tokens_per_min

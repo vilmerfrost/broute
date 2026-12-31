@@ -232,7 +232,7 @@ priv fn handle_tool_pick(
     }
 
     let eff_insts: Vec<InstanceConfig> = if cfg.has_explicit_instances || quota_json_path == "" || tag != "" {
-        clone_instances(cfg.instances)
+        link_shared_dir_instances(cfg.instances)
     } else {
         Vec.new<InstanceConfig>()
     }
@@ -433,7 +433,7 @@ priv fn handle_tool_plan(
     }
 
     let eff_insts: Vec<InstanceConfig> = if cfg.has_explicit_instances || quota_json_path == "" || tag != "" {
-        clone_instances(cfg.instances)
+        link_shared_dir_instances(cfg.instances)
     } else {
         Vec.new<InstanceConfig>()
     }
@@ -541,13 +541,14 @@ priv fn handle_tool_spin_check(
         }
     }
 
-    let rep = match run_spin_check_session_strict(clone_instances(cfg.instances), hours, session, policy_opt) {
+    let linked_insts = link_shared_dir_instances(cfg.instances)
+    let rep = match run_spin_check_session_strict(linked_insts, hours, session, policy_opt) {
         .Ok(r) => r,
         .Err(detail) => {
             return mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: ${detail}")
         },
     }
-    enrich_spin_report_for_instances(mut rep, cfg.instances, policy_opt)
+    enrich_spin_report_for_instances(mut rep, linked_insts, policy_opt)
     info.code = 0
     mcp_tool_result(id_raw, std.json.encode(rep), false)
 }
@@ -579,10 +580,11 @@ priv fn handle_tool_quota(
         }
     }
 
-    let rep = mcp_scan(cfg.instances, window_hours, weekly_days, policy_opt)
-    apply_report_usage_for_instances(mut rep, cfg.instances, load_usage_snapshot("", policy_opt), policy_opt, false)
+    let linked_insts = link_shared_dir_instances(cfg.instances)
+    let rep = mcp_scan(linked_insts, window_hours, weekly_days, policy_opt)
+    apply_report_usage_for_instances(mut rep, linked_insts, load_usage_snapshot("", policy_opt), policy_opt, false)
     info.code = 0
-    let report = grouped_quota_for_instances(move rep, cfg.instances, policy_opt)
+    let report = grouped_quota_for_instances(move rep, linked_insts, policy_opt)
     if compact {
         for i in 0u64..report.accounts.len() {
             if report.accounts[i].status != "per_model" { report.accounts[i].models.clear() }

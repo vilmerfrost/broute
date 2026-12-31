@@ -642,8 +642,9 @@ priv fn is_ascii_alpha(b: u8) -> bool {
 }
 
 // Match HTTP 429 only on clean token boundaries so fractional timestamps like
-// `.429Z`, durations like `429ms`, larger numbers like `1429`, or hex/UUIDs
-// never manufacture a fake rate-limit hit.
+// `.429Z`, durations like `429ms`, decimals like `429.5`, larger numbers like
+// `1429`, or hex/UUIDs never manufacture a fake rate-limit hit, while trailing
+// sentence punctuation such as `"HTTP 429. Retry later."` matches cleanly.
 pub fn has_http_429_token(raw: [u8]) -> bool {
     let n = raw.len()
     if n < 3u64 { return false }
@@ -656,7 +657,8 @@ pub fn has_http_429_token(raw: [u8]) -> bool {
             }
             let right_ok = i + 3u64 == n || {
                 let b = raw[i + 3u64]
-                !is_ascii_digit(b) && !is_ascii_alpha(b) && b != 46u8
+                !is_ascii_digit(b) && !is_ascii_alpha(b)
+                    && !(b == 46u8 && i + 4u64 < n && is_ascii_digit(raw[i + 4u64]))
             }
             if left_ok && right_ok { return true }
         }
@@ -713,6 +715,10 @@ priv fn is_error_payload_key(k: [u8]) -> bool {
         || bytes_eq(k, "info")
 }
 
+priv fn cursor_is_int_429(v: std.json.Cursor) -> bool {
+    try { v.as_i64()? == 429i64 } catch { std.json.Bad { .. } => false }
+}
+
 // Inspect only structured error/status/message fields of a JSON object,
 // explicitly skipping timestamps, UUIDs, request IDs and other metadata.
 pub fn cursor_is_rate_limit_error(obj: std.json.Cursor, depth: u64) -> bool fails { std.json.Bad } {
@@ -724,14 +730,18 @@ pub fn cursor_is_rate_limit_error(obj: std.json.Cursor, depth: u64) -> bool fail
         let vk = v.kind()?
         if is_error_status_key(k) {
             if vk is .Number {
-                if v.as_i64()? == 429i64 { return true }
+                if cursor_is_int_429(v) { return true }
             } else if vk is .Str {
                 if is_rate_limit_text(v.as_str_raw()?) { return true }
+            } else if vk is .Object {
+                if cursor_is_rate_limit_error(v, depth + 1u64)? { return true }
             }
         } else if bytes_eq(k, "rate_limited") || bytes_eq(k, "is_rate_limited") {
             if vk is .Bool && v.as_bool()? { return true }
         } else if is_error_payload_key(k) {
-            if vk is .Str {
+            if vk is .Number {
+                if bytes_eq(k, "error") && cursor_is_int_429(v) { return true }
+            } else if vk is .Str {
                 if is_rate_limit_text(v.as_str_raw()?) { return true }
             } else if vk is .Object {
                 if cursor_is_rate_limit_error(v, depth + 1u64)? { return true }
@@ -739,12 +749,20 @@ pub fn cursor_is_rate_limit_error(obj: std.json.Cursor, depth: u64) -> bool fail
                 let arr = v
                 while arr.next_elem()? is .Some(el) {
                     let ek = el.kind()?
-                    if ek is .Str {
+                    if ek is .Number {
+                        if bytes_eq(k, "error") && cursor_is_int_429(el) { return true }
+                    } else if ek is .Str {
                         if is_rate_limit_text(el.as_str_raw()?) { return true }
                     } else if ek is .Object {
                         if cursor_is_rate_limit_error(el, depth + 1u64)? { return true }
                     }
                 }
+            }
+        } else if depth > 0u64 && (bytes_eq(k, "type") || bytes_eq(k, "kind") || bytes_eq(k, "name")) {
+            if vk is .Str {
+                if is_rate_limit_text(v.as_str_raw()?) { return true }
+            } else if vk is .Object {
+                if cursor_is_rate_limit_error(v, depth + 1u64)? { return true }
             }
         }
     }
@@ -773,6 +791,12 @@ pub fn cursor_is_context_limit_error(obj: std.json.Cursor, depth: u64) -> bool f
                         if cursor_is_context_limit_error(el, depth + 1u64)? { return true }
                     }
                 }
+            }
+        } else if depth > 0u64 && (bytes_eq(k, "type") || bytes_eq(k, "kind") || bytes_eq(k, "name")) {
+            if vk is .Str {
+                if is_context_limit_text(v.as_str_raw()?) { return true }
+            } else if vk is .Object {
+                if cursor_is_context_limit_error(v, depth + 1u64)? { return true }
             }
         }
     }

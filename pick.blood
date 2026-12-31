@@ -221,6 +221,8 @@ pub fn lookup_quota_for_instance(
                     r.account_pct = .Some(cand_pct)
                     r.account_exhausted = cand_ex
                     r.account_reset = e.account_resets_at.clone()
+                } else if cand_pct == (r.account_pct ?? cand_pct) && cand_ex && r.account_exhausted {
+                    r.account_reset = conservative_exhausted_reset(r.account_reset, e.account_resets_at)
                 }
                 let r_known = quota_source_has_headroom(r.source)
                 let take_acct = r.source == "default"
@@ -235,6 +237,8 @@ pub fn lookup_quota_for_instance(
                     r.source = "snapshot"
                     r.at = e.reading_ns
                     r.reset = e.account_resets_at.clone()
+                } else if r_known && cand_pct == r.pct && cand_ex && r.exhausted && e.reading_ns == r.at {
+                    r.reset = conservative_exhausted_reset(r.reset, e.account_resets_at)
                 }
             }
         }
@@ -284,6 +288,8 @@ pub fn lookup_quota_for_instance(
             r.source = e.quota_source.clone()
             r.at = e.reading_ns
             r.reset = e.resets_at.clone()
+        } else if e_known && r_known && cand_pct == r.pct && cand_ex && r.exhausted && e.reading_ns == r.at {
+            r.reset = conservative_exhausted_reset(r.reset, e.resets_at)
         }
         if instance_id == "" { break }
     }

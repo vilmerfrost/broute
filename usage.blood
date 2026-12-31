@@ -302,6 +302,16 @@ pub fn window_applies(name: str, model: str) -> bool {
     bytes_contains_ci(model, ascii_lower_str(name))
 }
 
+// When two exhausted windows or readings tie at 100% used (0% remaining), keep
+// the most conservative expiry: `.None` (no reset timestamp / indefinite) beats
+// any finite timestamp, and among finite timestamps the LATEST (maximum) wins.
+pub fn conservative_exhausted_reset(cur: Option<str>, cand: Option<str>) -> Option<str> {
+    let cur_ns = usage_time(cur)
+    let cand_ns = usage_time(cand)
+    if cur_ns <= 0i64 || cand_ns <= 0i64 { return .None }
+    if cand_ns > cur_ns { cand.clone() } else { cur.clone() }
+}
+
 // Age requests a refresh. Only the window reset expires it.
 priv const STALE_READING_S: i64 = 1800i64
 
@@ -329,14 +339,21 @@ pub fn apply_usage(data: UsageSnapshot, id: str, provider: str, mapped: str,
         let .Some(used) = w.used_percent else { continue }
         if usage_window_expired(w, now) { continue }
         let expires_ns = usage_time(w.resets_at)
+        let w_reset: Option<str> = if expires_ns > 0i64 { w.resets_at.clone() } else { .None }
         let pct = std.num.clamp(used, 0.0, 100.0)
-        if is_acct_win && pct > acct_max_used {
-            acct_max_used = pct
-            acct_reset = if expires_ns > 0i64 { w.resets_at.clone() } else { .None }
+        if is_acct_win {
+            if pct > acct_max_used {
+                acct_max_used = pct
+                acct_reset = w_reset.clone()
+            } else if pct == acct_max_used && pct >= 100.0 {
+                acct_reset = conservative_exhausted_reset(acct_reset, w_reset)
+            }
         }
         if pct > max_used {
             max_used = pct
-            reset = if expires_ns > 0i64 { w.resets_at.clone() } else { .None }
+            reset = w_reset
+        } else if pct == max_used && pct >= 100.0 {
+            reset = conservative_exhausted_reset(reset, w_reset)
         }
     }
     if acct_max_used >= 0.0 {

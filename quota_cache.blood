@@ -375,6 +375,12 @@ pub fn collect_account_usage_with_pools(
                 }
                 if reading_supersedes(p.account_snapshot, ard.ns, ard.pct, ard.exhausted) {
                     p.account_snapshot = .Some(move ard)
+                } else if p.account_snapshot is .Some(prev) && prev.ns == ard.ns && prev.pct == ard.pct && prev.exhausted && ard.exhausted {
+                    let updated = prev.clone()
+                    let merged_reset = conservative_exhausted_reset(updated.reset, ard.reset)
+                    updated.reset = merged_reset.clone()
+                    updated.minutes = reset_minutes(usage_time(merged_reset), now_ns)
+                    p.account_snapshot = .Some(move updated)
                 }
             }
         }
@@ -406,8 +412,15 @@ pub fn collect_account_usage_with_pools(
                     ns: e.reading_ns, cooldown: e.cooldown_active,
                     reset: e.resets_at.clone(), minutes: e.resets_in_min,
                 }
-                if reading_supersedes(p.model_snapshots.lookup(mkey), rd.ns, rd.pct, rd.cooldown) {
+                let cur_ms = p.model_snapshots.lookup(mkey)
+                if reading_supersedes(cur_ms, rd.ns, rd.pct, rd.cooldown) {
                     p.model_snapshots.insert(move mkey, move rd)
+                } else if cur_ms is .Some(prev) && prev.ns == rd.ns && prev.pct == rd.pct && prev.exhausted && rd.exhausted {
+                    let updated = prev.clone()
+                    let merged_reset = conservative_exhausted_reset(updated.reset, rd.reset)
+                    updated.reset = merged_reset.clone()
+                    updated.minutes = reset_minutes(usage_time(merged_reset), now_ns)
+                    p.model_snapshots.insert(move mkey, move updated)
                 }
             }
             p.had_429 = p.had_429 || e.recent_429 > 0u64
@@ -490,6 +503,10 @@ pub fn apply_account_usage_with_pools(
                         mspec = false
                         rows[i].resets_at = asnap.reset.clone()
                         rows[i].resets_in_min = asnap.minutes
+                    } else if asnap.pct == hr && asnap.exhausted && ex {
+                        let merged_reset = conservative_exhausted_reset(rows[i].resets_at, asnap.reset)
+                        rows[i].resets_at = merged_reset.clone()
+                        rows[i].resets_in_min = reset_minutes(usage_time(merged_reset), now_ns)
                     }
                     ex = ex || asnap.exhausted
                 }

@@ -4188,3 +4188,246 @@ test "stress4_p2_3_spin_malformed_session_and_cli_flag_conflicts" {
         assert dispatch_cli(["plan", "--tasks", "foo", "--task", "bar", "--json"]) == 2u8
     }
 }
+
+test "qa_audit_p1_1_api_error_object_sentence_period_and_int_429" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/qa12_p1_home")
+        let base_ts = ts_ago(std.time.wall_ns(), 15i64)
+        let prefix = if base_ts.len() >= 19u64 { base_ts[0u64..19u64].clone() } else { "2026-12-31T22:00:00" }
+        let ts_429 = "${prefix}.429Z"
+
+        // Sentence punctuation after 429 matches; decimal prefixes/suffixes and units stay rejected.
+        assert has_http_429_token("HTTP 429. Retry later.")
+        assert has_http_429_token("HTTP 429.")
+        assert has_http_429_token("status: 429, retry")
+        assert has_http_429_token("error (429)!")
+        assert !has_http_429_token("2026-12-31T22:00:00.429Z")
+        assert !has_http_429_token("timed out after 429ms")
+        assert !has_http_429_token("port 1429 failed")
+        assert !has_http_429_token("latency 429.5ms")
+
+        // All 3 genuine Claude api_error formats together -> 3 hits, cooldown, spin alert, Opus blocked (CLI & MCP).
+        let mixed = "{\"timestamp\":\"${ts_429}\",\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":500,\"output_tokens\":50},\"content\":[]}}\n"
+        mixed.push("{\"timestamp\":\"${ts_429}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Please retry later\"}}\n")
+        mixed.push("{\"timestamp\":\"${ts_429}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"HTTP 429. Retry later.\"}\n")
+        mixed.push("{\"timestamp\":\"${ts_429}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":429}\n")
+        write_fixture("/qa12_p1/mixed/s.jsonl", mixed)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["quota", "--no-cache", "--instance", "c:claude:/qa12_p1/mixed", "--json"]) == 0u8
+        let qm = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert qm.total_recent_429 == 3u64
+        assert qm.accounts[0u64].models[0u64].cooldown_active
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--instance", "c:claude:/qa12_p1/mixed", "--json"]) == 0u8
+        let sm = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert sm.alerts.len() == 1u64 && sm.alerts[0u64].spin_mode == "quota_backoff" && sm.alerts[0u64].metric == 3u64
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "fix bug", "--live-quota", "--no-quota-cache", "--instance", "c:claude:/qa12_p1/mixed", "--json"]) == 0u8
+        let pm = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pm.status == "unavailable"
+
+        let mcp_mixed = McpConfig {
+            stats_path: "",
+            alerts_dir: "",
+            instances: [InstanceConfig { id: "c", provider: "claude", dir: "/qa12_p1/mixed", enabled: true }],
+            has_explicit_instances: true,
+            policy_path: "",
+        }
+        let .Some(rm_qm) = handle_mcp_request(mcp_mixed, .None, .None, r#"{"jsonrpc":"2.0","id":1201,"method":"tools/call","params":{"name":"broute_quota","arguments":{}}}"#) else { assert false; return }
+        let mqm = std.json.decode<QuotaReport>(mcp_tool_text(rm_qm)?)?
+        assert mqm.total_recent_429 == 3u64 && mqm.accounts[0u64].models[0u64].cooldown_active
+
+        let .Some(rm_sm) = handle_mcp_request(mcp_mixed, .None, .None, r#"{"jsonrpc":"2.0","id":1202,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{}}}"#) else { assert false; return }
+        let msm = std.json.decode<SpinReport>(mcp_tool_text(rm_sm)?)?
+        assert msm.alerts.len() == 1u64 && msm.alerts[0u64].spin_mode == "quota_backoff" && msm.alerts[0u64].metric == 3u64
+
+        let .Some(rm_pm) = handle_mcp_request(mcp_mixed, .None, .None, r#"{"jsonrpc":"2.0","id":1203,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix bug","live_quota":true}}}"#) else { assert false; return }
+        let mpm = std.json.decode<McpPickPayload>(mcp_tool_text(rm_pm)?)?
+        assert mpm.status == "unavailable"
+
+        // Each of the 3 formats independently triggers 3 hits + quota_backoff + blocked Opus.
+        let formats: Vec<(str, str)> = [
+            ("obj", "{\"timestamp\":\"${ts_429}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Please retry later\"}}\n"),
+            ("dot", "{\"timestamp\":\"${ts_429}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"HTTP 429. Retry later.\"}\n"),
+            ("int", "{\"timestamp\":\"${ts_429}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":429}\n"),
+        ]
+        for (tag, line) in formats {
+            let flog = "{\"timestamp\":\"${ts_429}\",\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":300,\"output_tokens\":30},\"content\":[]}}\n"
+            for _k in 0u64..3u64 { flog.push(line) }
+            let dir = "/qa12_p1/fmt_${tag}"
+            write_fixture("${dir}/s.jsonl", flog)?
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["quota", "--no-cache", "--instance", "c:claude:${dir}", "--json"]) == 0u8
+            let qf = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert qf.total_recent_429 == 3u64 && qf.accounts[0u64].models[0u64].cooldown_active
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["pick", "--task", "fix bug", "--live-quota", "--no-quota-cache", "--instance", "c:claude:${dir}", "--json"]) == 0u8
+            let pf = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert pf.status == "unavailable"
+        }
+
+        // Controls (.429Z, 429ms, 429.5ms) produce 0 hits, 0 alerts, and keep Opus eligible.
+        let ctrl = "{\"timestamp\":\"${ts_429}\",\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":300,\"output_tokens\":30},\"content\":[]}}\n"
+        ctrl.push("{\"timestamp\":\"${ts_429}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"timed out after 429ms\"}\n")
+        ctrl.push("{\"timestamp\":\"${ts_429}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":{\"type\":\"timeout_error\",\"message\":\"latency 429.5ms at .429Z\"}}\n")
+        ctrl.push("{\"timestamp\":\"${ts_429}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"port 1429 refused\"}\n")
+        write_fixture("/qa12_p1/ctrl/s.jsonl", ctrl)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["quota", "--no-cache", "--instance", "c:claude:/qa12_p1/ctrl", "--json"]) == 0u8
+        let qc = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert qc.total_recent_429 == 0u64 && !qc.accounts[0u64].models[0u64].cooldown_active
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--instance", "c:claude:/qa12_p1/ctrl", "--json"]) == 0u8
+        let sc = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert sc.alerts.is_empty()
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "fix bug", "--live-quota", "--no-quota-cache", "--instance", "c:claude:/qa12_p1/ctrl", "--json"]) == 0u8
+        let pc = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pc.status != "unavailable" && pc.model == "claude-opus-5-6"
+    }
+}
+
+test "qa_audit_p1_2_tied_exhausted_windows_keep_latest_or_indefinite_reset" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1700000000000000000i64 })
+        std.sys.Env.Test.set("HOME", "/qa12_p2_home")
+        std.sys.Fs.make_dir_all("/qa12_p2/a_logs")?
+
+        let now = std.time.wall_ns()
+        let t_3s = format_ns_rfc3339(now + 3000000000i64)
+        let t_1h = format_ns_rfc3339(now + 3600000000000i64)
+
+        // Exact QA repro: tied 100% session (+3s) and week (+1h) windows must keep +1h (both orders!).
+        let u_sw = "{\"schema\":1,\"accounts\":[{\"id\":\"a\",\"provider\":\"codex\",\"status\":\"ok\",\"windows\":[{\"kind\":\"session\",\"used_percent\":100,\"resets_at\":\"${t_3s}\"},{\"kind\":\"week\",\"used_percent\":100,\"resets_at\":\"${t_1h}\"}]}]}"
+        let u_ws = "{\"schema\":1,\"accounts\":[{\"id\":\"a\",\"provider\":\"codex\",\"status\":\"ok\",\"windows\":[{\"kind\":\"week\",\"used_percent\":100,\"resets_at\":\"${t_1h}\"},{\"kind\":\"session\",\"used_percent\":100,\"resets_at\":\"${t_3s}\"}]}]}"
+        let u_untimed = "{\"schema\":1,\"accounts\":[{\"id\":\"a\",\"provider\":\"codex\",\"status\":\"ok\",\"windows\":[{\"kind\":\"session\",\"used_percent\":100,\"resets_at\":\"${t_3s}\"},{\"kind\":\"week\",\"used_percent\":100}]}]}"
+        let u_model_tie = "{\"schema\":1,\"accounts\":[{\"id\":\"a\",\"provider\":\"codex\",\"status\":\"ok\",\"windows\":[{\"kind\":\"session\",\"used_percent\":5},{\"kind\":\"model\",\"model\":\"gpt-6.3-astra\",\"used_percent\":100,\"resets_at\":\"${t_3s}\"},{\"kind\":\"model\",\"model\":\"gpt-6.3-astra\",\"used_percent\":100,\"resets_at\":\"${t_1h}\"}]}]}"
+        write_fixture("/qa12_p2/u_sw.json", u_sw)?
+        write_fixture("/qa12_p2/u_ws.json", u_ws)?
+        write_fixture("/qa12_p2/u_untimed.json", u_untimed)?
+        write_fixture("/qa12_p2/u_model_tie.json", u_model_tie)?
+
+        // Export all 4 snapshots before t_3s expires.
+        for (tag, upath) in [("sw", "/qa12_p2/u_sw.json"), ("ws", "/qa12_p2/u_ws.json"), ("untimed", "/qa12_p2/u_untimed.json"), ("mtie", "/qa12_p2/u_model_tie.json")] {
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["quota", "--no-cache", "--instance", "a:codex:/qa12_p2/a_logs", "--usage-snapshot", upath.clone(), "--out", "/qa12_p2/q_${tag}.json", "--json"]) == 0u8
+            let rep = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            if tag == "sw" || tag == "ws" {
+                assert rep.accounts[0u64].account_exhausted
+                assert rep.accounts[0u64].account_resets_at == .Some(t_1h.clone())
+            } else if tag == "untimed" {
+                assert rep.accounts[0u64].account_exhausted
+                assert rep.accounts[0u64].account_resets_at.is_none()
+            }
+        }
+
+        // Advance clock by 5 seconds (past t_3s, well before t_1h).
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5000000000i64 })
+
+        let mcp_empty = McpConfig { stats_path: "", alerts_dir: "", instances: Vec.new<InstanceConfig>(), has_explicit_instances: false, policy_path: "" }
+        for qpath in ["/qa12_p2/q_sw.json", "/qa12_p2/q_ws.json", "/qa12_p2/q_untimed.json"] {
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["pick", "--task", "fix bug", "--quota-json", qpath.clone(), "--json"]) == 0u8
+            let pk = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert pk.status == "unavailable" && pk.model == ""
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["plan", "--tasks", "fix bug", "--quota-json", qpath.clone(), "--json"]) == 0u8
+            let pl = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert pl.assignments[0u64].builder.model == ""
+
+            let req_p = "{\"jsonrpc\":\"2.0\",\"id\":1221,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"fix bug\",\"quota_json\":\"${qpath}\"}}}"
+            let .Some(rm_p) = handle_mcp_request(mcp_empty, .None, .None, req_p) else { assert false; return }
+            let mp = std.json.decode<McpPickPayload>(mcp_tool_text(rm_p)?)?
+            assert mp.status == "unavailable" && mp.model == ""
+
+            let req_pl = "{\"jsonrpc\":\"2.0\",\"id\":1222,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_plan\",\"arguments\":{\"tasks\":[\"fix bug\"],\"quota_json\":\"${qpath}\"}}}"
+            let .Some(rm_pl) = handle_mcp_request(mcp_empty, .None, .None, req_pl) else { assert false; return }
+            let mpl = std.json.decode<PlanReport>(mcp_tool_text(rm_pl)?)?
+            assert mpl.assignments[0u64].builder.model == ""
+        }
+
+        // Tied model-specific exhausted windows: after +5s, Astra stays blocked and Sol routes at 95%.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "fix bug", "--quota-json", "/qa12_p2/q_mtie.json", "--json"]) == 0u8
+        let pk_m = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pk_m.status == "ok" && pk_m.model == "gpt-6.2-sol" && pk_m.quota_headroom_pct == .Some(95.0)
+    }
+}
+
+test "qa_audit_p1_3_shared_physical_dir_propagates_429_across_custom_account_pool" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/qa12_p3_home")
+        let ts = ts_ago(std.time.wall_ns(), 20i64)
+        let log = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10},\"content\":[]}}\n"
+        log.push("{\"timestamp\":\"${ts}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"HTTP 429 Too Many Requests\"}\n")
+        write_fixture("/qa12_p3/dup/test.jsonl", log)?
+
+        // Exact QA repro: launcher `alias` points at `dup` with explicit `account_pool: "second"`.
+        let insts_a = r#"{"instances":[
+            {"id":"c","provider":"claude","dir":"/qa12_p3/dup","enabled":true},
+            {"id":"alias","provider":"claude","dir":"/qa12_p3/dup","enabled":true,"account_pool":"second"}
+        ]}"#
+        let insts_b = r#"{"instances":[
+            {"id":"c","provider":"claude","dir":"/qa12_p3/dup","enabled":true,"account_pool":"first"},
+            {"id":"alias","provider":"claude","dir":"/qa12_p3/dup","enabled":true,"account_pool":"second"}
+        ]}"#
+        write_fixture("/qa12_p3/insts_a.json", insts_a)?
+        write_fixture("/qa12_p3/insts_b.json", insts_b)?
+
+        for ipath in ["/qa12_p3/insts_a.json", "/qa12_p3/insts_b.json"] {
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["quota", "--no-cache", "--instances", ipath.clone(), "--json"]) == 0u8
+            let q = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert q.files_scanned == 1u64
+            assert q.total_tokens_5h == 110u64
+            assert q.total_recent_429 == 1u64
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["pick", "--task", "fix bug", "--live-quota", "--no-quota-cache", "--instances", ipath.clone(), "--json"]) == 0u8
+            let pk = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert pk.status == "unavailable"
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["plan", "--tasks", "fix bug", "--live-quota", "--instances", ipath.clone(), "--json"]) == 0u8
+            let pl = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert pl.assignments[0u64].builder.model == ""
+
+            // MCP parity (even when McpConfig receives raw load_instances_file output!).
+            let mcp_cfg = McpConfig {
+                stats_path: "",
+                alerts_dir: "",
+                instances: load_instances_file(ipath)?,
+                has_explicit_instances: true,
+                policy_path: "",
+            }
+            let .Some(rm_q) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1231,"method":"tools/call","params":{"name":"broute_quota","arguments":{}}}"#) else { assert false; return }
+            let mq = std.json.decode<QuotaReport>(mcp_tool_text(rm_q)?)?
+            assert mq.files_scanned == 1u64 && mq.total_tokens_5h == 110u64 && mq.total_recent_429 == 1u64
+
+            let .Some(rm_p) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1232,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix bug","live_quota":true}}}"#) else { assert false; return }
+            let mp = std.json.decode<McpPickPayload>(mcp_tool_text(rm_p)?)?
+            assert mp.status == "unavailable"
+        }
+
+        // 3x 429s -> spin-check scans once, reports 1 alert, and does NOT suggest switching to alias/second.
+        let log3 = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10},\"content\":[]}}\n"
+        for _k in 0u64..3u64 {
+            log3.push("{\"timestamp\":\"${ts}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"HTTP 429. Retry later.\"}\n")
+        }
+        write_fixture("/qa12_p3/dup/test.jsonl", log3)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--instances", "/qa12_p3/insts_a.json", "--json"]) == 0u8
+        let sp = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert sp.files_scanned == 1u64 && sp.alerts.len() == 1u64
+        assert !sp.alerts[0u64].recovery_detail.contains("second")
+        assert !sp.alerts[0u64].recovery_detail.contains("alias")
+    }
+}

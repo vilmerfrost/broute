@@ -1156,5 +1156,65 @@ assert_exit 2 "$bin" quota --cache qa11_p23/c.json --no-cache --json
 assert_exit 2 "$bin" plan --tasks foo --task bar --json
 checks=$((checks + 4))
 
-printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3, QA Audit and Stress Test #4 checks passed\n'
+# QA-12. Astra 6.3 QA Audit of 5eae2088 (all 3 P1 regressions across CLI & live stdio MCP).
+# QA-12a (P1 #1): Claude api_error with object error, sentence-period "HTTP 429.", and integer error:429 + .429Z/429ms controls.
+mkdir -p qa12_p1/real qa12_p1/ctrl
+now_qa12=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+ts_base_qa12=$(printf '%s' "$now_qa12" | cut -c1-19)
+ts_429_qa12="${ts_base_qa12}.429Z"
+printf '{"timestamp":"%s","type":"assistant","message":{"id":"m1","model":"claude-opus-5-6","usage":{"input_tokens":500,"output_tokens":50},"content":[]}}\n{"timestamp":"%s","type":"system","subtype":"api_error","error":{"type":"rate_limit_error","message":"Please retry later"}}\n{"timestamp":"%s","type":"system","subtype":"api_error","error":"HTTP 429. Retry later."}\n{"timestamp":"%s","type":"system","subtype":"api_error","error":429}\n' "$ts_429_qa12" "$ts_429_qa12" "$ts_429_qa12" "$ts_429_qa12" >qa12_p1/real/s.jsonl
+"$bin" quota --no-cache --instance "c:claude:$root/qa12_p1/real" --json >qa12_p1_qr
+"$bin" spin-check --instance "c:claude:$root/qa12_p1/real" --json >qa12_p1_sr
+"$bin" pick --task "fix bug" --live-quota --no-quota-cache --instance "c:claude:$root/qa12_p1/real" --json >qa12_p1_pr
+check_sql "json_extract(readfile('qa12_p1_qr'),'$.total_recent_429')=3 AND json_extract(readfile('qa12_p1_qr'),'$.accounts[0].models[0].cooldown_active')=1 AND json_array_length(readfile('qa12_p1_sr'),'$.alerts')=1 AND json_extract(readfile('qa12_p1_sr'),'$.alerts[0].spin_mode')='quota_backoff' AND json_extract(readfile('qa12_p1_sr'),'$.alerts[0].metric')=3 AND json_extract(readfile('qa12_p1_pr'),'$.status')='unavailable'"
+printf '%s\n' '{"jsonrpc":"2.0","id":1201,"method":"tools/call","params":{"name":"broute_quota","arguments":{}}}' | "$bin" mcp --instance "c:claude:$root/qa12_p1/real" >qa12_p1_mcp_q_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa12_p1_mcp_q_raw'),'$.result.content[0].text');" >qa12_p1_mcp_q
+printf '%s\n' '{"jsonrpc":"2.0","id":1202,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{}}}' | "$bin" mcp --instance "c:claude:$root/qa12_p1/real" >qa12_p1_mcp_s_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa12_p1_mcp_s_raw'),'$.result.content[0].text');" >qa12_p1_mcp_s
+printf '%s\n' '{"jsonrpc":"2.0","id":1203,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix bug","live_quota":true}}}' | "$bin" mcp --instance "c:claude:$root/qa12_p1/real" >qa12_p1_mcp_p_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa12_p1_mcp_p_raw'),'$.result.content[0].text');" >qa12_p1_mcp_p
+check_sql "json_extract(readfile('qa12_p1_mcp_q'),'$.total_recent_429')=3 AND json_array_length(readfile('qa12_p1_mcp_s'),'$.alerts')=1 AND json_extract(readfile('qa12_p1_mcp_s'),'$.alerts[0].metric')=3 AND json_extract(readfile('qa12_p1_mcp_p'),'$.status')='unavailable'"
+
+printf '{"timestamp":"%s","type":"assistant","message":{"id":"m1","model":"claude-opus-5-6","usage":{"input_tokens":500,"output_tokens":50},"content":[]}}\n{"timestamp":"%s","type":"system","subtype":"api_error","error":"timed out after 429ms"}\n{"timestamp":"%s","type":"system","subtype":"api_error","error":{"type":"timeout_error","message":"latency 429.5ms at .429Z"}}\n{"timestamp":"%s","type":"system","subtype":"api_error","error":"port 1429 refused"}\n' "$ts_429_qa12" "$ts_429_qa12" "$ts_429_qa12" "$ts_429_qa12" >qa12_p1/ctrl/s.jsonl
+"$bin" quota --no-cache --instance "c:claude:$root/qa12_p1/ctrl" --json >qa12_p1_qc
+"$bin" spin-check --instance "c:claude:$root/qa12_p1/ctrl" --json >qa12_p1_sc
+"$bin" pick --task "fix bug" --live-quota --no-quota-cache --instance "c:claude:$root/qa12_p1/ctrl" --json >qa12_p1_pc
+check_sql "json_extract(readfile('qa12_p1_qc'),'$.total_recent_429')=0 AND json_array_length(readfile('qa12_p1_sc'),'$.alerts')=0 AND json_extract(readfile('qa12_p1_pc'),'$.status')!='unavailable' AND json_extract(readfile('qa12_p1_pc'),'$.model')='claude-opus-5-6'"
+checks=$((checks + 6))
+
+# QA-12b (P1 #2): tied 100%-exhausted session (+3s) + week (+1h) keeps +1h across --out / --quota-json replay after +3s expires.
+mkdir -p qa12_p2/a_logs
+ts_p3_qa12=$(sqlite3 -init /dev/null :memory: "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '+3 seconds');")
+ts_p1h_qa12=$(sqlite3 -init /dev/null :memory: "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '+1 hour');")
+printf '{"schema":1,"accounts":[{"id":"a","provider":"codex","status":"ok","windows":[{"kind":"session","used_percent":100,"resets_at":"%s"},{"kind":"week","used_percent":100,"resets_at":"%s"}]}]}\n' "$ts_p3_qa12" "$ts_p1h_qa12" >qa12_p2/u.json
+"$bin" quota --no-cache --instance "a:codex:$root/qa12_p2/a_logs" --usage-snapshot qa12_p2/u.json --out qa12_p2/q.json --json >qa12_p2_q
+check_sql "json_extract(readfile('qa12_p2_q'),'$.accounts[0].account_exhausted')=1 AND json_extract(readfile('qa12_p2_q'),'$.accounts[0].account_resets_at')='$ts_p1h_qa12'"
+sleep 4
+"$bin" pick --task "fix bug" --quota-json qa12_p2/q.json --json >qa12_p2_pick
+"$bin" plan --tasks "fix bug" --quota-json qa12_p2/q.json --json >qa12_p2_plan
+printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":1211,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"fix bug\",\"quota_json\":\"$root/qa12_p2/q.json\"}}}" | "$bin" mcp >qa12_p2_mcp_p_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa12_p2_mcp_p_raw'),'$.result.content[0].text');" >qa12_p2_mcp_p
+printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":1212,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_plan\",\"arguments\":{\"tasks\":[\"fix bug\"],\"quota_json\":\"$root/qa12_p2/q.json\"}}}" | "$bin" mcp >qa12_p2_mcp_pl_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa12_p2_mcp_pl_raw'),'$.result.content[0].text');" >qa12_p2_mcp_pl
+check_sql "json_extract(readfile('qa12_p2_pick'),'$.status')='unavailable' AND json_extract(readfile('qa12_p2_pick'),'$.model')='' AND json_extract(readfile('qa12_p2_plan'),'$.assignments[0].builder.model')='' AND json_extract(readfile('qa12_p2_mcp_p'),'$.status')='unavailable' AND json_extract(readfile('qa12_p2_mcp_pl'),'$.assignments[0].builder.model')=''"
+checks=$((checks + 5))
+
+# QA-12c (P1 #3): symlinked launcher with custom account_pool="second" still receives physical-dir 429 cooldown while counting files/tokens/429s once.
+mkdir -p qa12_p3/dup
+ln -s "$root/qa12_p3/dup" qa12_p3/alias
+now_qa12c=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+printf '{"timestamp":"%s","type":"assistant","message":{"id":"m1","model":"claude-opus-5-6","usage":{"input_tokens":100,"output_tokens":10},"content":[]}}\n{"timestamp":"%s","type":"system","subtype":"api_error","error":"HTTP 429 Too Many Requests"}\n' "$now_qa12c" "$now_qa12c" >qa12_p3/dup/test.jsonl
+printf '{"instances":[{"id":"c","provider":"claude","dir":"%s/qa12_p3/dup","enabled":true},{"id":"alias","provider":"claude","dir":"%s/qa12_p3/alias","enabled":true,"account_pool":"second"}]}\n' "$root" "$root" >qa12_p3/insts.json
+"$bin" quota --no-cache --instances qa12_p3/insts.json --json >qa12_p3_q
+"$bin" pick --task "fix bug" --live-quota --no-quota-cache --instances qa12_p3/insts.json --json >qa12_p3_p
+"$bin" plan --tasks "fix bug" --live-quota --instances qa12_p3/insts.json --json >qa12_p3_pl
+check_sql "json_extract(readfile('qa12_p3_q'),'$.files_scanned')=1 AND json_extract(readfile('qa12_p3_q'),'$.total_tokens_5h')=110 AND json_extract(readfile('qa12_p3_q'),'$.total_recent_429')=1 AND json_extract(readfile('qa12_p3_p'),'$.status')='unavailable' AND json_extract(readfile('qa12_p3_pl'),'$.assignments[0].builder.model')=''"
+printf '%s\n' '{"jsonrpc":"2.0","id":1221,"method":"tools/call","params":{"name":"broute_quota","arguments":{}}}' | "$bin" mcp --instances qa12_p3/insts.json >qa12_p3_mcp_q_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa12_p3_mcp_q_raw'),'$.result.content[0].text');" >qa12_p3_mcp_q
+printf '%s\n' '{"jsonrpc":"2.0","id":1222,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix bug","live_quota":true}}}' | "$bin" mcp --instances qa12_p3/insts.json >qa12_p3_mcp_p_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa12_p3_mcp_p_raw'),'$.result.content[0].text');" >qa12_p3_mcp_p
+check_sql "json_extract(readfile('qa12_p3_mcp_q'),'$.files_scanned')=1 AND json_extract(readfile('qa12_p3_mcp_q'),'$.total_tokens_5h')=110 AND json_extract(readfile('qa12_p3_mcp_q'),'$.total_recent_429')=1 AND json_extract(readfile('qa12_p3_mcp_p'),'$.status')='unavailable'"
+checks=$((checks + 5))
+
+printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3, QA Audit, Stress Test #4, and QA-12 checks passed\n'
 printf 'PASS %s release checks\n' "$checks"

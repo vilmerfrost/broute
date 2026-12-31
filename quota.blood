@@ -308,10 +308,11 @@ priv fn add_provider_used_pct(
     let row = ensure_model_agg(mut agg, fs.instance_id, model, fs.provider, fs.role_tags)
     if !row.has_provider_used_pct || ts_ns >= row.provider_used_ts_ns {
         row.has_provider_used_pct = true
-        row.provider_used_pct = std.num.max(a, b)
-        row.provider_reset_ns = if a >= b { ar } else { br }
-        row.other_used_pct = std.num.min(a, b)
-        row.other_reset_ns = if a >= b { br } else { ar }
+        let pick_b = b > a || (a == b && a >= 100.0 && (br <= 0i64 || (ar > 0i64 && br > ar)))
+        row.provider_used_pct = if pick_b { b } else { a }
+        row.provider_reset_ns = if pick_b { br } else { ar }
+        row.other_used_pct = if pick_b { a } else { b }
+        row.other_reset_ns = if pick_b { ar } else { br }
         row.provider_used_ts_ns = ts_ns
     }
     let k = quota_agg_key(fs.instance_id, model)
@@ -840,10 +841,10 @@ priv fn process_codex_quota(
                         .None => "",
                     },
                 }
-                if is_rate_limit_text(err_msg) {
+                if is_rate_limit_text(err_msg) || cursor_is_rate_limit_error(payload, 0u64)? {
                     add_429_to_agg(mut agg, mut fs, target_model, ts_ns, cutoff_5h_ns, cutoff_7d_ns, cooldown_cutoff_ns)
                 }
-                if is_context_limit_text(err_msg) {
+                if is_context_limit_text(err_msg) || cursor_is_context_limit_error(payload, 0u64)? {
                     add_context_limit_to_agg(mut agg, mut fs, target_model, ts_ns, cutoff_7d_ns)
                 }
             }
