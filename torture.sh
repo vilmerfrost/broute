@@ -712,5 +712,56 @@ sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa5_d5b_mcp_raw'
 check_sql "json_array_length(readfile('qa5_d5b_mcp'),'$.alerts')=1 AND json_extract(readfile('qa5_d5b_mcp'),'$.alerts[0].recovery_detail')='switch_account -> q (65.0% headroom)'"
 checks=$((checks + 4))
 
+# QA-6a. Astra Re-Check #5 Bug 1: mixed-headroom pool (Astra 0% without cooldown, Sol 95%) round-trip via CLI & MCP quota -> pick/plan keeps Sol selectable at 95%, while explicit cooldown_active:true at 0% still blocks Sol.
+mkdir -p qa6_mixed_logs
+now_qa6=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+printf '{"timestamp":"%s","type":"token_usage_record","payload":{"model":"gpt-6.3-astra","usage":{"input_tokens":500}}}\n' "$now_qa6" >qa6_mixed_logs/s.jsonl
+printf '{"timestamp":"%s","type":"token_usage_record","payload":{"model":"gpt-6.2-sol","usage":{"input_tokens":500}}}\n' "$now_qa6" >>qa6_mixed_logs/s.jsonl
+printf '%s\n' '{"schema":1,"collected_at":"2026-12-31T00:00:00Z","accounts":[{"id":"a","provider":"codex","status":"ok","windows":[{"kind":"session","used_percent":5,"resets_at":"2099-01-01T00:00:00Z"},{"kind":"model","model":"gpt-6.3-astra","used_percent":100,"resets_at":"2099-01-01T00:00:00Z"}]}]}' >qa6_mixed_usage.json
+"$bin" quota --no-supersede --no-cache --instance "a:codex:$root/qa6_mixed_logs" --usage-snapshot qa6_mixed_usage.json --json >qa6_cli_q.json
+check_sql "json_array_length(readfile('qa6_cli_q.json'),'$.accounts')=1 AND json_extract(readfile('qa6_cli_q.json'),'$.accounts[0].status')='per_model' AND (SELECT json_extract(value,'$.cooldown_active') FROM json_each(readfile('qa6_cli_q.json'),'$.accounts[0].models') WHERE json_extract(value,'$.model')='gpt-6.3-astra')=0 AND (SELECT json_extract(value,'$.headroom_pct') FROM json_each(readfile('qa6_cli_q.json'),'$.accounts[0].models') WHERE json_extract(value,'$.model')='gpt-6.2-sol')=95"
+printf '%s\n' '{"jsonrpc":"2.0","id":601,"method":"tools/call","params":{"name":"broute_quota","arguments":{}}}' | BROUTE_USAGE_SNAPSHOT="$root/qa6_mixed_usage.json" "$bin" mcp --instance "a:codex:$root/qa6_mixed_logs" >qa6_mcp_q_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa6_mcp_q_raw'),'$.result.content[0].text');" >qa6_mcp_q.json
+check_sql "json_array_length(readfile('qa6_mcp_q.json'),'$.accounts')=1 AND json_extract(readfile('qa6_mcp_q.json'),'$.accounts[0].status')='per_model' AND (SELECT json_extract(value,'$.cooldown_active') FROM json_each(readfile('qa6_mcp_q.json'),'$.accounts[0].models') WHERE json_extract(value,'$.model')='gpt-6.3-astra')=0"
+for qrt in qa6_cli_q.json qa6_mcp_q.json; do
+    "$bin" pick --task fix --quota-json "$qrt" --json >"qa6_pick_${qrt}"
+    check_sql "json_extract(readfile('qa6_pick_${qrt}'),'$.status')='ok' AND json_extract(readfile('qa6_pick_${qrt}'),'$.model')='gpt-6.2-sol' AND json_extract(readfile('qa6_pick_${qrt}'),'$.quota_headroom_pct')=95"
+    "$bin" plan --tasks fix --quota-json "$qrt" --json >"qa6_plan_${qrt}"
+    check_sql "json_extract(readfile('qa6_plan_${qrt}'),'$.assignments[0].builder.model')='gpt-6.2-sol' AND COALESCE(json_extract(readfile('qa6_plan_${qrt}'),'$.assignments[0].builder.status'),'')!='unassigned'"
+    printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":602,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"fix\",\"quota_json\":\"$root/$qrt\"}}}" | "$bin" mcp >"qa6_mcp_pick_${qrt}_raw"
+    sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa6_mcp_pick_${qrt}_raw'),'$.result.content[0].text');" >"qa6_mcp_pick_${qrt}"
+    check_sql "json_extract(readfile('qa6_mcp_pick_${qrt}'),'$.status')='ok' AND json_extract(readfile('qa6_mcp_pick_${qrt}'),'$.model')='gpt-6.2-sol' AND json_extract(readfile('qa6_mcp_pick_${qrt}'),'$.quota_headroom_pct')=95"
+    printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":603,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_plan\",\"arguments\":{\"tasks\":[\"fix\"],\"quota_json\":\"$root/$qrt\"}}}" | "$bin" mcp >"qa6_mcp_plan_${qrt}_raw"
+    sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa6_mcp_plan_${qrt}_raw'),'$.result.content[0].text');" >"qa6_mcp_plan_${qrt}"
+    check_sql "json_extract(readfile('qa6_mcp_plan_${qrt}'),'$.assignments[0].builder.model')='gpt-6.2-sol' AND COALESCE(json_extract(readfile('qa6_mcp_plan_${qrt}'),'$.assignments[0].builder.status'),'')!='unassigned'"
+done
+printf '%s\n' '{"version":"0.8.0","window_hours":5,"weekly_days":7,"generated_at":"2026-12-31T00:00:00Z","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1,"entries":[{"instance_id":"a","account_pool":"p","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":0,"cooldown_active":true,"resets_at":"2099-01-01T00:00:00Z"},{"instance_id":"a","account_pool":"p","provider":"codex","model":"gpt-6.2-sol","quota_source":"snapshot","headroom_pct":95}]}' >qa6_cd0_in.json
+"$bin" quota --no-supersede --merge-quota qa6_cd0_in.json --usage-snapshot qa6_mixed_usage.json --json >qa6_cd0_out.json
+"$bin" pick --task fix --quota-json qa6_cd0_out.json --json >qa6_cd0_pick
+check_sql "json_extract(readfile('qa6_cd0_pick'),'$.status')='unavailable' AND json_extract(readfile('qa6_cd0_pick'),'$.model')=''"
+"$bin" plan --tasks fix --quota-json qa6_cd0_out.json --json >qa6_cd0_plan
+check_sql "json_extract(readfile('qa6_cd0_plan'),'$.assignments[0].builder.model')='' AND json_extract(readfile('qa6_cd0_plan'),'$.assignments[0].builder.status')='unassigned'"
+printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":604,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"fix\",\"quota_json\":\"$root/qa6_cd0_out.json\"}}}" | "$bin" mcp >qa6_cd0_mcp_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa6_cd0_mcp_raw'),'$.result.content[0].text');" >qa6_cd0_mcp
+check_sql "json_extract(readfile('qa6_cd0_mcp'),'$.status')='unavailable' AND json_extract(readfile('qa6_cd0_mcp'),'$.model')=''"
+checks=$((checks + 13))
+
+# QA-6b. Astra Re-Check #5 Bug 2: expired 98% quota entry (reset in 2020) merged with empty schema-1 usage snapshot stays unknown (never resurrected at 100%) so live q at 65% wins in quota/pick/plan/MCP.
+printf '%s\n' '{"version":"0.8.0","window_hours":5,"weekly_days":7,"generated_at":"2026-12-31T00:00:00Z","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1,"entries":[{"instance_id":"stale_hi","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":98,"resets_at":"2020-01-01T00:00:00Z"},{"instance_id":"q","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":65,"resets_at":"2099-01-01T00:00:00Z"}]}' >qa6_exp98_in.json
+printf '%s\n' '{"schema":1,"accounts":[]}' >qa6_empty_u.json
+"$bin" quota --no-supersede --merge-quota qa6_exp98_in.json --usage-snapshot qa6_empty_u.json --json >qa6_exp98_q.json
+check_sql "json_array_length(readfile('qa6_exp98_q.json'),'$.accounts')=2 AND (SELECT json_extract(value,'$.status') FROM json_each(readfile('qa6_exp98_q.json'),'$.accounts') WHERE json_extract(value,'$.shared_pool')='stale_hi')='unknown' AND (SELECT json_type(value,'$.headroom_pct') FROM json_each(readfile('qa6_exp98_q.json'),'$.accounts') WHERE json_extract(value,'$.shared_pool')='stale_hi')='null' AND (SELECT json_extract(value,'$.headroom_pct') FROM json_each(readfile('qa6_exp98_q.json'),'$.accounts') WHERE json_extract(value,'$.shared_pool')='q')=65"
+"$bin" pick --task 'build multi-file auth architecture' --quota-json qa6_exp98_q.json --usage-snapshot qa6_empty_u.json --json >qa6_exp98_pick
+check_sql "json_extract(readfile('qa6_exp98_pick'),'$.status')='ok' AND json_extract(readfile('qa6_exp98_pick'),'$.instance_id')='q' AND json_extract(readfile('qa6_exp98_pick'),'$.quota_headroom_pct')=65"
+"$bin" plan --tasks 'build multi-file auth architecture' --quota-json qa6_exp98_q.json --usage-snapshot qa6_empty_u.json --json >qa6_exp98_plan
+check_sql "json_extract(readfile('qa6_exp98_plan'),'$.assignments[0].builder.shared_pool')='q' AND json_extract(readfile('qa6_exp98_plan'),'$.assignments[0].builder.headroom_pct')=65 AND json_extract(readfile('qa6_exp98_plan'),'$.assignments[0].builder.risk')='green'"
+printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":605,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"build multi-file auth architecture\",\"quota_json\":\"$root/qa6_exp98_q.json\"}}}" | BROUTE_USAGE_SNAPSHOT="$root/qa6_empty_u.json" "$bin" mcp >qa6_exp98_mcp_pick_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa6_exp98_mcp_pick_raw'),'$.result.content[0].text');" >qa6_exp98_mcp_pick
+check_sql "json_extract(readfile('qa6_exp98_mcp_pick'),'$.status')='ok' AND json_extract(readfile('qa6_exp98_mcp_pick'),'$.instance_id')='q' AND json_extract(readfile('qa6_exp98_mcp_pick'),'$.quota_headroom_pct')=65"
+printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":606,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_plan\",\"arguments\":{\"tasks\":[\"build multi-file auth architecture\"],\"quota_json\":\"$root/qa6_exp98_q.json\"}}}" | BROUTE_USAGE_SNAPSHOT="$root/qa6_empty_u.json" "$bin" mcp >qa6_exp98_mcp_plan_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa6_exp98_mcp_plan_raw'),'$.result.content[0].text');" >qa6_exp98_mcp_plan
+check_sql "json_extract(readfile('qa6_exp98_mcp_plan'),'$.assignments[0].builder.shared_pool')='q' AND json_extract(readfile('qa6_exp98_mcp_plan'),'$.assignments[0].builder.headroom_pct')=65 AND json_extract(readfile('qa6_exp98_mcp_plan'),'$.assignments[0].builder.risk')='green'"
+checks=$((checks + 5))
+
 printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3 and QA Audit checks passed\n'
 printf 'PASS %s release checks\n' "$checks"

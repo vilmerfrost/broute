@@ -250,15 +250,26 @@ pub fn apply_usage(data: UsageSnapshot, id: str, provider: str, mapped: str,
         }
     }
     if max_used < 0.0 { return }
+    let preserve_cooldown = reading.limited || (reading.cooldown && reading.source != "provider")
     reading.pct = round2(100.0 - max_used)
     reading.reset = reset
     reading.source = "snapshot"
     reading.at = at
-    reading.cooldown = reading.limited || max_used >= 100.0
+    reading.cooldown = preserve_cooldown
 }
 
 pub fn overlay_usage(data: UsageSnapshot, policy: Option<PolicyConfig>, now: i64, mut rows: Vec<QuotaEntry>) {
-    if data.schema != 1u64 { return }
+    if data.schema != 1u64 {
+        for i in 0u64..rows.len() {
+            if quota_entry_expired(rows[i], now) {
+                rows[i].quota_source = "unknown"
+                rows[i].resets_in_min = .None
+                rows[i].cooldown_active = false
+                rows[i].rate_limited = false
+            }
+        }
+        return
+    }
     let pool_map = build_pool_identity_map(
         Vec.new<InstanceConfig>(),
         .Some(QuotaSnapshot { entries: rows.clone() }),
@@ -269,8 +280,14 @@ pub fn overlay_usage(data: UsageSnapshot, policy: Option<PolicyConfig>, now: i64
         let e = rows[i]
         let id = if e.provider_instance_id != "" { e.provider_instance_id.clone() } else { e.instance_id.clone() }
         let expired = quota_entry_expired(e, now)
-        let r = QuotaReading { pct: e.headroom_pct, source: e.quota_source.clone(), reset: if expired { .None } else { e.resets_at.clone() },
-            at: e.reading_ns, limited: !expired && e.rate_limited, cooldown: !expired && e.cooldown_active }
+        let r = QuotaReading {
+            pct: e.headroom_pct,
+            source: if expired { "unknown" } else { e.quota_source.clone() },
+            reset: if expired { .None } else { e.resets_at.clone() },
+            at: if expired { 0i64 } else { e.reading_ns },
+            limited: !expired && e.rate_limited,
+            cooldown: !expired && e.cooldown_active,
+        }
         let eff = effective_entry_pool(e, policy, pool_map)
         let mapped = if eff != "" && (eff != default_pool(id, e.provider) || pool_override(policy, id, e.instance_id) != "") {
             eff
@@ -287,6 +304,12 @@ pub fn overlay_usage(data: UsageSnapshot, policy: Option<PolicyConfig>, now: i64
             rows[i].resets_in_min = reset_minutes(usage_time(r.reset), now)
             rows[i].resets_at = r.reset
             rows[i].cooldown_active = r.cooldown
+            if expired { rows[i].rate_limited = false }
+        } else if expired {
+            rows[i].quota_source = "unknown"
+            rows[i].resets_in_min = .None
+            rows[i].cooldown_active = false
+            rows[i].rate_limited = false
         }
         i = i + 1u64
     }

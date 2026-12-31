@@ -2570,3 +2570,177 @@ test "qa_recheck4_cross_provider_isolation_and_spin_expired_windows" {
         assert rep5c.alerts[0u64].recovery_detail == "switch_account -> q (65.0% headroom)"
     }
 }
+
+test "qa_recheck5_mixed_headroom_roundtrip_and_expired_overlay" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/qa_recheck5_home")
+        let now_ts = format_ns_rfc3339(std.time.wall_ns())
+
+        // Bug 1: Mixed-headroom pool (Astra 0% without cooldown, Sol 95%) via usage snapshot overlaid by
+        // CLI `broute quota --json` AND MCP `broute_quota` MUST NOT synthesize cooldown_active=true on Astra.
+        let mixed_log = "{\"timestamp\":\"${now_ts}\",\"type\":\"token_usage_record\",\"payload\":{\"model\":\"gpt-6.3-astra\",\"usage\":{\"input_tokens\":500}}}\n"
+        mixed_log.push("{\"timestamp\":\"${now_ts}\",\"type\":\"token_usage_record\",\"payload\":{\"model\":\"gpt-6.2-sol\",\"usage\":{\"input_tokens\":500}}}\n")
+        write_fixture("/qa5/mixed_logs/s.jsonl", mixed_log)?
+        let mixed_usage = r#"{"schema":1,"collected_at":"2026-12-31T00:00:00Z","accounts":[
+            {"id":"a","provider":"codex","status":"ok","windows":[
+                {"kind":"session","used_percent":5,"resets_at":"2099-01-01T00:00:00Z"},
+                {"kind":"model","model":"gpt-6.3-astra","used_percent":100,"resets_at":"2099-01-01T00:00:00Z"}
+            ]}
+        ]}"#
+        write_fixture("/qa5/mixed_usage.json", mixed_usage)?
+
+        // CLI quota --json round-trip
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["quota", "--no-supersede", "--no-cache", "--instance", "a:codex:/qa5/mixed_logs", "--usage-snapshot", "/qa5/mixed_usage.json", "--json"]) == 0u8
+        let cli_q_raw = std.sys.Stdio.Capture.stdout_text()?
+        let cli_q = std.json.decode<QuotaReport>(cli_q_raw)?
+        assert cli_q.accounts.len() == 1u64 && cli_q.accounts[0u64].status == "per_model"
+        let saw_astra_0 = false
+        let saw_sol_95 = false
+        for m in cli_q.accounts[0u64].models {
+            if m.model == "gpt-6.3-astra" {
+                assert m.headroom_pct == .Some(0.0) && m.status == "blocked" && !m.cooldown_active && !m.rate_limited
+                saw_astra_0 = true
+            } else if m.model == "gpt-6.2-sol" {
+                assert m.headroom_pct == .Some(95.0) && m.status == "ok" && !m.cooldown_active && !m.rate_limited
+                saw_sol_95 = true
+            }
+        }
+        assert saw_astra_0 && saw_sol_95
+        write_fixture("/qa5/cli_quota_out.json", cli_q_raw)?
+
+        // MCP broute_quota round-trip
+        std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "/qa5/mixed_usage.json")
+        let mcp_q_cfg = McpConfig {
+            stats_path: "", alerts_dir: "",
+            instances: [InstanceConfig { id: "a", provider: "codex", dir: "/qa5/mixed_logs", enabled: true }],
+            has_explicit_instances: true, policy_path: "",
+        }
+        let .Some(rq_mcp) = handle_mcp_request(mcp_q_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":551,"method":"tools/call","params":{"name":"broute_quota","arguments":{}}}"#) else { assert false; return }
+        let mcp_q_raw = mcp_tool_text(rq_mcp)?
+        let mcp_q = std.json.decode<QuotaReport>(mcp_q_raw)?
+        assert mcp_q.accounts.len() == 1u64 && mcp_q.accounts[0u64].status == "per_model"
+        for m in mcp_q.accounts[0u64].models {
+            assert !m.cooldown_active && !m.rate_limited
+        }
+        write_fixture("/qa5/mcp_quota_out.json", mcp_q_raw)?
+        std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "")
+
+        // Reload BOTH CLI and MCP quota JSON outputs into CLI pick/plan AND MCP broute_pick/broute_plan -> Sol stays selectable at 95%!
+        let mcp_empty = McpConfig { stats_path: "", alerts_dir: "", instances: Vec.new<InstanceConfig>(), has_explicit_instances: false, policy_path: "" }
+        for qfile in ["/qa5/cli_quota_out.json", "/qa5/mcp_quota_out.json"] {
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["pick", "--task", "fix", "--quota-json", qfile.clone(), "--json"]) == 0u8
+            let pk = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert pk.status == "ok" && pk.model == "gpt-6.2-sol" && pk.quota_headroom_pct == .Some(95.0)
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["plan", "--tasks", "fix", "--quota-json", qfile.clone(), "--json"]) == 0u8
+            let pl = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert pl.assignments[0u64].builder.model == "gpt-6.2-sol" && pl.assignments[0u64].builder.status != "unassigned"
+
+            let req_p = "{\"jsonrpc\":\"2.0\",\"id\":552,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"fix\",\"quota_json\":\"${qfile}\"}}}"
+            let .Some(rp) = handle_mcp_request(mcp_empty, .None, .None, req_p) else { assert false; return }
+            let mp = std.json.decode<McpPickPayload>(mcp_tool_text(rp)?)?
+            assert mp.status == "ok" && mp.model == "gpt-6.2-sol" && mp.quota_headroom_pct == .Some(95.0)
+
+            let req_pl = "{\"jsonrpc\":\"2.0\",\"id\":553,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_plan\",\"arguments\":{\"tasks\":[\"fix\"],\"quota_json\":\"${qfile}\"}}}"
+            let .Some(rpl) = handle_mcp_request(mcp_empty, .None, .None, req_pl) else { assert false; return }
+            let mpl = std.json.decode<PlanReport>(mcp_tool_text(rpl)?)?
+            assert mpl.assignments[0u64].builder.model == "gpt-6.2-sol" && mpl.assignments[0u64].builder.status != "unassigned"
+        }
+
+        // Bug 1 control: explicit cooldown_active:true at 0% on Astra survives quota merge+overlay and STILL blocks Sol!
+        let cd_zero_in = r#"{"version":"0.8.0","window_hours":5,"weekly_days":7,"generated_at":"2026-12-31T00:00:00Z","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1,"entries":[
+            {"instance_id":"a","account_pool":"p","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":0,"cooldown_active":true,"resets_at":"2099-01-01T00:00:00Z"},
+            {"instance_id":"a","account_pool":"p","provider":"codex","model":"gpt-6.2-sol","quota_source":"snapshot","headroom_pct":95}
+        ]}"#
+        write_fixture("/qa5/cd_zero_in.json", cd_zero_in)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["quota", "--no-supersede", "--merge-quota", "/qa5/cd_zero_in.json", "--usage-snapshot", "/qa5/mixed_usage.json", "--json"]) == 0u8
+        let cd_q_raw = std.sys.Stdio.Capture.stdout_text()?
+        write_fixture("/qa5/cd_zero_out.json", cd_q_raw)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "fix", "--quota-json", "/qa5/cd_zero_out.json", "--json"]) == 0u8
+        let cd_pk = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert cd_pk.status == "unavailable" && cd_pk.model == ""
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["plan", "--tasks", "fix", "--quota-json", "/qa5/cd_zero_out.json", "--json"]) == 0u8
+        let cd_pl = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert cd_pl.assignments[0u64].builder.model == "" && cd_pl.assignments[0u64].builder.status == "unassigned"
+
+        let .Some(rcdp) = handle_mcp_request(mcp_empty, .None, .None, r#"{"jsonrpc":"2.0","id":554,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix","quota_json":"/qa5/cd_zero_out.json"}}}"#) else { assert false; return }
+        let mcdp = std.json.decode<McpPickPayload>(mcp_tool_text(rcdp)?)?
+        assert mcdp.status == "unavailable" && mcdp.model == ""
+
+        // Bug 2: Expired 98% quota entry (reset in 2020) merged with an empty schema-1 usage snapshot
+        // MUST NOT resurrect at 100% / "ok"; it must be marked "unknown" so live q at 65% ALWAYS wins!
+        let exp98_in = r#"{"version":"0.8.0","window_hours":5,"weekly_days":7,"generated_at":"2026-12-31T00:00:00Z","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1,"entries":[
+            {"instance_id":"stale_hi","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":98,"resets_at":"2020-01-01T00:00:00Z"},
+            {"instance_id":"q","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":65,"resets_at":"2099-01-01T00:00:00Z"}
+        ]}"#
+        let empty_u = r#"{"schema":1,"accounts":[]}"#
+        write_fixture("/qa5/exp98_in.json", exp98_in)?
+        write_fixture("/qa5/empty_u.json", empty_u)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["quota", "--no-supersede", "--merge-quota", "/qa5/exp98_in.json", "--usage-snapshot", "/qa5/empty_u.json", "--json"]) == 0u8
+        let exp_q_raw = std.sys.Stdio.Capture.stdout_text()?
+        let exp_q = std.json.decode<QuotaReport>(exp_q_raw)?
+        assert exp_q.accounts.len() == 2u64
+        let saw_stale_unk = false
+        let saw_q_65 = false
+        for acc in exp_q.accounts {
+            if acc.shared_pool == "stale_hi" {
+                assert acc.status == "unknown" && acc.headroom_pct.is_none() && acc.quota_source == "unknown"
+                assert acc.models.len() == 1u64 && acc.models[0u64].status == "unknown"
+                assert acc.models[0u64].headroom_pct.is_none() && acc.models[0u64].resets_at == .Some("2020-01-01T00:00:00Z")
+                saw_stale_unk = true
+            } else if acc.shared_pool == "q" {
+                assert acc.status == "ok" && acc.headroom_pct == .Some(65.0) && acc.risk == "green"
+                saw_q_65 = true
+            }
+        }
+        assert saw_stale_unk && saw_q_65
+        write_fixture("/qa5/exp98_out.json", exp_q_raw)?
+
+        // CLI pick & plan select live q at 65% over stale_hi
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "build multi-file auth architecture", "--quota-json", "/qa5/exp98_out.json", "--usage-snapshot", "/qa5/empty_u.json", "--json"]) == 0u8
+        let exp_pk = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert exp_pk.status == "ok" && exp_pk.instance_id == "q" && exp_pk.shared_pool == "q" && exp_pk.quota_headroom_pct == .Some(65.0)
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["plan", "--tasks", "build multi-file auth architecture", "--quota-json", "/qa5/exp98_out.json", "--usage-snapshot", "/qa5/empty_u.json", "--json"]) == 0u8
+        let exp_pl = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert exp_pl.assignments[0u64].builder.shared_pool == "q" && exp_pl.assignments[0u64].builder.headroom_pct == .Some(65.0) && exp_pl.assignments[0u64].builder.risk == "green"
+
+        // MCP broute_pick & broute_plan select live q at 65% over stale_hi
+        std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "/qa5/empty_u.json")
+        let .Some(re_p) = handle_mcp_request(mcp_empty, .None, .None, r#"{"jsonrpc":"2.0","id":555,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"build multi-file auth architecture","quota_json":"/qa5/exp98_out.json"}}}"#) else { assert false; return }
+        let me_p = std.json.decode<McpPickPayload>(mcp_tool_text(re_p)?)?
+        assert me_p.status == "ok" && me_p.instance_id == "q" && me_p.quota_headroom_pct == .Some(65.0)
+
+        let .Some(re_pl) = handle_mcp_request(mcp_empty, .None, .None, r#"{"jsonrpc":"2.0","id":556,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["build multi-file auth architecture"],"quota_json":"/qa5/exp98_out.json"}}}"#) else { assert false; return }
+        let me_pl = std.json.decode<PlanReport>(mcp_tool_text(re_pl)?)?
+        assert me_pl.assignments[0u64].builder.shared_pool == "q" && me_pl.assignments[0u64].builder.headroom_pct == .Some(65.0) && me_pl.assignments[0u64].builder.risk == "green"
+
+        // Spin-check enrichment on the reloaded quota report selects live q (65.0% headroom) over stale_hi
+        let exp_snap = load_quota_snapshot("/qa5/exp98_out.json")?
+        let exp_spin = SpinReport {
+            hours: 24u64, files_scanned: 1u64, bytes_scanned: 100u64, elapsed_ms: 1.0,
+            alerts: [SpinAlert {
+                kind: "QUOTA_BACKOFF", spin_mode: "quota_backoff", signature: "429:3x",
+                instance_id: "p", provider: "claude", model: "claude-opus-5-6", bucket: "tight_fix",
+                session_tag: "t55", metric: 3u64, tool: "api", action: "switch_account",
+                recommended_action: "switch_account", recovery_detail: "switch_account -> fallback",
+                diagnosis: "429", suggested_fallback: "gpt-6.3-astra",
+            }],
+        }
+        enrich_spin_report_pools(mut exp_spin, .Some(exp_snap), std.json.decode<UsageSnapshot>(empty_u)?, Vec.new<InstanceConfig>(), .None)
+        assert exp_spin.alerts[0u64].recovery_detail == "switch_account -> q (65.0% headroom)"
+        std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "")
+    }
+}
