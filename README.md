@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/vilmerfrost/broute.svg)](https://bloodpkg.org/pkg/vilmerfrost/broute/)
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="logo/wordmark-dark.svg">
   <img src="logo/wordmark-light.svg" alt="broute" height="56">
