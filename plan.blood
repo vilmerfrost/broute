@@ -25,6 +25,8 @@ pub struct PlanRoleAssignment {
     pub confidence_badge: str = "low",
     pub headroom_pct: Option<f64> = .None,
     pub risk: str = "green",
+    @std.Json(omit_empty)
+    pub status: str = "",
 }
 
 @derive(std.Eq, std.Json)
@@ -62,28 +64,68 @@ pub struct PlanReport {
     pub elapsed_ms: f64,
     pub assignments: Vec<PlanAssignment>,
     pub pools: Vec<PlanPoolSummary>,
+    pub warnings: Vec<str> = Vec.new<str>(),
     @std.Json(omit_empty)
     pub follow_ups: Vec<str> = Vec.new<str>(),
 }
 
-pub fn parse_plan_tasks_text(raw: str) -> Vec<PlanTaskInput> {
+priv fn parse_plan_task_array(mut arr: std.json.Cursor) -> Vec<PlanTaskInput> fails { std.Malformed, std.json.Bad } {
+    let out = Vec.new<PlanTaskInput>()
+    while arr.next_elem()? is .Some(el) {
+        let ek = el.kind()?
+        if ek is .Str {
+            let s = el.as_str()?.trim()
+            if s == "" { fail std.Malformed { at: 0u64 } }
+            out.push(PlanTaskInput { task: s })
+        } else if ek is .Object {
+            let tf = el.opt_field("task")?
+            let .Some(tcur) = tf else { fail std.Malformed { at: 0u64 } }
+            if !(tcur.kind()? is .Str) { fail std.Malformed { at: 0u64 } }
+            let item = el.decode<PlanTaskInput>()?
+            let trimmed_task = item.task.trim()
+            if trimmed_task == "" { fail std.Malformed { at: 0u64 } }
+            item.task = trimmed_task
+            out.push(move item)
+        } else {
+            fail std.Malformed { at: 0u64 }
+        }
+    }
+    if out.is_empty() { fail std.Malformed { at: 0u64 } }
+    out
+}
+
+pub fn parse_plan_tasks_strict(raw: str, force_json: bool) -> Vec<PlanTaskInput> fails { std.Malformed, std.json.Bad } {
     let trimmed = raw.trim()
-    if trimmed == "" { return Vec.new<PlanTaskInput>() }
-    if trimmed.starts_with("[") {
-        let rich: Option<Vec<PlanTaskInput>> = try { .Some(std.json.decode<Vec<PlanTaskInput>>(trimmed)?) } catch {
-            std.json.Bad { .. } => .None
-        }
-        if rich is .Some(items) && !items.is_empty() { return items }
-        let plain: Option<Vec<str>> = try { .Some(std.json.decode<Vec<str>>(trimmed)?) } catch {
-            std.json.Bad { .. } => .None
-        }
-        if plain is .Some(items) {
-            let out = Vec.new<PlanTaskInput>()
-            for t in items {
-                let s = t.trim()
-                if s != "" { out.push(PlanTaskInput { task: s }) }
+    if trimmed == "" {
+        if force_json { fail std.Malformed { at: 0u64 } }
+        return Vec.new<PlanTaskInput>()
+    }
+    let as_json = force_json || trimmed.starts_with("[") || trimmed.starts_with("{")
+    if as_json {
+        let cur = std.json.Cursor.new(trimmed)
+        let kind = cur.kind()?
+        if kind is .Array {
+            let items = parse_plan_task_array(mut cur)?
+            let rest: view str = trimmed[cur.offset()..trimmed.len()]
+            if rest.trim() != "" { fail std.Malformed { at: cur.offset() } }
+            return items
+        } else if kind is .Object {
+            if cur.opt_field("tasks")? is .Some(tarr) {
+                if !(tarr.kind()? is .Array) { fail std.Malformed { at: 0u64 } }
+                let arr = tarr
+                let items = parse_plan_task_array(mut arr)?
+                return items
             }
-            return out
+            let tf = cur.opt_field("task")?
+            let .Some(tcur) = tf else { fail std.Malformed { at: 0u64 } }
+            if !(tcur.kind()? is .Str) { fail std.Malformed { at: 0u64 } }
+            let item = std.json.decode<PlanTaskInput>(trimmed)?
+            let trimmed_task = item.task.trim()
+            if trimmed_task == "" { fail std.Malformed { at: 0u64 } }
+            item.task = trimmed_task
+            return [item]
+        } else {
+            fail std.Malformed { at: 0u64 }
         }
     }
     let out = Vec.new<PlanTaskInput>()
@@ -131,25 +173,67 @@ priv fn candidate_provider_id(instances: Vec<InstanceConfig>, quota: Option<Quot
     inst_id.clone()
 }
 
+priv fn pool_known_headroom(
+    candidates: Vec<PickCandidate>,
+    quota: Option<QuotaSnapshot>,
+) -> Map<str, f64> {
+    let mins = Map.new<str, f64>()
+    for c in candidates {
+        if c.quota_headroom_pct is .Some(h) {
+            let pk = effective_pool_key(c)
+            if mins.lookup(pk) is .Some(cur) {
+                if h < cur { mins.insert(pk, h) }
+            } else {
+                mins.insert(pk, h)
+            }
+        }
+    }
+    if quota is .Some(snap) {
+        for e in snap.entries {
+            let st = quota_status(e.quota_source, e.headroom_pct, e.cooldown_active)
+            if st == "unknown" { continue }
+            let keys: Vec<str> = [pool_label(e), e.instance_id.clone()]
+            for k in keys {
+                if k == "" { continue }
+                if mins.lookup(k) is .Some(cur) {
+                    if e.headroom_pct < cur { mins.insert(k.clone(), e.headroom_pct) }
+                } else {
+                    mins.insert(k.clone(), e.headroom_pct)
+                }
+            }
+        }
+    }
+    mins
+}
+
 priv fn wave_candidate_score(
     c: PickCandidate,
+    eff_headroom: Option<f64>,
     load: u64,
     burn: f64,
     risk: str,
 ) -> f64 {
     let base: f64 = c.score
-    // Progressive load penalty spreads parallel waves across healthy sibling & peer pools.
-    let load_pen: f64 = load.to_f64() * 0.08
-    let pressure_pen: f64 = 0.0
-    if c.quota_headroom_pct is .Some(h) {
-        let step: f64 = if risk == "red" || risk == "amber" { 15.0 } else { 12.0 }
-        let proj: f64 = std.num.max(0.0, h - load.to_f64() * step)
-        if proj < 15.0 { pressure_pen = 0.20 }
-        else if proj < 30.0 { pressure_pen = 0.10 }
-        else if proj < 50.0 { pressure_pen = 0.03 }
+    // Spread load proportionally to remaining headroom and strongly avoid draining low-headroom pools.
+    let load_pen: f64 = load.to_f64() * 0.03
+    let headroom_adj: f64 = 0.075
+    if eff_headroom is .Some(h) {
+        let step: f64 = if risk == "red" || risk == "amber" { 12.0 } else { 10.0 }
+        let proj_before: f64 = std.num.max(0.0, h - load.to_f64() * step)
+        let proj_after: f64 = std.num.max(0.0, h - (load + 1u64).to_f64() * step)
+        headroom_adj = (proj_before / 100.0) * 0.15
+        if h <= 10.0 || proj_after <= 0.0 {
+            headroom_adj = headroom_adj - 0.80 - load.to_f64() * 0.50
+        } else if proj_before < 15.0 {
+            headroom_adj = headroom_adj - 0.50
+        } else if proj_before < 25.0 {
+            headroom_adj = headroom_adj - 0.25
+        } else if proj_before < 40.0 {
+            headroom_adj = headroom_adj - 0.10
+        }
     }
     let burn_pen = if burn >= 40000.0 { 0.06 } else if burn >= 15000.0 { 0.02 } else { 0.0 }
-    base - load_pen - pressure_pen - burn_pen
+    base + headroom_adj - load_pen - burn_pen
 }
 
 priv fn pick_wave_slot(
@@ -167,42 +251,55 @@ priv fn pick_wave_slot(
     }
     if eligible.is_empty() { return (.None, "no eligible candidate available") }
 
-    let under_cap = Vec.new<PickCandidate>()
-    if max_per_pool > 0u64 {
+    let pool_set = if max_per_pool > 0u64 {
+        let under_cap = Vec.new<PickCandidate>()
         for c in eligible {
             let load = pool_loads.lookup(effective_pool_key(c)) ?? 0u64
             if load < max_per_pool { under_cap.push(c.clone()) }
         }
-    }
-    let note = ""
-    let pool_set = if max_per_pool > 0u64 && !under_cap.is_empty() {
+        if under_cap.is_empty() {
+            return (.None, "capacity_exceeded: all eligible pools reached --max-per-pool=${max_per_pool}")
+        }
         under_cap
     } else {
-        if max_per_pool > 0u64 { note = "all pools reached --max-per-pool; overflowed to best available" }
         eligible
     }
 
+    let pool_mins = pool_known_headroom(candidates, quota)
     let best_idx = 0u64
     let best_val = -1000.0
+    let best_headroom = -1.0
     let best_load = 999999u64
     let i = 0u64
     while i < pool_set.len() {
         let c = pool_set[i]
         let pk = effective_pool_key(c)
         let load = pool_loads.lookup(pk) ?? 0u64
+        let eff_h: Option<f64> = match c.quota_headroom_pct {
+            .Some(h) => match pool_mins.lookup(pk) {
+                .Some(pm) => .Some(std.num.min(h, pm)),
+                .None => .Some(h),
+            },
+            .None => pool_mins.lookup(pk),
+        }
         let (burn, tok5) = candidate_burn(quota, c)
         let cap5 = model_soft_caps(c.model).0
-        let eta = compute_pool_eta_minutes(c.quota_headroom_pct, burn, tok5, cap5, c.cooldown_active)
-        let risk = compute_pool_risk(c.status, c.quota_headroom_pct, eta, c.resets_in_min, c.recent_429, burn)
-        let val = wave_candidate_score(c, load, burn, risk)
-        if i == 0u64 || val > best_val + 0.0001 || (val >= best_val - 0.0001 && load < best_load) {
+        let eta = compute_pool_eta_minutes(eff_h, burn, tok5, cap5, c.cooldown_active)
+        let risk = compute_pool_risk(c.status, eff_h, eta, c.resets_in_min, c.recent_429, burn)
+        let val = wave_candidate_score(c, eff_h, load, burn, risk)
+        let hr = eff_h ?? 50.0
+        let better = i == 0u64
+            || val > best_val + 0.0001
+            || (val >= best_val - 0.0001 && (hr > best_headroom + 0.01 || (hr >= best_headroom - 0.01 && load < best_load)))
+        if better {
             best_idx = i
             best_val = val
+            best_headroom = hr
             best_load = load
         }
         i = i + 1u64
     }
-    (.Some(pool_set[best_idx].clone()), note)
+    (.Some(pool_set[best_idx].clone()), "")
 }
 
 priv fn record_pool_use(
@@ -239,7 +336,7 @@ priv fn record_pool_use(
     }
     let total_load = pools[idx].assigned_builders + pools[idx].assigned_qa
     if pools[idx].headroom_pct is .Some(h) {
-        let step = if risk == "red" || risk == "amber" { 15.0 } else { 12.0 }
+        let step = if risk == "red" || risk == "amber" { 12.0 } else { 10.0 }
         pools[idx].projected_headroom_pct = .Some(round1(std.num.max(0.0, h - total_load.to_f64() * step)))
     }
     risk
@@ -263,6 +360,7 @@ pub fn run_wave_plan(
     let pool_idx = Map.new<str, u64>()
     let pools = Vec.new<PlanPoolSummary>()
     let assignments = Vec.new<PlanAssignment>()
+    let warnings = Vec.new<str>()
 
     for i in 0u64..tasks.len() {
         let t = tasks[i]
@@ -300,10 +398,15 @@ pub fn run_wave_plan(
                     risk: risk,
                 }
             },
-            .None => PlanRoleAssignment {
-                model: "",
-                effort: picked.recommended_effort.clone(),
-                risk: "red",
+            .None => {
+                let st = if note.starts_with("capacity_exceeded") { "capacity_exceeded" } else { "unassigned" }
+                warnings.push("task #${i + 1u64} builder unassigned (${st}): ${note}")
+                PlanRoleAssignment {
+                    model: "",
+                    effort: picked.recommended_effort.clone(),
+                    risk: "red",
+                    status: st,
+                }
             },
         }
 
@@ -329,7 +432,7 @@ pub fn run_wave_plan(
                 matrix,
                 qa_req,
             )
-            let (qa_opt, _qa_note) = pick_wave_slot(qa_pick.candidates, pool_loads, quota, max_per_pool, builder.model)
+            let (qa_opt, qa_note) = pick_wave_slot(qa_pick.candidates, pool_loads, quota, max_per_pool, builder.model)
             match qa_opt {
                 .Some(qc) => {
                     let qrisk = record_pool_use(mut pools, mut pool_idx, mut pool_loads, qc, quota, true)
@@ -347,7 +450,13 @@ pub fn run_wave_plan(
                         risk: qrisk,
                     })
                 },
-                .None => .None,
+                .None => {
+                    let qst = if qa_note.starts_with("capacity_exceeded") { "capacity_exceeded" } else { "unassigned" }
+                    let qmsg = "QA unassigned (${qst}): ${qa_note}"
+                    if note == "" { note = qmsg.clone() } else { note = "${note}; ${qmsg}" }
+                    warnings.push("task #${i + 1u64} ${qmsg}")
+                    .None
+                },
             }
         } else { .None }
 
@@ -380,6 +489,7 @@ pub fn run_wave_plan(
         elapsed_ms: elapsed_ms,
         assignments: assignments,
         pools: pools,
+        warnings: warnings,
         follow_ups: follow_ups,
     }
 }
@@ -398,11 +508,15 @@ pub fn format_plan_report(rep: PlanReport, compact: bool) -> str {
     if compact {
         for a in rep.assignments {
             let b = a.builder
-            let b_slot = if b.shared_pool != "" { "${b.model}@${b.shared_pool}" } else { b.model.clone() }
+            let b_slot = if b.model == "" {
+                if b.status != "" { "(${b.status})" } else { "(unassigned)" }
+            } else if b.shared_pool != "" { "${b.model}@${b.shared_pool}" } else { b.model.clone() }
             let line = "#${a.index} ${truncate_label(a.task, 36u64)} -> ${b_slot} (${b.effort})"
             if a.qa is .Some(q) {
                 let q_slot = if q.shared_pool != "" { "${q.model}@${q.shared_pool}" } else { q.model.clone() }
                 line.push("  | QA: ${q_slot} (${q.effort})")
+            } else if rep.with_qa {
+                line.push("  | QA: (unassigned)")
             }
             out.push_str("${line}\n")
         }
@@ -417,8 +531,9 @@ pub fn format_plan_report(rep: PlanReport, compact: bool) -> str {
         out.push_str("POOL_RISK\n")
         for a in rep.assignments {
             let b = a.builder
-            let b_slot = if b.model == "" { "(unavailable)" }
-                else if b.shared_pool != "" { "${b.model} (${b.shared_pool})" }
+            let b_slot = if b.model == "" {
+                if b.status != "" { "(${b.status})" } else { "(unassigned)" }
+            } else if b.shared_pool != "" { "${b.model} (${b.shared_pool})" }
                 else { b.model.clone() }
             out.push_str(pad_right("${a.index}", 4u64))
             out.push_str(pad_right(truncate_label(a.task, 30u64), 32u64))
@@ -427,7 +542,7 @@ pub fn format_plan_report(rep: PlanReport, compact: bool) -> str {
             if rep.with_qa {
                 let q_slot = if a.qa is .Some(q) {
                     if q.shared_pool != "" { "${q.model} (${q.shared_pool})" } else { q.model.clone() }
-                } else { "(none)" }
+                } else { "(unassigned)" }
                 out.push_str(pad_right(truncate_label(q_slot, 32u64), 34u64))
             }
             let h = if b.headroom_pct is .Some(v) { "${fmt_fixed1(v)}%" } else { "unknown" }
@@ -444,6 +559,12 @@ pub fn format_plan_report(rep: PlanReport, compact: bool) -> str {
                 let eta = fmt_eta_short(p.eta_minutes)
                 out.push_str("  ${pad_right(p.shared_pool, 20u64)} builders=${p.assigned_builders}  qa=${p.assigned_qa}  headroom=${h}${proj}  eta=${eta}  risk=${p.risk}\n")
             }
+        }
+    }
+    if !rep.warnings.is_empty() {
+        out.push_str("\nWARNINGS:\n")
+        for w in rep.warnings {
+            out.push_str("  WARN: ${w}\n")
         }
     }
     if !rep.follow_ups.is_empty() {

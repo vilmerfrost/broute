@@ -78,8 +78,8 @@ priv fn pretty_json(raw: str) -> str {
     }
 }
 
-priv fn write_stderr(text: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln(text)
+priv fn write_stderr(text: str) needs { std.sys.Env, std.sys.Stdio } {
+    std.sys.Stdio.eprintln(redact_home_paths(text))
 }
 
 priv fn split_flag_eq(arg: str, flag: str) -> Option<str> {
@@ -1230,6 +1230,10 @@ priv fn cmd_plan(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
                     return 2u8
                 }
             }
+            if max_per_pool == 0u64 {
+                write_stderr("broute plan: --max-per-pool must be >= 1")
+                return 2u8
+            }
         } else if take_opt_val(args, mut i, "--role") is .Some(v) {
             default_role = v
         } else if take_opt_val(args, mut i, "--lang") is .Some(v) {
@@ -1281,14 +1285,32 @@ priv fn cmd_plan(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             write_stderr("broute plan: cannot read --file ${file_path}")
             return 1u8
         }
-        for item in parse_plan_tasks_text(raw) { tasks.push(item.clone()) }
+        let parsed: Option<Vec<PlanTaskInput>> = try {
+            .Some(parse_plan_tasks_strict(raw, bytes_ends_with_ci(file_path, ".json"))?)
+        } catch {
+            std.Malformed { .. } | std.json.Bad { .. } => .None
+        }
+        let .Some(items) = parsed else {
+            write_stderr("broute plan: invalid task input in --file ${file_path} (expected non-empty JSON task array or plain lines)")
+            return 2u8
+        }
+        for item in items { tasks.push(item.clone()) }
     }
     if read_stdin {
         let raw_opt: Option<str> = try { .Some(std.sys.Stdio.read_all_bytes(16777216u64)?.to_str()?) } catch {
             std.sys.IoError { .. } | std.Malformed { .. } => .None
         }
         if raw_opt is .Some(raw) {
-            for item in parse_plan_tasks_text(raw) { tasks.push(item.clone()) }
+            let parsed: Option<Vec<PlanTaskInput>> = try {
+                .Some(parse_plan_tasks_strict(raw, false)?)
+            } catch {
+                std.Malformed { .. } | std.json.Bad { .. } => .None
+            }
+            let .Some(items) = parsed else {
+                write_stderr("broute plan: invalid JSON task input on --stdin (expected non-empty array of non-empty task strings or {\"task\":\"...\"} objects)")
+                return 2u8
+            }
+            for item in items { tasks.push(item.clone()) }
         }
     }
     if tasks.is_empty() {
@@ -1437,7 +1459,7 @@ priv fn usage_example(cmd: str) -> str {
     }
 }
 
-priv fn cli_early_exit(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio } {
+priv fn cli_early_exit(args: Vec<str>) -> Option<u8> needs { std.sys.Env, std.sys.Stdio } {
     if args.len() == 0u64 {
         return .Some(write_stdout(usage_text()))
     }
@@ -1484,7 +1506,7 @@ priv fn cli_early_exit(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio } {
 }
 
 // Only run the suite next to this binary. Never search the caller's directory.
-priv fn release_checks() -> u8 needs { std.sys.Process, std.sys.Stdio } {
+priv fn release_checks() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
     try {
         let cmd = std.sys.command("/bin/sh")
         cmd.cwd = std.path.parent(std.sys.Process.self_path()?)?
@@ -1609,7 +1631,7 @@ priv fn run_measured(args: Vec<str>) -> u8
 test "telemetry_labels_are_constant_and_stdout_bytes_exact" {
     assert telemetry_cmd([]) == "" && telemetry_cmd(["pick", "--task", "a"]) == "pick"
     assert telemetry_cmd(["-V"]) == "version" && telemetry_cmd(["/tmp/private"]) == ""
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
         provide { StdoutBytes.Live, CountedStdio } {
             assert write_stdout("four") == 0u8 && write_stdout("é\n") == 0u8
             write_stderr("not counted")

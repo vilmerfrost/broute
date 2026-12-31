@@ -212,12 +212,12 @@ test "sota_plan_wave_multi_pool_balancing_and_cross_model_qa" {
         for a in capped.assignments { used_pools.insert(a.builder.shared_pool.clone()) }
         assert used_pools.len() == 3u64
 
-        // Verify table & compact formatting + parse_plan_tasks_text JSON & line modes.
+        // Verify table & compact formatting + parse_plan_tasks_strict JSON & line modes.
         let tbl = format_plan_report(rep, false)
         assert tbl.contains("CROSS-QA") && tbl.contains("POOL LOAD:") && tbl.contains("Explore deeper:")
         assert format_plan_report(rep, true).contains("| QA:")
-        assert parse_plan_tasks_text("[\"one\",\"two\"]").len() == 2u64
-        assert parse_plan_tasks_text("# comment\nfirst task\n\nsecond task\n").len() == 2u64
+        assert parse_plan_tasks_strict("[\"one\",\"two\"]", false)?.len() == 2u64
+        assert parse_plan_tasks_strict("# comment\nfirst task\n\nsecond task\n", false)?.len() == 2u64
 
         // Verify CLI --tasks and repeatable --task and --stdin.
         std.sys.Stdio.Capture.clear_stdout()
@@ -441,5 +441,238 @@ test "sota_mcp_exposes_plan_doctor_and_explain_cross_audit" {
         let doc_txt = extract_mcp_tool_text(handle_mcp_request(cfg, .None, .None, doc_req) ?? "")?
         let doc_res = std.json.decode<DoctorReport>(doc_txt)?
         assert doc_res.checks.len() == 7u64 && !doc_res.follow_ups.is_empty()
+    }
+}
+
+// --- Audit regression tests covering all 7 blockers + 3 polish items ---
+
+test "audit_1_plan_strict_max_per_pool_and_avoid_draining_low_headroom_pool" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        // Repro 1: 3 tasks + --with-qa + --max-per-pool 1 on 2 pools (Claude + Codex).
+        // Total pool usage (builders + qa) MUST NEVER exceed max_per_pool=1 and warnings[] must be populated.
+        let two_pools: Vec<InstanceConfig> = [
+            InstanceConfig { id: "claude-1", provider: "claude", dir: "/c1" },
+            InstanceConfig { id: "codex-1", provider: "codex", dir: "/x1" },
+        ]
+        let snap2 = QuotaSnapshot { entries: [
+            QuotaEntry { instance_id: "claude-1", provider: "claude", model: "claude-opus-5-6", quota_source: "snapshot", headroom_pct: 85.0 },
+            QuotaEntry { instance_id: "codex-1", provider: "codex", model: "gpt-6.3-astra", quota_source: "snapshot", headroom_pct: 80.0 },
+        ] }
+        let tasks3: Vec<PlanTaskInput> = [
+            PlanTaskInput { task: "task a" },
+            PlanTaskInput { task: "task b" },
+            PlanTaskInput { task: "task c" },
+        ]
+        let rep = run_wave_plan(tasks3, true, 1u64, "", "", "", .Some(snap2), .None, clone_instances(two_pools), SkillMatrix {}, UsageSnapshot {})
+        for p in rep.pools {
+            assert p.assigned_builders + p.assigned_qa <= 1u64
+        }
+        assert !rep.warnings.is_empty()
+        let saw_cap_warn = for w in rep.warnings { if w.contains("capacity_exceeded") { break true } } else { false }
+        assert saw_cap_warn
+        // Task 2 & 3 builders must be unassigned rather than silently overflowing.
+        assert rep.assignments[1u64].builder.model == ""
+        assert rep.assignments[1u64].builder.status == "capacity_exceeded"
+        assert format_plan_report(rep, false).contains("WARNINGS:")
+
+        // Repro 2: 12 tasks across 3 Codex pools at 5%, 95%, and 70% headroom.
+        // The 5% pool MUST NOT be drained while 95% and 70% pools have ample headroom!
+        let three_codex: Vec<InstanceConfig> = [
+            InstanceConfig { id: "codex-5", provider: "codex", dir: "/x5" },
+            InstanceConfig { id: "codex-95", provider: "codex", dir: "/x95" },
+            InstanceConfig { id: "codex-70", provider: "codex", dir: "/x70" },
+        ]
+        let snap12 = QuotaSnapshot { entries: [
+            QuotaEntry { instance_id: "codex-5", provider: "codex", model: "gpt-6.3-astra", quota_source: "snapshot", headroom_pct: 5.0 },
+            QuotaEntry { instance_id: "codex-95", provider: "codex", model: "gpt-6.3-astra", quota_source: "snapshot", headroom_pct: 95.0 },
+            QuotaEntry { instance_id: "codex-70", provider: "codex", model: "gpt-6.3-astra", quota_source: "snapshot", headroom_pct: 70.0 },
+        ] }
+        let tasks12 = Vec.new<PlanTaskInput>()
+        for k in 1u64..13u64 { tasks12.push(PlanTaskInput { task: "fix python module ${k}.py" }) }
+        let rep12 = run_wave_plan(tasks12, false, 0u64, "", "", "", .Some(snap12), .None, clone_instances(three_codex), SkillMatrix {}, UsageSnapshot {})
+        let low_cnt = 0u64
+        let hi95_cnt = 0u64
+        let hi70_cnt = 0u64
+        for a in rep12.assignments {
+            if a.builder.shared_pool == "codex-5" { low_cnt = low_cnt + 1u64 }
+            if a.builder.shared_pool == "codex-95" { hi95_cnt = hi95_cnt + 1u64 }
+            if a.builder.shared_pool == "codex-70" { hi70_cnt = hi70_cnt + 1u64 }
+        }
+        assert low_cnt == 0u64
+        assert hi95_cnt + hi70_cnt == 12u64
+        assert hi95_cnt >= hi70_cnt
+    }
+}
+
+test "audit_2_strict_policy_validation_rejects_corrupt_json_and_toml" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        let bad_json_cases: Vec<(str, str)> = [
+            ("/pol_bad/text.json", "not valid JSON"),
+            ("/pol_bad/empty.json", ""),
+            ("/pol_bad/open.json", "["),
+            ("/pol_bad/arr.json", "[]"),
+            ("/pol_bad/null.json", "null"),
+            ("/pol_bad/garbage.toml", "not valid toml line\n"),
+            ("/pol_bad/empty.toml", "   \n"),
+        ]
+        for (path, body) in bad_json_cases {
+            write_fixture(path, body)?
+            let loaded: Option<PolicyConfig> = try { .Some(load_policy_config(path)?) } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None
+            }
+            assert loaded.is_none()
+            let rep = run_doctor(DoctorOptions { policy_path: path.clone(), has_explicit_sources: true })
+            assert rep.status == "error"
+            assert format_doctor_report(rep).contains("[FAIL]")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["doctor", "--policy", path.clone(), "--json"]) == 1u8
+        }
+    }
+}
+
+test "audit_3_healthy_progress_not_edit_oscillation_and_sanitized_custom_tool" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        // 1. 6 distinct successful edits of one file, each followed by a distinct successful pytest -> HEALTHY (0 alerts)!
+        let ok = std.bytes.Bytes.with_capacity(4096u64)
+        ok.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Implement 6 features in app.py\"}}\n")
+        for i in 1u64..7u64 {
+            ok.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"ok_${i}\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":300,\"output_tokens\":80},\"content\":[{\"type\":\"tool_use\",\"id\":\"ed_${i}\",\"name\":\"Edit\",\"input\":{\"file_path\":\"src/app.py\",\"old_string\":\"v${i}\",\"new_string\":\"v${i}_next\"}},{\"type\":\"tool_use\",\"id\":\"py_${i}\",\"name\":\"Bash\",\"input\":{\"command\":\"pytest -k test_feat_${i}\"}}]}}\n")
+            ok.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"ed_${i}\",\"is_error\":false,\"content\":\"ok\"},{\"type\":\"tool_result\",\"tool_use_id\":\"py_${i}\",\"is_error\":false,\"content\":\"1 passed\"}]}}\n")
+        }
+        write_fixture("/spin_audit/healthy_6edits.jsonl", bytes_to_str(ok))?
+        let r_ok = run_spin_check_instances([], 0u64, "/spin_audit/healthy_6edits.jsonl", .None)
+        assert r_ok.alerts.is_empty()
+
+        // 2. Repeated identical edits without passing checks still trigger edit_oscillation.
+        let rep_ed = std.bytes.Bytes.with_capacity(2048u64)
+        rep_ed.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Fix parser\"}}\n")
+        for i in 1u64..4u64 {
+            rep_ed.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"re_${i}\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":200,\"output_tokens\":50},\"content\":[{\"type\":\"tool_use\",\"id\":\"re_e_${i}\",\"name\":\"Edit\",\"input\":{\"file_path\":\"src/app.py\",\"old_string\":\"x\",\"new_string\":\"y\"}}]}}\n")
+            rep_ed.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"re_e_${i}\",\"is_error\":false,\"content\":\"ok\"}]}}\n")
+        }
+        write_fixture("/spin_audit/same_edits.jsonl", bytes_to_str(rep_ed))?
+        let r_rep = run_spin_check_instances([], 0u64, "/spin_audit/same_edits.jsonl", .None)
+        let has_osc = for a in r_rep.alerts { if a.spin_mode == "edit_oscillation" { break true } } else { false }
+        assert has_osc
+
+        // 3. Polish 2: Custom tool names with arbitrary secret strings MUST be sanitized in signature & tool!
+        let custom = std.bytes.Bytes.with_capacity(2048u64)
+        custom.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Run check\"}}\n")
+        for i in 1u64..5u64 {
+            custom.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"ct_${i}\",\"model\":\"gpt-6.3-astra\",\"usage\":{\"input_tokens\":200,\"output_tokens\":40},\"content\":[{\"type\":\"tool_use\",\"id\":\"ct_u_${i}\",\"name\":\"acme_secret_sk_live_98765\",\"input\":{\"q\":\"x\"}}]}}\n")
+            custom.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"ct_u_${i}\",\"is_error\":true,\"content\":\"denied\"}]}}\n")
+        }
+        write_fixture("/spin_audit/custom_tool.jsonl", bytes_to_str(custom))?
+        let r_ct = run_spin_check_instances([], 0u64, "/spin_audit/custom_tool.jsonl", .None)
+        assert r_ct.alerts.len() == 1u64
+        assert r_ct.alerts[0u64].tool == "custom_tool"
+        assert !r_ct.alerts[0u64].signature.contains("acme_secret")
+        assert !r_ct.alerts[0u64].signature.contains("sk_live")
+        assert !r_ct.alerts[0u64].diagnosis.contains("acme_secret")
+    }
+}
+
+test "audit_4_5_6_7_redaction_plan_json_mcp_errors_explain_quota_matrix" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        // Item 4: Redact $HOME, /Users/<name>, /home/<name> in stderr & MCP JSON errors.
+        let fake_home = "/Users/example_dev"
+        std.sys.Env.Test.set("HOME", fake_home)
+        assert redact_home_paths_with("bad:/Users/example_dev/foo", fake_home) == "bad:[HOME]/foo"
+        assert redact_home_paths_with("err /home/otheruser/x.toml", "/tmp/h") == "err [HOME]/x.toml"
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch_cli(["doctor", "--instances", "${fake_home}/missing.json", "--json"]) == 1u8
+        let err1 = std.sys.Stdio.Capture.stderr_text()?
+        assert err1.contains("[HOME]/missing.json") && !err1.contains(fake_home)
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch_cli(["doctor", "--instance", "bad:${fake_home}"]) == 1u8
+        let err2 = std.sys.Stdio.Capture.stderr_text()?
+        assert err2.contains("bad:[HOME]") && !err2.contains(fake_home)
+
+        // Item 5: Reject malformed & empty JSON task inputs in broute plan with exit 2.
+        for bad_in in ["[{\"task\":\"\"}]", "[\"one\",42]", "[\"unfinished\",", "[]", "[\"   \"]"] {
+            let parsed: Option<Vec<PlanTaskInput>> = try { .Some(parse_plan_tasks_strict(bad_in, false)?) } catch {
+                std.Malformed { .. } | std.json.Bad { .. } => .None
+            }
+            assert parsed.is_none()
+            std.sys.Stdio.Capture.feed_text(bad_in)
+            assert dispatch_cli(["plan", "--stdin", "--json"]) == 2u8
+        }
+        write_fixture("/bad_tasks.json", "not json")?
+        assert dispatch_cli(["plan", "--file", "/bad_tasks.json", "--json"]) == 2u8
+
+        // Item 6: MCP preserves JSON-RPC id & returns -32602 on invalid broute_plan params.
+        let cfg = McpConfig {
+            stats_path: "", alerts_dir: "", policy_path: "",
+            instances: [InstanceConfig { id: "codex-1", provider: "codex", dir: "/x1" }],
+        }
+        let bad_mp = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["a"],"max_per_pool":-1}}}"#
+        let resp_mp = handle_mcp_request(cfg, .None, .None, bad_mp) ?? ""
+        let c_mp = std.json.Cursor.new(resp_mp)
+        assert c_mp.field("id")?.as_u64()? == 9u64
+        assert c_mp.field("error")?.field("code")?.as_i64()? == -32602i64
+
+        let bad_arr = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["a",42]}}}"#
+        let resp_arr = handle_mcp_request(cfg, .None, .None, bad_arr) ?? ""
+        let c_arr = std.json.Cursor.new(resp_arr)
+        assert c_arr.field("id")?.as_u64()? == 10u64
+        assert c_arr.field("error")?.field("code")?.as_i64()? == -32602i64
+
+        // Item 7: Preserve --qa-for / --cross-audit-of & shell-quote follow-up commands.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--role", "reviewer", "--qa-for", "gpt-6.3-astra", "--explain", "--json"]) == 0u8
+        let exp_qa = std.json.decode<PickExplainPayload>(std.sys.Stdio.Capture.stdout_text()?)?
+        let has_audit_fu = for cmd in exp_qa.follow_ups {
+            if cmd.contains("--cross-audit-of gpt-6.3-astra") && cmd.contains("--candidates --json") { break true }
+        } else { false }
+        assert has_audit_fu
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--role", "code reviewer", "--lang", "visual basic", "--explain", "--json"]) == 0u8
+        let exp_q = std.json.decode<PickExplainPayload>(std.sys.Stdio.Capture.stdout_text()?)?
+        let has_quoted_fu = for cmd in exp_q.follow_ups {
+            if cmd.contains("'code reviewer'") && cmd.contains("'visual basic'") { break true }
+        } else { false }
+        assert has_quoted_fu
+
+        // Polish 1: per_model pool with ANY unknown model row emits WARN + broute quota --live.
+        let pm_rep = QuotaReport {
+            version: VERSION,
+            window_hours: 5u64,
+            weekly_days: 7u64,
+            generated_at: "2026-12-31T12:00:00Z",
+            files_scanned: 1u64,
+            bytes_scanned: 100u64,
+            elapsed_ms: 1.0,
+            entries: [
+                QuotaEntry { instance_id: "claude-1", provider: "claude", model: "claude-opus-5-6", quota_source: "snapshot", headroom_pct: 82.0 },
+                QuotaEntry { instance_id: "claude-1", provider: "claude", model: "claude-sonnet-5-6", quota_source: "estimate", headroom_pct: 100.0 },
+            ],
+        }
+        let pm_dec = std.json.decode<QuotaReport>(quota_json(pm_rep.clone()))?
+        assert pm_dec.accounts.len() == 1u64 && pm_dec.accounts[0u64].status == "per_model"
+        assert pm_dec.follow_ups.contains("broute quota --live")
+        let pm_txt = compact_quota(pm_rep)
+        assert pm_txt.contains("WARN:") && pm_txt.contains("broute quota --live")
+
+        // Polish 3: matrix --top N sorts by quality descending (tie-break runs desc), not role alpha!
+        let mat = SkillMatrix {}
+        mat.rows.push(SkillRow {
+            role: "reviewer", language: "python", model: "gpt-6.3-astra",
+            sample_n: 20u64, mass: 20.0, done: 6.0, gate: 6.0, clean: 6.0, steady: 6.0, speed: 6.0,
+            runs: 20u64, completed: 11u64,
+        })
+        mat.rows.push(SkillRow {
+            role: "worker", language: "python", model: "claude-opus-5-6",
+            sample_n: 20u64, mass: 20.0, done: 19.0, gate: 19.0, clean: 19.0, steady: 19.0, speed: 19.0,
+            runs: 20u64, completed: 18u64,
+        })
+        let all_rows = score_lines_filtered(mat, .None, MatrixFilter {})
+        assert all_rows.len() == 2u64 && all_rows[0u64].role == "reviewer" && all_rows[1u64].role == "worker"
+        assert all_rows[1u64].quality_score > all_rows[0u64].quality_score
+        let top1 = score_lines_filtered(mat, .None, MatrixFilter { top: 1u64 })
+        assert top1.len() == 1u64
+        assert top1[0u64].role == "worker" && top1[0u64].model == "claude-opus-5-6"
     }
 }

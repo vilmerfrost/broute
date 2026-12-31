@@ -199,7 +199,16 @@ priv fn grouped_quota(move rep: QuotaReport) -> QuotaReport {
         )
         rep.accounts[i].eta_minutes = eta
         rep.accounts[i].risk = risk
-        if rep.accounts[i].status == "unknown" { any_unknown = true }
+        if rep.accounts[i].status == "unknown" {
+            any_unknown = true
+        } else {
+            for m in rep.accounts[i].models {
+                if m.status == "unknown" {
+                    any_unknown = true
+                    break
+                }
+            }
+        }
         if pool_reading_ns[i] > 0i64 && now_ns >= pool_reading_ns[i] {
             let age_s = (now_ns - pool_reading_ns[i]) / 1000000000i64
             let age_m = age_s / 60i64
@@ -241,12 +250,19 @@ priv fn compact_quota(move rep: QuotaReport) -> str {
     let green = 0u64
     let amber = 0u64
     let red = 0u64
-    let unknown = 0u64
+    let unknown_pools = 0u64
+    let unknown_models = 0u64
     for a in report.accounts {
         if a.risk == "red" { red = red + 1u64 }
         else if a.risk == "amber" { amber = amber + 1u64 }
         else { green = green + 1u64 }
-        if a.status == "unknown" { unknown = unknown + 1u64 }
+        if a.status == "unknown" {
+            unknown_pools = unknown_pools + 1u64
+        } else {
+            for m in a.models {
+                if m.status == "unknown" { unknown_models = unknown_models + 1u64 }
+            }
+        }
     }
     let out = "broute quota — pools=${report.accounts.len()}  risk[green=$green amber=$amber red=$red]"
     if report.snapshot_stale {
@@ -271,9 +287,10 @@ priv fn compact_quota(move rep: QuotaReport) -> str {
             }
         }
     }
-    if unknown > 0u64 || report.snapshot_stale {
+    if unknown_pools > 0u64 || unknown_models > 0u64 || report.snapshot_stale {
         let parts = Vec.new<str>()
-        if unknown > 0u64 { parts.push("$unknown unknown pool(s)") }
+        if unknown_pools > 0u64 { parts.push("$unknown_pools unknown pool(s)") }
+        if unknown_models > 0u64 { parts.push("$unknown_models unknown model row(s)") }
         if report.snapshot_stale { parts.push("snapshot stale (${report.snapshot_age_min ?? 0i64}m > 30m)") }
         out.push("WARN: ${std.text.join(parts, ", ")} — run: broute quota --live\n")
     }

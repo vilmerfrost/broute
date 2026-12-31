@@ -64,7 +64,46 @@ pub fn confidence_badge(confidence: str, sample_n: u64) -> str {
     "low"
 }
 
-pub fn build_pick_follow_ups(res: PickResult, task: str) -> Vec<str> {
+pub fn shell_quote_arg(s: str) -> str {
+    let raw: [u8] = s
+    if raw.len() == 0u64 { return "''" }
+    let safe = for b in raw {
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8 || b == 95u8 || b == 46u8 || b == 47u8
+            || b == 58u8 || b == 64u8 || b == 43u8 || b == 44u8
+        if !ok { break false }
+    } else { true }
+    if safe { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    out.push_byte(39u8)
+    for b in raw {
+        if b == 39u8 {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(39u8)
+    bytes_to_str(out)
+}
+
+priv fn extract_cross_audit_target(res: PickResult, explicit: str) -> str {
+    let trimmed = explicit.trim()
+    if trimmed != "" { return trimmed }
+    let prefix = "cross_audit_of:"
+    for g in res.guardrails {
+        if g.starts_with(prefix) {
+            let rest: view str = g[prefix.len()..g.len()]
+            let t = rest.to_owned().trim()
+            if t != "" { return t }
+        }
+    }
+    ""
+}
+
+pub fn build_pick_follow_ups_with_audit(res: PickResult, task: str, cross_audit_of: str) -> Vec<str> {
     let out = Vec.new<str>()
     if res.disabled { return out }
     let needs_live = res.guardrails.contains("refresh_quota") || res.status == "unknown"
@@ -74,11 +113,22 @@ pub fn build_pick_follow_ups(res: PickResult, task: str) -> Vec<str> {
     out.push("broute quota --compact")
     let lang = if res.language != "" { res.language.clone() } else { "general" }
     let role = if res.role != "" { res.role.clone() } else { "worker" }
-    out.push("broute matrix --lang ${lang} --role ${role} --compact")
+    let q_lang = shell_quote_arg(lang)
+    let q_role = shell_quote_arg(role)
+    out.push("broute matrix --lang ${q_lang} --role ${q_role} --compact")
     out.push("broute spin-check --hours 2")
     let _ = task
-    out.push("broute pick --role ${role} --lang ${lang} --candidates --json")
+    let audit = extract_cross_audit_target(res, cross_audit_of)
+    if audit != "" {
+        out.push("broute pick --role ${q_role} --lang ${q_lang} --cross-audit-of ${shell_quote_arg(audit)} --candidates --json")
+    } else {
+        out.push("broute pick --role ${q_role} --lang ${q_lang} --candidates --json")
+    }
     out
+}
+
+pub fn build_pick_follow_ups(res: PickResult, task: str) -> Vec<str> {
+    build_pick_follow_ups_with_audit(res, task, "")
 }
 
 priv fn explain_runner_up(
@@ -206,7 +256,7 @@ pub fn build_pick_explain(res: PickResult, task: str, cross_audit_of: str) -> Pi
 
     let ladder = if res.fallbacks.len() > 3u64 { res.fallbacks.slice(0u64, 3u64) } else { res.fallbacks.clone() }
     let why_summary = if !reasons.is_empty() { std.text.join(reasons, "; ") } else { res.reason.clone() }
-    let follow_ups = build_pick_follow_ups(res, task)
+    let follow_ups = build_pick_follow_ups_with_audit(res, task, cross_audit_of)
 
     PickExplainPayload {
         provider_instance_id: res.provider_instance_id.clone(),

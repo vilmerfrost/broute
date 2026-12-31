@@ -83,14 +83,15 @@ priv fn mcp_jsonrpc_ok(id_raw: [u8], result_json: str) -> str {
     bytes_to_str(out)
 }
 
-priv fn mcp_jsonrpc_err(id_raw: [u8], code: i64, msg: str) -> str {
+priv fn mcp_jsonrpc_err(id_raw: [u8], code: i64, msg: str) -> str needs { std.sys.Env } {
+    let safe_msg = redact_home_paths(msg)
     let out = std.bytes.Bytes.with_capacity(160u64)
     out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
     out.push_bytes(id_raw)
     out.push_str(",\"error\":{\"code\":")
     out.push_i64(code)
     out.push_str(",\"message\":")
-    out.push_str(std.json.encode(msg))
+    out.push_str(std.json.encode(safe_msg))
     out.push_str("}}")
     bytes_to_str(out)
 }
@@ -169,13 +170,15 @@ priv fn handle_tool_pick(
             live_quota = args.bool_or("live_quota", false)?
             if args.opt_str("quota_json")? is .Some(qp) { quota_json_path = qp }
             if args.opt_field("files")? is .Some(fc_raw) {
-                if fc_raw.kind()? is .Array {
-                    let fc = fc_raw
-                    while fc.next_elem()? is .Some(el) {
-                        if el.kind()? is .Str {
-                            files.push(el.as_str()?)
-                        }
+                if !(fc_raw.kind()? is .Array) {
+                    return mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: files must be an array of strings")
+                }
+                let fc = fc_raw
+                while fc.next_elem()? is .Some(el) {
+                    if !(el.kind()? is .Str) {
+                        return mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: files elements must be strings")
                     }
+                    files.push(el.as_str()?)
                 }
             }
         }
@@ -255,7 +258,7 @@ priv fn handle_tool_pick(
     }
 
     let badge = confidence_badge(picked.confidence, picked.sample_n)
-    let fups = build_pick_follow_ups(picked, task)
+    let fups = build_pick_follow_ups_with_audit(picked, task, req.cross_audit_of)
     let exp_why = ""
     let exp_reasons = Vec.new<str>()
     let exp_deltas = Vec.new<RunnerUpDelta>()
@@ -325,26 +328,56 @@ priv fn handle_tool_plan(
     let quota_json_path = ""
 
     if args_opt is .Some(args) {
-        if args.kind()? is .Object {
-            with_qa = args.bool_or("with_qa", false)?
-            max_per_pool = args.u64_or("max_per_pool", 0u64)?
-            role = args.opt_str("role")? ?? ""
-            lang = args.opt_str("lang")? ?? ""
-            tag = (args.opt_str("tag")? ?? "").trim()
-            live_quota = args.bool_or("live_quota", false)?
-            quota_json_path = args.opt_str("quota_json")? ?? ""
-            if args.opt_field("tasks")? is .Some(tc_raw) {
-                if tc_raw.kind()? is .Array {
-                    let tc = tc_raw
-                    while tc.next_elem()? is .Some(el) {
-                        if el.kind()? is .Str {
-                            let s = el.as_str()?.trim()
-                            if s != "" { tasks.push(PlanTaskInput { task: s }) }
-                        } else if el.kind()? is .Object {
-                            let item = el.decode<PlanTaskInput>()?
-                            if item.task.trim() != "" { tasks.push(move item) }
-                        }
+        let ak = args.kind()?
+        if !(ak is .Object) {
+            return mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: arguments must be an object")
+        }
+        with_qa = args.bool_or("with_qa", false)?
+        if args.opt_field("max_per_pool")? is .Some(mp) {
+            if !(mp.kind()? is .Number) {
+                return mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: max_per_pool must be an integer >= 1")
+            }
+            let mp_i = mp.as_i64()?
+            if mp_i < 1i64 {
+                return mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: max_per_pool must be >= 1")
+            }
+            max_per_pool = mp_i.to_u64()
+        }
+        role = args.opt_str("role")? ?? ""
+        lang = args.opt_str("lang")? ?? ""
+        tag = (args.opt_str("tag")? ?? "").trim()
+        live_quota = args.bool_or("live_quota", false)?
+        quota_json_path = args.opt_str("quota_json")? ?? ""
+        if args.opt_field("tasks")? is .Some(tc_raw) {
+            if !(tc_raw.kind()? is .Array) {
+                return mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: tasks must be a non-empty array")
+            }
+            let tc = tc_raw
+            while tc.next_elem()? is .Some(el) {
+                let ek = el.kind()?
+                if ek is .Str {
+                    let s = el.as_str()?.trim()
+                    if s == "" {
+                        return mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: tasks must not contain empty strings")
                     }
+                    tasks.push(PlanTaskInput { task: s })
+                } else if ek is .Object {
+                    let tf = el.opt_field("task")?
+                    let .Some(tcur) = tf else {
+                        return mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: task object missing string field 'task'")
+                    }
+                    if !(tcur.kind()? is .Str) {
+                        return mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: task object field 'task' must be a string")
+                    }
+                    let item = el.decode<PlanTaskInput>()?
+                    let trimmed_task = item.task.trim()
+                    if trimmed_task == "" {
+                        return mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: task object field 'task' must be non-empty")
+                    }
+                    item.task = trimmed_task
+                    tasks.push(move item)
+                } else {
+                    return mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: tasks elements must be non-empty strings or task objects")
                 }
             }
         }
@@ -574,8 +607,16 @@ priv fn handle_tracked(
                 if bytes_eq(tname, "broute_spin_check") { info.cmd = "mcp-spin-check" }
                 if bytes_eq(tname, "broute_quota") { info.cmd = "mcp-quota" }
                 let args_opt = params.opt_field("arguments")?
+                if args_opt is .Some(ac) {
+                    let ak = ac.kind()?
+                    if !(ak is .Object) && !(ak is .Null) {
+                        return .Some(mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: arguments must be an object"))
+                    }
+                }
                 if bytes_eq(tname, "broute_doctor") {
-                    return .Some(handle_tool_doctor(cfg, args_opt, id_raw, mut info)?)
+                    return .Some(try { handle_tool_doctor(cfg, args_opt, id_raw, mut info)? } catch {
+                        std.json.Bad { .. } => mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params")
+                    })
                 }
                 // Embedded callers can supply a policy. The stdio server passes
                 // None so even a newly created default file takes effect here.
@@ -586,16 +627,24 @@ priv fn handle_tracked(
                     }
                 }
                 if bytes_eq(tname, "broute_pick") {
-                    return .Some(handle_tool_pick(cfg, report_opt, policy, args_opt, id_raw, mut info)?)
+                    return .Some(try { handle_tool_pick(cfg, report_opt, policy, args_opt, id_raw, mut info)? } catch {
+                        std.json.Bad { .. } => mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params")
+                    })
                 }
                 if bytes_eq(tname, "broute_plan") {
-                    return .Some(handle_tool_plan(cfg, policy, args_opt, id_raw, mut info)?)
+                    return .Some(try { handle_tool_plan(cfg, policy, args_opt, id_raw, mut info)? } catch {
+                        std.json.Bad { .. } => mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params")
+                    })
                 }
                 if bytes_eq(tname, "broute_spin_check") {
-                    return .Some(handle_tool_spin_check(cfg, policy, args_opt, id_raw, mut info)?)
+                    return .Some(try { handle_tool_spin_check(cfg, policy, args_opt, id_raw, mut info)? } catch {
+                        std.json.Bad { .. } => mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params")
+                    })
                 }
                 if bytes_eq(tname, "broute_quota") {
-                    return .Some(handle_tool_quota(cfg, policy, args_opt, id_raw, mut info)?)
+                    return .Some(try { handle_tool_quota(cfg, policy, args_opt, id_raw, mut info)? } catch {
+                        std.json.Bad { .. } => mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params")
+                    })
                 }
                 return .Some(mcp_jsonrpc_err(id_raw, -32602i64, "Unknown tool"))
             }
@@ -649,7 +698,7 @@ priv fn server_loop(cfg: McpConfig, respond: (Option<LearnReport>, [u8]) -> bool
             .Some(load_learn_report(cfg.stats_path)?)
         } catch {
             std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
-                std.sys.Stdio.eprintln("broute mcp: warning: could not load --stats ${cfg.stats_path}; using defaults")
+                std.sys.Stdio.eprintln(redact_home_paths("broute mcp: warning: could not load --stats ${cfg.stats_path}; using defaults"))
                 .None
             }
         }

@@ -7,6 +7,7 @@ pub struct PendingTool {
     pub tool_sig: u64,
     pub tool_label: str,
     pub is_test: bool,
+    pub is_verify: bool = false,
     pub test_cmd_sig: u64,
     pub test_label: str,
 }
@@ -70,6 +71,13 @@ pub struct SessionState {
     // Spin modes 4 & 5: edit_oscillation & read_loop
     pub file_edit_counts: Map<u64, u64> = Map.new<u64, u64>(),
     pub max_same_file_edits: u64 = 0u64,
+    pub unverified_file_edits: Map<u64, u64> = Map.new<u64, u64>(),
+    pub errors_in_edit_window: u64 = 0u64,
+    pub max_osc_file_edits: u64 = 0u64,
+    pub last_edit_sig: u64 = 0u64,
+    pub same_edit_streak: u64 = 0u64,
+    pub max_same_edit_streak: u64 = 0u64,
+    pub same_edit_hash: u64 = 0u64,
     pub edit_osc_hash: u64 = 0u64,
     pub file_read_counts: Map<u64, u64> = Map.new<u64, u64>(),
     pub max_same_file_reads: u64 = 0u64,
@@ -175,14 +183,34 @@ priv fn record_file_read(mut st: SessionState, path_raw: [u8]) {
     }
 }
 
-priv fn record_file_edit(mut st: SessionState, path_raw: [u8]) {
+priv fn record_file_edit_with_sig(mut st: SessionState, path_raw: [u8], edit_sig: u64) {
     if path_raw.len() == 0u64 { return }
     let h: u64 = fnv1a_bytes(path_raw)
     let edit_cnt: u64 = (st.file_edit_counts.lookup(h) ?? 0u64) + 1u64
     st.file_edit_counts.insert(h, edit_cnt)
     if edit_cnt > st.max_same_file_edits {
         st.max_same_file_edits = edit_cnt
-        st.edit_osc_hash = h
+    }
+    let unv_cnt: u64 = (st.unverified_file_edits.lookup(h) ?? 0u64) + 1u64
+    st.unverified_file_edits.insert(h, unv_cnt)
+    if (unv_cnt >= 4u64 && st.errors_in_edit_window > 0u64) || unv_cnt >= 6u64 {
+        if unv_cnt > st.max_osc_file_edits {
+            st.max_osc_file_edits = unv_cnt
+            st.edit_osc_hash = h
+        }
+    }
+    if edit_sig != 0u64 {
+        let combined = h ^ edit_sig
+        if combined == st.last_edit_sig {
+            st.same_edit_streak = st.same_edit_streak + 1u64
+        } else {
+            st.last_edit_sig = combined
+            st.same_edit_streak = 1u64
+        }
+        if st.same_edit_streak > st.max_same_edit_streak {
+            st.max_same_edit_streak = st.same_edit_streak
+            st.same_edit_hash = h
+        }
     }
     let inserted: bool = st.edited_files.insert(move h)
     if inserted {
@@ -198,6 +226,10 @@ priv fn record_file_edit(mut st: SessionState, path_raw: [u8]) {
     st.consec_tool_errors = 0u64
     st.consec_test_thrash = 0u64
     st.last_err_tool_sig = 0u64
+}
+
+priv fn record_file_edit(mut st: SessionState, path_raw: [u8]) {
+    record_file_edit_with_sig(mut st, path_raw, 0u64)
 }
 
 priv fn record_model(mut st: SessionState, raw: [u8]) {
@@ -352,6 +384,47 @@ priv fn is_read_command(cmd: [u8]) -> bool {
         || bytes_contains_ci(cmd, "grep ")
 }
 
+priv fn is_verify_command(cmd: [u8]) -> bool {
+    detect_test_runner(cmd).len() > 0u64
+        || is_blood_command(cmd)
+        || bytes_contains_ci(cmd, "cargo check")
+        || bytes_contains_ci(cmd, "cargo build")
+        || bytes_contains_ci(cmd, "go build")
+        || bytes_contains_ci(cmd, "npm run build")
+        || bytes_contains_ci(cmd, "tsc")
+        || bytes_contains_ci(cmd, "ruff")
+        || bytes_contains_ci(cmd, "mypy")
+        || bytes_contains_ci(cmd, "flake8")
+        || bytes_contains_ci(cmd, "eslint")
+        || bytes_contains_ci(cmd, "make")
+        || bytes_contains_ci(cmd, "python")
+}
+
+priv fn is_known_mcp_server(srv: str) -> bool {
+    srv == "worker-toolpack"
+        || srv == "bbrain"
+        || srv == "bedit"
+        || srv == "bcloud"
+        || srv == "broute"
+        || srv == "vitals"
+        || srv == "t3-code"
+        || srv == "cua-driver"
+        || srv == "agent-fleet"
+}
+
+priv fn is_known_mcp_tool(tool: str) -> bool {
+    tool == "code_search" || tool == "code_read" || tool == "code_glob"
+        || tool == "code_outline" || tool == "code_pack" || tool == "code_callers"
+        || tool == "code_deps_search" || tool == "code_check" || tool == "git_inspect"
+        || tool == "repo_docs" || tool == "bbrain_query" || tool == "bbrain_dupes"
+        || tool == "bbrain_investigate" || tool == "bedit_replace" || tool == "bedit_lines"
+        || tool == "bedit_symbol" || tool == "bedit_batch" || tool == "bedit_create"
+        || tool == "bedit_undo" || tool == "broute_pick" || tool == "broute_plan"
+        || tool == "broute_doctor" || tool == "broute_quota" || tool == "broute_spin_check"
+        || tool == "delegate_task" || tool == "task_status" || tool == "orchestrator_capabilities"
+        || tool == "tool_search" || tool == "tool_call" || tool == "system_status"
+}
+
 priv fn sanitized_tool_label(tool_name: [u8], cmd: [u8]) -> str {
     let runner = detect_test_runner(cmd)
     if runner.len() > 0u64 { return runner }
@@ -365,31 +438,35 @@ priv fn sanitized_tool_label(tool_name: [u8], cmd: [u8]) -> str {
         return "node-pkg"
     }
     if bytes_contains_ci(cmd, "python") { return "python" }
-    if bytes_eq(tool_name, "Bash") { return "Bash" }
+    if bytes_eq(tool_name, "Bash") || bytes_eq(tool_name, "bash") { return "Bash" }
     if bytes_eq(tool_name, "exec") { return "exec" }
-    if bytes_eq(tool_name, "exec_command") || bytes_eq(tool_name, "shell_command") { return "shell" }
-    if bytes_eq(tool_name, "Edit") || bytes_eq(tool_name, "Write") || bytes_eq(tool_name, "MultiEdit") {
+    if bytes_eq(tool_name, "exec_command") || bytes_eq(tool_name, "shell_command") || bytes_eq(tool_name, "run_command") {
+        return "shell"
+    }
+    if bytes_eq(tool_name, "Edit") || bytes_eq(tool_name, "Write") || bytes_eq(tool_name, "MultiEdit")
+        || bytes_eq(tool_name, "NotebookEdit") || bytes_eq(tool_name, "Read") || bytes_eq(tool_name, "Grep")
+        || bytes_eq(tool_name, "Glob") || bytes_eq(tool_name, "WebFetch") || bytes_eq(tool_name, "WebSearch")
+        || bytes_eq(tool_name, "LS") || bytes_eq(tool_name, "Agent") || bytes_eq(tool_name, "Task")
+        || bytes_eq(tool_name, "TodoWrite")
+    {
         return std.text.from_utf8_lossy(tool_name)
     }
-    if bytes_eq(tool_name, "apply_patch") { return "apply_patch" }
-    // Keep only short ASCII identifier characters (plus ':' and '.' for mcp:<server>:<tool>).
-    let b = std.bytes.Bytes.with_capacity(96u64)
-    let limit: u64 = std.num.min(tool_name.len(), 96u64)
-    let i: u64 = 0u64
-    while i < limit {
-        let ch: u8 = tool_name[i]
-        let ok: bool = (ch >= 65u8 && ch <= 90u8)
-            || (ch >= 97u8 && ch <= 122u8)
-            || (ch >= 48u8 && ch <= 57u8)
-            || ch == 95u8
-            || ch == 45u8
-            || ch == 58u8
-            || ch == 46u8
-        if ok { b.push_byte(ch) }
-        i = i + 1u64
+    if bytes_eq(tool_name, "apply_patch") || bytes_eq(tool_name, "edit_file") || bytes_eq(tool_name, "write_file")
+        || bytes_eq(tool_name, "read_file") || bytes_eq(tool_name, "grep_search") || bytes_eq(tool_name, "find_by_name")
+        || bytes_eq(tool_name, "search_web") || bytes_eq(tool_name, "replace_file_content")
+        || bytes_eq(tool_name, "multi_replace_file_content") || bytes_eq(tool_name, "patch_file")
+    {
+        return std.text.from_utf8_lossy(tool_name)
     }
-    if b.len() == 0u64 { return "tool" }
-    bytes_to_str(b)
+    if bytes_starts_with(tool_name, "mcp:") {
+        let s = std.text.from_utf8_lossy(tool_name)
+        let parts = s.split(":")
+        if parts.len() == 3u64 && is_known_mcp_server(parts[1u64]) && is_known_mcp_tool(parts[2u64]) {
+            return s
+        }
+        return "mcp_custom"
+    }
+    "custom_tool"
 }
 
 priv fn apply_tool_outcome_resolved(
@@ -397,6 +474,7 @@ priv fn apply_tool_outcome_resolved(
     tool_sig: u64,
     tool_label: str,
     is_test: bool,
+    is_verify: bool,
     test_cmd_sig: u64,
     test_label: str,
     is_error: bool,
@@ -411,6 +489,13 @@ priv fn apply_tool_outcome_resolved(
     if !is_test { st.consec_test_thrash = 0u64 }
     if is_error {
         st.had_any_tool_error = true
+        st.errors_in_edit_window = st.errors_in_edit_window + 1u64
+        st.unverified_file_edits.for_each(|fh: u64, cnt: u64| {
+            if cnt >= 4u64 && cnt > st.max_osc_file_edits {
+                st.max_osc_file_edits = cnt
+                st.edit_osc_hash = fh
+            }
+        })
         // Signature 1: REPEATED_TOOL_ERROR
         let eff_sig = if tool_sig != 0u64 { tool_sig } else { fnv1a_bytes(tool_label) ^ fnv1a_error_sig(err_body) }
         if eff_sig == st.last_err_tool_sig {
@@ -457,6 +542,13 @@ priv fn apply_tool_outcome_resolved(
         // Non-error tool execution breaks consecutive identical-error streak.
         st.consec_tool_errors = 0u64
         st.last_err_tool_sig = 0u64
+        if is_verify {
+            // A passing test/check proves real progress; reset unverified edit window.
+            st.unverified_file_edits.clear()
+            st.errors_in_edit_window = 0u64
+            st.last_edit_sig = 0u64
+            st.same_edit_streak = 0u64
+        }
         if is_test {
             st.consec_test_thrash = 0u64
             st.last_test_cmd_sig = 0u64
@@ -475,6 +567,7 @@ priv fn record_tool_outcome(
     let tool_sig: u64 = 0u64
     let tool_label: str = "tool"
     let is_test: bool = false
+    let is_verify: bool = false
     let test_cmd_sig: u64 = 0u64
     let test_label: str = ""
     if call_id_hash != 0u64 && st.pending_tools.contains(call_id_hash) {
@@ -482,6 +575,7 @@ priv fn record_tool_outcome(
             tool_sig = pt.tool_sig
             tool_label = pt.tool_label
             is_test = pt.is_test
+            is_verify = pt.is_verify
             test_cmd_sig = pt.test_cmd_sig
             test_label = pt.test_label
         }
@@ -490,6 +584,7 @@ priv fn record_tool_outcome(
         tool_sig = pt.tool_sig
         tool_label = pt.tool_label.clone()
         is_test = pt.is_test
+        is_verify = pt.is_verify
         test_cmd_sig = pt.test_cmd_sig
         test_label = pt.test_label.clone()
         st.fifo_head = st.fifo_head + 1u64
@@ -503,6 +598,7 @@ priv fn record_tool_outcome(
         tool_sig,
         tool_label,
         is_test,
+        is_verify,
         test_cmd_sig,
         test_label,
         is_error,
@@ -523,6 +619,7 @@ priv fn register_tool_call(mut st: SessionState, call_id_raw: [u8], name_raw: [u
     }
     let runner = detect_test_runner(cmd_raw)
     let is_test: bool = runner.len() > 0u64
+    let is_verify: bool = is_test || is_verify_command(cmd_raw)
     if is_test {
         st.test_cmds = st.test_cmds + 1u64
     }
@@ -533,6 +630,7 @@ priv fn register_tool_call(mut st: SessionState, call_id_raw: [u8], name_raw: [u
         tool_sig: sig_base,
         tool_label: label,
         is_test: is_test,
+        is_verify: is_verify,
         test_cmd_sig: t_sig,
         test_label: runner,
     }
@@ -732,17 +830,19 @@ priv fn parse_claude_tool_use(mut st: SessionState, item: std.json.Cursor) fails
         }
     }
 
-    if is_edit {
-        if file_raw.len() > 0u64 {
-            record_file_edit(mut st, file_raw)
-        } else {
-            record_file_edit(mut st, tool_name)
-        }
-    }
-
     if cmd_raw.len() == 0u64 {
         if item.opt_field("input")? is .Some(inp) { cmd_raw = inp.raw()? }
     }
+
+    if is_edit {
+        let edit_sig = if cmd_raw.len() > 0u64 { fnv1a_bytes(cmd_raw) } else { 0u64 }
+        if file_raw.len() > 0u64 {
+            record_file_edit_with_sig(mut st, file_raw, edit_sig)
+        } else {
+            record_file_edit_with_sig(mut st, tool_name, edit_sig)
+        }
+    }
+
     register_tool_call(mut st, tool_id, tool_name, cmd_raw)
 }
 
@@ -1713,14 +1813,17 @@ priv fn finalize_session(move st: SessionState) -> SessionSummary {
             signature: sig,
         })
     }
-    // Spin mode: edit_oscillation (repeated edits to the same file without clean progress).
-    if st.max_same_file_edits >= 4u64 && (st.had_any_tool_error || st.max_same_file_edits >= 6u64) {
+    // Spin mode: edit_oscillation (thrashing on the same file: failing edit/test cycles,
+    // repeated identical edits without passing checks, or 6+ unverified edits with 0 passing checks).
+    if st.max_osc_file_edits >= 4u64 || st.max_same_edit_streak >= 3u64 {
+        let osc_metric = if st.max_osc_file_edits >= 4u64 { st.max_osc_file_edits } else { st.max_same_edit_streak }
+        let osc_hash = if st.max_osc_file_edits >= 4u64 { st.edit_osc_hash } else { st.same_edit_hash }
         st.spin_count = st.spin_count + 1u64
         st.spins.push(SpinHit {
             kind: SpinKind.EditOscillation,
-            metric: st.max_same_file_edits,
+            metric: osc_metric,
             tool: "Edit",
-            signature: "edit_osc:${hex_tag(st.edit_osc_hash)}:${st.max_same_file_edits}x",
+            signature: "edit_osc:${hex_tag(osc_hash)}:${osc_metric}x",
         })
     }
     // Spin mode: context_thrash (repeated context compactions / context limits).

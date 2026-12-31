@@ -411,7 +411,7 @@ pub fn format_doctor_report(rep: DoctorReport) -> str {
     let out = std.bytes.Bytes.with_capacity(1024u64)
     out.push_str("broute doctor — status=${rep.status} (${fmt_fixed2(rep.elapsed_ms)} ms)\n")
     for c in rep.checks {
-        let badge = if c.status == "ok" { "[OK]  " } else if c.status == "warn" { "[WARN]" } else { "[ERR] " }
+        let badge = if c.status == "ok" { "[OK]  " } else if c.status == "warn" { "[WARN]" } else { "[FAIL]" }
         out.push_str("${badge} ${pad_right(c.name, 16u64)} ${c.summary}\n")
         if c.fix_cmd != "" {
             out.push_str("       fix: ${c.fix_cmd}\n")

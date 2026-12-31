@@ -227,6 +227,23 @@ pub fn score_lines_filtered(matrix: SkillMatrix, policy: Option<PolicyConfig>, f
             failed: r.failed, cancelled: r.cancelled, duration_s: round2(r.duration_s),
         })
     }
+    if filter.top > 0u64 {
+        scores.sort_by(|a: ScoreLine, b: ScoreLine| -> std.Ordering {
+            if a.quality_score > b.quality_score { return .Less }
+            if a.quality_score < b.quality_score { return .Greater }
+            if a.runs > b.runs { return .Less }
+            if a.runs < b.runs { return .Greater }
+            if a.recency_weight > b.recency_weight { return .Less }
+            if a.recency_weight < b.recency_weight { return .Greater }
+            if a.role != b.role { return std.bytes.cmp(a.role, b.role) }
+            if a.language != b.language { return std.bytes.cmp(a.language, b.language) }
+            std.bytes.cmp(a.model, b.model)
+        })
+        if scores.len() > filter.top {
+            return scores.slice(0u64, filter.top)
+        }
+        return scores
+    }
     scores.sort_by(|a: ScoreLine, b: ScoreLine| -> std.Ordering {
         if a.role != b.role { return std.bytes.cmp(a.role, b.role) }
         if a.language != b.language { return std.bytes.cmp(a.language, b.language) }
@@ -236,9 +253,6 @@ pub fn score_lines_filtered(matrix: SkillMatrix, policy: Option<PolicyConfig>, f
         if a.recency_weight < b.recency_weight { return .Greater }
         std.bytes.cmp(a.model, b.model)
     })
-    if filter.top > 0u64 && scores.len() > filter.top {
-        return scores.slice(0u64, filter.top)
-    }
     scores
 }
 

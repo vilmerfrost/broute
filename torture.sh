@@ -165,5 +165,76 @@ check_sql "json_array_length(readfile('mcp_doc'),'$.checks')=7"
 printf '%s\n' '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix parser","add tests"],"with_qa":true}}}' | "$bin" mcp >mcp_plan_raw
 sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('mcp_plan_raw'),'$.result.content[0].text');" >mcp_plan
 check_sql "json_extract(readfile('mcp_plan'),'$.total_tasks')=2 AND json_extract(readfile('mcp_plan'),'$.assignments[0].qa.model')!=''"
-printf 'SOTA doctor, explain, cross-audit, plan, matrix and MCP checks passed\n'
+
+# Audit regression checks (all 7 blockers + 3 polish items).
+# 1a. --max-per-pool strictly honored across builder + QA with loud warnings[].
+"$bin" plan --tasks "a|b|c" --with-qa --max-per-pool 1 --json >plan_cap
+check_sql "json_array_length(readfile('plan_cap'),'$.warnings')>=1 AND (SELECT MAX(json_extract(value,'$.assigned_builders')+json_extract(value,'$.assigned_qa')) FROM json_each(readfile('plan_cap'),'$.pools'))<=1"
+# 1b. 12-task 5%/95%/70% Codex pools must not drain the 5% pool.
+printf '{"entries":[{"instance_id":"cx-5","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":5},{"instance_id":"cx-95","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":95},{"instance_id":"cx-70","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":70}]}\n' >q12.json
+"$bin" plan --tasks "t1|t2|t3|t4|t5|t6|t7|t8|t9|t10|t11|t12" --quota-json q12.json --json >plan12
+check_sql "COALESCE((SELECT json_extract(value,'$.assigned_builders') FROM json_each(readfile('plan12'),'$.pools') WHERE json_extract(value,'$.shared_pool')='cx-5'),0)=0"
+# 2. Corrupt/invalid policy files fail doctor with [FAIL] / error / exit 1.
+for badbody in "not valid JSON" "" "[" "[]" "null"; do
+    printf '%s' "$badbody" >bad_pol.json
+    code=0; "$bin" doctor --policy bad_pol.json --json >doc_bad || code=$?
+    [ "$code" -ne 0 ] || exit 1
+    check_sql "json_extract(readfile('doc_bad'),'$.status')='error'"
+done
+code=0; "$bin" doctor --policy bad_pol.json >doc_bad_txt || code=$?
+[ "$code" -ne 0 ] || exit 1
+case "$(cat doc_bad_txt)" in *"[FAIL]"*) ;; *) cat doc_bad_txt >&2; exit 1 ;; esac
+checks=$((checks + 1))
+# 3. 6 distinct edits + passing pytest -> 0 spin alerts; custom tool name sanitized.
+rm -f healthy_6.jsonl custom_spin.jsonl
+printf '{"type":"user","message":{"role":"user","content":"Implement 6 features"}}\n' >healthy_6.jsonl
+for idx in 1 2 3 4 5 6; do
+    printf '{"type":"assistant","message":{"id":"h_%s","model":"claude-opus-5-6","usage":{"input_tokens":200,"output_tokens":50},"content":[{"type":"tool_use","id":"e_%s","name":"Edit","input":{"file_path":"src/app.py","old_string":"a%s","new_string":"b%s"}},{"type":"tool_use","id":"p_%s","name":"Bash","input":{"command":"pytest -k test_%s"}}]}}\n' "$idx" "$idx" "$idx" "$idx" "$idx" "$idx" >>healthy_6.jsonl
+    printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"e_%s","is_error":false,"content":"ok"},{"type":"tool_result","tool_use_id":"p_%s","is_error":false,"content":"1 passed"}]}}\n' "$idx" "$idx" >>healthy_6.jsonl
+done
+"$bin" spin-check --session healthy_6.jsonl --json >spin_ok
+check_sql "json_array_length(readfile('spin_ok'),'$.alerts')=0"
+printf '{"type":"user","message":{"role":"user","content":"Run custom check"}}\n' >custom_spin.jsonl
+for idx in 1 2 3 4; do
+    printf '{"type":"assistant","message":{"id":"c_%s","model":"gpt-6.3-astra","usage":{"input_tokens":100,"output_tokens":20},"content":[{"type":"tool_use","id":"cu_%s","name":"private_secret_token_tool","input":{"x":1}}]}}\n' "$idx" "$idx" >>custom_spin.jsonl
+    printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"cu_%s","is_error":true,"content":"fail"}]}}\n' "$idx" >>custom_spin.jsonl
+done
+"$bin" spin-check --session custom_spin.jsonl --json >spin_ct
+check_sql "json_extract(readfile('spin_ct'),'$.alerts[0].tool')='custom_tool' AND instr(CAST(readfile('spin_ct') AS TEXT),'private_secret_token')=0"
+# 4. Private HOME path redacted in stderr on invalid CLI/instance input.
+code=0; "$bin" doctor --instances "$HOME/missing.json" --json >out 2>err_home || code=$?
+[ "$code" -ne 0 ] || exit 1
+case "$(cat err_home)" in *"$HOME"*) cat err_home >&2; exit 1 ;; *"[HOME]/missing.json"*) ;; *) cat err_home >&2; exit 1 ;; esac
+code=0; "$bin" doctor --instance "bad:$HOME" >out 2>err_home2 || code=$?
+[ "$code" -ne 0 ] || exit 1
+case "$(cat err_home2)" in *"$HOME"*) cat err_home2 >&2; exit 1 ;; *"bad:[HOME]"*) ;; *) cat err_home2 >&2; exit 1 ;; esac
+checks=$((checks + 2))
+# 5. Malformed & empty JSON task inputs rejected with exit 2.
+for badtask in '[{"task":""}]' '["one",42]' '["unfinished",'; do
+    code=0; printf '%s' "$badtask" | "$bin" plan --stdin --json >out 2>err || code=$?
+    [ "$code" = 2 ] || exit 1
+    checks=$((checks + 1))
+done
+# 6. MCP preserves id & returns -32602 on invalid broute_plan params.
+printf '%s\n' '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["a"],"max_per_pool":-1}}}' | "$bin" mcp >mcp_bad1
+check_sql "json_extract(readfile('mcp_bad1'),'$.id')=9 AND json_extract(readfile('mcp_bad1'),'$.error.code')=-32602"
+printf '%s\n' '{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["a",42]}}}' | "$bin" mcp >mcp_bad2
+check_sql "json_extract(readfile('mcp_bad2'),'$.id')=13 AND json_extract(readfile('mcp_bad2'),'$.error.code')=-32602"
+# 7. --qa-for preserved and follow-up commands shell-quoted & runnable.
+"$bin" pick --role reviewer --qa-for gpt-6.3-astra --explain --json >exp_qa
+check_sql "instr(CAST(readfile('exp_qa') AS TEXT),'--cross-audit-of gpt-6.3-astra')>0"
+"$bin" pick --role "code reviewer" --lang "visual basic" --explain --json >exp_sp
+fu_cmd=$(sqlite3 -init /dev/null :memory: "SELECT value FROM json_each(readfile('exp_sp'),'$.follow_ups') WHERE value LIKE 'broute pick %' LIMIT 1;")
+PATH="$(dirname "$bin"):$PATH" /bin/sh -c "$fu_cmd" >fu_out
+check_sql "json_extract(readfile('fu_out'),'$.role')='code reviewer' AND json_extract(readfile('fu_out'),'$.language')='visual basic'"
+# 8a. per_model pool with ANY unknown model row emits WARN + broute quota --live.
+printf '{"version":"1.7.0","window_hours":5,"weekly_days":7,"generated_at":"%s","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1.0,"entries":[{"model":"claude-opus-5-6","instance_id":"pm-1","provider":"claude","headroom_pct":82,"quota_source":"snapshot","reading_ns":10},{"model":"claude-sonnet-5-6","instance_id":"pm-1","provider":"claude","headroom_pct":100,"quota_source":"estimate","reading_ns":10}]}\n' "$now" >pm_q.json
+"$bin" quota --merge-quota pm_q.json --compact >pm_out
+case "$(cat pm_out)" in *"WARN:"*"broute quota --live"*) ;; *) cat pm_out >&2; exit 1 ;; esac
+checks=$((checks + 1))
+# 8c. matrix --top 1 returns highest-quality row (worker above reviewer).
+printf '{"rows":[{"role":"reviewer","language":"python","model":"gpt-6.3-astra","sample_n":20,"mass":20.0,"done":6.0,"gate":6.0,"clean":6.0,"steady":6.0,"speed":6.0,"runs":20,"completed":11},{"role":"worker","language":"python","model":"claude-opus-5-6","sample_n":20,"mass":20.0,"done":19.0,"gate":19.0,"clean":19.0,"steady":19.0,"speed":19.0,"runs":20,"completed":18}]}\n' >top_mat.json
+"$bin" matrix --matrix top_mat.json --top 1 --json >top1_out
+check_sql "json_array_length(readfile('top1_out'))=1 AND json_extract(readfile('top1_out'),'\$[0].role')='worker'"
+printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP and all 10 audit regression checks passed\n'
 printf 'PASS %s release checks\n' "$checks"

@@ -755,3 +755,75 @@ pub fn format_ns_rfc3339(ns: i64) -> str {
     if ns <= 0i64 { return "" }
     std.time.format_rfc3339(std.time.Timestamp { ns: ns })
 }
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 46u8
+}
+
+priv fn is_path_sep_or_delim(b: u8) -> bool {
+    b == 47u8 || b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 39u8 || b == 34u8 || b == 58u8 || b == 44u8 || b == 41u8 || b == 93u8 || b == 125u8 || b == 59u8
+}
+
+priv fn redact_home_prefix_scan(text: str, prefix: [u8]) -> str {
+    let raw: [u8] = text
+    let n = raw.len()
+    let plen = prefix.len()
+    if n <= plen { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let boundary = i == 0u64 || !is_ident_byte(raw[i - 1u64])
+        if boundary && i + plen < n && bytes_starts_with(raw[i..n], prefix) {
+            let u_start = i + plen
+            let u_end = u_start
+            while u_end < n && !is_path_sep_or_delim(raw[u_end]) {
+                u_end = u_end + 1u64
+            }
+            if u_end > u_start {
+                out.push_str("[HOME]")
+                i = u_end
+                continue
+            }
+        }
+        out.push_byte(raw[i])
+        i = i + 1u64
+    }
+    bytes_to_str(out)
+}
+
+pub fn redact_home_paths_with(text: str, home_raw: str) -> str {
+    let s = text.clone()
+    let home = home_raw.trim()
+    while home.len() > 1u64 && home.ends_with("/") {
+        let hb: [u8] = home
+        home = std.text.from_utf8_lossy(hb[0u64..hb.len() - 1u64])
+    }
+    if home.len() > 1u64 {
+        let raw: [u8] = s
+        let hb: [u8] = home
+        let n = raw.len()
+        let hlen = hb.len()
+        let out = std.bytes.Bytes.with_capacity(n)
+        let i = 0u64
+        while i < n {
+            if i + hlen <= n && bytes_starts_with(raw[i..n], hb) {
+                let before_ok = i == 0u64 || !is_ident_byte(raw[i - 1u64])
+                let after_ok = i + hlen == n || is_path_sep_or_delim(raw[i + hlen])
+                if before_ok && after_ok {
+                    out.push_str("[HOME]")
+                    i = i + hlen
+                    continue
+                }
+            }
+            out.push_byte(raw[i])
+            i = i + 1u64
+        }
+        s = bytes_to_str(out)
+    }
+    s = redact_home_prefix_scan(s, "/Users/")
+    redact_home_prefix_scan(s, "/home/")
+}
+
+pub fn redact_home_paths(text: str) -> str needs { std.sys.Env } {
+    redact_home_paths_with(text, std.sys.Env.var("HOME") ?? "")
+}
