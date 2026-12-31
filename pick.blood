@@ -178,14 +178,14 @@ priv fn find_bucket_stat(rep: LearnReport, bname: str, model: str) -> Option<Buc
     .None
 }
 
-priv struct QuotaLookupTarget {
-    instance_id: str,
-    provider: str,
-    pool: str,
-    model: str,
+pub struct QuotaLookupTarget {
+    pub instance_id: str,
+    pub provider: str,
+    pub pool: str,
+    pub model: str,
 }
 
-priv fn lookup_quota_for_instance(
+pub fn lookup_quota_for_instance(
     q: Option<QuotaSnapshot>,
     target_slot: QuotaLookupTarget,
     policy: Option<PolicyConfig>,
@@ -209,6 +209,36 @@ priv fn lookup_quota_for_instance(
         if instance_id != "" {
             if !same_instance && !same_pool { continue }
         } else if e.model != model && base_model_name(e.model) != target { continue }
+
+        // Account-wide snapshot windows (session/week) apply to EVERY model on that
+        // account/pool, independent of whether a sibling model's window expired.
+        if !timestamp_expired(e.account_resets_at, now) {
+            if e.account_window_headroom_pct is .Some(apct) {
+                let cand_pct = std.num.clamp(apct, 0.0, 100.0)
+                let cand_ex = e.account_exhausted || cand_pct <= 0.0
+                if r.account_pct.is_none() || cand_pct < (r.account_pct ?? cand_pct)
+                    || (cand_pct == (r.account_pct ?? cand_pct) && cand_ex && !r.account_exhausted) {
+                    r.account_pct = .Some(cand_pct)
+                    r.account_exhausted = cand_ex
+                    r.account_reset = e.account_resets_at.clone()
+                }
+                let r_known = quota_source_has_headroom(r.source)
+                let take_acct = r.source == "default"
+                    || !r_known
+                    || cand_pct < r.pct
+                    || (cand_pct == r.pct && cand_ex && !r.exhausted)
+                    || (cand_pct == r.pct && cand_ex == r.exhausted && e.reading_ns > r.at)
+                if take_acct {
+                    r.pct = cand_pct
+                    r.exhausted = cand_ex
+                    r.model_specific = false
+                    r.source = "snapshot"
+                    r.at = e.reading_ns
+                    r.reset = e.account_resets_at.clone()
+                }
+            }
+        }
+
         if quota_entry_expired(e, now) { continue }
         // Pool/account-level rate limits and active cooldowns block every model on that canonical pool
         // regardless of headroom (0% or >0%), while a per-model 0% snapshot without cooldown/rate_limited
@@ -240,11 +270,17 @@ priv fn lookup_quota_for_instance(
         }
         let e_known = quota_source_has_headroom(e.quota_source)
         let r_known = quota_source_has_headroom(r.source)
+        let cand_pct = std.num.clamp(e.headroom_pct, 0.0, 100.0)
+        let cand_ex = e_known && (e.exhausted || cand_pct <= 0.0)
         let take = r.source == "default"
             || (e_known && !r_known)
-            || (e_known == r_known && (e.headroom_pct < r.pct || (e.headroom_pct == r.pct && e.reading_ns > r.at)))
+            || (e_known == r_known && (cand_pct < r.pct
+                || (cand_pct == r.pct && cand_ex && !r.exhausted)
+                || (cand_pct == r.pct && cand_ex == r.exhausted && e.reading_ns > r.at)))
         if take {
-            r.pct = std.num.clamp(e.headroom_pct, 0.0, 100.0)
+            r.pct = cand_pct
+            r.exhausted = cand_ex
+            r.model_specific = e.model_specific
             r.source = e.quota_source.clone()
             r.at = e.reading_ns
             r.reset = e.resets_at.clone()
@@ -553,15 +589,17 @@ pub fn route_fleet(
                 now,
             )
             apply_usage(request.usage, key, provider, mapped, now, model, mut reading)
-            let status = quota_status(reading.source, reading.pct, reading.cooldown)
-            let unavailable = status == "blocked" || reading.cooldown
+            let status = quota_status_exact(reading.source, reading.pct, reading.cooldown, reading.exhausted)
+            let unavailable = status == "blocked" || reading.cooldown || reading.exhausted
 
             if declined && !unavailable { declines = declines + 1 }
             candidates.push(PickCandidate {
                 instance_id: id, provider: provider, model: model.clone(), tier: tier_idx,
                 score: round3(est.score), win_rate: round3(est.done_rate), blocked: blocked || unavailable,
                 shared_pool: pool, status: status.clone(),
-                quota_headroom_pct: if !quota_source_has_headroom(reading.source) { .None } else { .Some(round2(reading.pct)) }, recent_429: reading.hits, cooldown_active: reading.cooldown, sessions: est.n,
+                quota_headroom_pct: if !quota_source_has_headroom(reading.source) { .None } else { .Some(round2(reading.pct)) },
+                model_specific: reading.model_specific,
+                recent_429: reading.hits, cooldown_active: reading.cooldown, sessions: est.n,
                 quota_source: reading.source, resets_in_min: reset_minutes(usage_time(reading.reset), now),
                 resets_at: reading.reset,
                 quota_age_s: reading_age(reading.at, now),

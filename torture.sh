@@ -1054,5 +1054,107 @@ printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":1013,\"method\":\"tools/call\",\"para
 check_sql "json_extract(readfile('qa10_p2_mcp_valid'),'$.error') IS NULL AND json_extract(readfile('qa10_p2_mcp_valid'),'$.result.isError')=0"
 checks=$((checks + 12))
 
-printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3 and QA Audit checks passed\n'
+# QA-11. Cold Astra 6.3 Stress Test #4 (all 4 P1s + 3 P2s across CLI & live stdio MCP).
+# P1 #1: exporting and replaying --quota-json preserves account-wide session exhaustion while isolating model-specific exhaustion.
+mkdir -p qa11_p1/a_logs
+printf '%s\n' '{"schema":1,"accounts":[{"id":"a","provider":"codex","status":"ok","windows":[{"kind":"session","used_percent":100}]}]}' >qa11_p1/u_acct.json
+printf '%s\n' '{"schema":1,"accounts":[{"id":"a","provider":"codex","status":"ok","windows":[{"kind":"session","used_percent":5},{"kind":"model","model":"gpt-6.3-astra","used_percent":100}]}]}' >qa11_p1/u_model.json
+
+"$bin" quota --no-cache --instance "a:codex:$root/qa11_p1/a_logs" --usage-snapshot qa11_p1/u_acct.json --out qa11_p1/q_acct.json --json >qa11_p1_q_acct
+"$bin" pick --task "fix bug" --quota-json qa11_p1/q_acct.json --json >qa11_p1_pick_acct
+"$bin" plan --tasks "fix bug" --quota-json qa11_p1/q_acct.json --json >qa11_p1_plan_acct
+check_sql "json_extract(readfile('qa11_p1_q_acct'),'$.accounts[0].account_exhausted')=1 AND json_extract(readfile('qa11_p1_pick_acct'),'$.status')='unavailable' AND json_extract(readfile('qa11_p1_pick_acct'),'$.model')='' AND json_extract(readfile('qa11_p1_plan_acct'),'$.assignments[0].builder.model')=''"
+printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":1101,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"fix bug\",\"quota_json\":\"$root/qa11_p1/q_acct.json\"}}}" | "$bin" mcp >qa11_p1_mcp_p_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa11_p1_mcp_p_raw'),'$.result.content[0].text');" >qa11_p1_mcp_p
+printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":1102,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_plan\",\"arguments\":{\"tasks\":[\"fix bug\"],\"quota_json\":\"$root/qa11_p1/q_acct.json\"}}}" | "$bin" mcp >qa11_p1_mcp_pl_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa11_p1_mcp_pl_raw'),'$.result.content[0].text');" >qa11_p1_mcp_pl
+check_sql "json_extract(readfile('qa11_p1_mcp_p'),'$.status')='unavailable' AND json_extract(readfile('qa11_p1_mcp_p'),'$.model')='' AND json_extract(readfile('qa11_p1_mcp_pl'),'$.assignments[0].builder.model')=''"
+
+"$bin" quota --no-cache --instance "a:codex:$root/qa11_p1/a_logs" --usage-snapshot qa11_p1/u_model.json --out qa11_p1/q_model.json --json >qa11_p1_q_model
+"$bin" pick --task "fix bug" --quota-json qa11_p1/q_model.json --json >qa11_p1_pick_model
+"$bin" plan --tasks "fix bug" --quota-json qa11_p1/q_model.json --json >qa11_p1_plan_model
+check_sql "json_extract(readfile('qa11_p1_pick_model'),'$.status')='ok' AND json_extract(readfile('qa11_p1_pick_model'),'$.model')='gpt-6.2-sol' AND json_extract(readfile('qa11_p1_pick_model'),'$.quota_headroom_pct')=95 AND json_extract(readfile('qa11_p1_plan_model'),'$.assignments[0].builder.model')='gpt-6.2-sol' AND json_extract(readfile('qa11_p1_plan_model'),'$.assignments[0].builder.headroom_pct')=95"
+checks=$((checks + 6))
+
+# P1 #2: shared physical transcript dir deduplication (shared_with AND symlinked alias) across quota, learn, spin-check & MCP.
+mkdir -p qa11_p2/dup
+ln -s "$root/qa11_p2/dup" qa11_p2/dup_link
+printf '{"timestamp":"%s","type":"assistant","message":{"id":"m1","model":"claude-opus-5-6","usage":{"input_tokens":100,"output_tokens":10},"content":[]}}\n{"timestamp":"%s","type":"system","subtype":"api_error","error":"HTTP 429 Too Many Requests"}\n' "$now_qa9" "$now_qa9" >qa11_p2/dup/s.jsonl
+printf '{"instances":[{"id":"d","provider":"claude","dir":"%s/qa11_p2/dup","enabled":true},{"id":"d-fenced","provider":"claude","dir":"%s/qa11_p2/dup_link","enabled":true}]}\n' "$root" "$root" >qa11_p2/insts.json
+"$bin" quota --no-cache --instances qa11_p2/insts.json --json >qa11_p2_q
+"$bin" learn --instances qa11_p2/insts.json --json >qa11_p2_l
+"$bin" pick --task "fix bug" --live-quota --no-quota-cache --instances qa11_p2/insts.json --json >qa11_p2_p
+check_sql "json_extract(readfile('qa11_p2_q'),'$.files_scanned')=1 AND json_extract(readfile('qa11_p2_q'),'$.total_tokens_5h')=110 AND json_extract(readfile('qa11_p2_q'),'$.total_recent_429')=1 AND json_extract(readfile('qa11_p2_l'),'$.files_scanned')=1 AND json_extract(readfile('qa11_p2_l'),'$.sessions_parsed')=1 AND json_extract(readfile('qa11_p2_p'),'$.status')='unavailable'"
+printf '{"timestamp":"%s","type":"system","subtype":"api_error","error":"rate_limit_error 429"}\n{"timestamp":"%s","type":"system","subtype":"api_error","error":"status: 429"}\n' "$now_qa9" "$now_qa9" >>qa11_p2/dup/s.jsonl
+"$bin" spin-check --instances qa11_p2/insts.json --json >qa11_p2_s
+printf '%s\n' '{"jsonrpc":"2.0","id":1121,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{}}}' | "$bin" mcp --instances qa11_p2/insts.json >qa11_p2_mcp_s_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa11_p2_mcp_s_raw'),'$.result.content[0].text');" >qa11_p2_mcp_s
+check_sql "json_extract(readfile('qa11_p2_s'),'$.files_scanned')=1 AND json_array_length(readfile('qa11_p2_s'),'$.alerts')=1 AND json_extract(readfile('qa11_p2_mcp_s'),'$.files_scanned')=1 AND json_array_length(readfile('qa11_p2_mcp_s'),'$.alerts')=1"
+checks=$((checks + 4))
+
+# P1 #3: timestamp milliseconds .429Z never trigger fake 429s or cooldowns.
+mkdir -p qa11_p3/fake qa11_p3/real
+ts_base_qa11=$(printf '%s' "$now_qa9" | cut -c1-19)
+ts_429_qa11="${ts_base_qa11}.429Z"
+printf '{"timestamp":"%s","type":"assistant","message":{"id":"m1","model":"claude-opus-5-6","usage":{"input_tokens":500,"output_tokens":50},"content":[]}}\n' "$ts_429_qa11" >qa11_p3/fake/s.jsonl
+for _k in 1 2 3; do
+    printf '{"timestamp":"%s","type":"system","subtype":"api_error","error":"request timeout"}\n' "$ts_429_qa11" >>qa11_p3/fake/s.jsonl
+done
+"$bin" quota --no-cache --instance "c:claude:$root/qa11_p3/fake" --json >qa11_p3_qf
+"$bin" spin-check --instance "c:claude:$root/qa11_p3/fake" --json >qa11_p3_sf
+check_sql "json_extract(readfile('qa11_p3_qf'),'$.total_recent_429')=0 AND json_extract(readfile('qa11_p3_qf'),'$.accounts[0].models[0].cooldown_active')=0 AND json_array_length(readfile('qa11_p3_sf'),'$.alerts')=0"
+printf '{"timestamp":"%s","type":"assistant","message":{"id":"m1","model":"claude-opus-5-6","usage":{"input_tokens":500,"output_tokens":50},"content":[]}}\n{"timestamp":"%s","type":"system","subtype":"api_error","error":"rate_limit_error 429"}\n{"timestamp":"%s","type":"system","subtype":"api_error","status":429,"error":"Too many requests"}\n{"timestamp":"%s","type":"system","subtype":"api_error","error":"HTTP 429"}\n' "$ts_429_qa11" "$ts_429_qa11" "$ts_429_qa11" "$ts_429_qa11" >qa11_p3/real/s.jsonl
+"$bin" quota --no-cache --instance "c:claude:$root/qa11_p3/real" --json >qa11_p3_qr
+"$bin" spin-check --instance "c:claude:$root/qa11_p3/real" --json >qa11_p3_sr
+check_sql "json_extract(readfile('qa11_p3_qr'),'$.total_recent_429')=3 AND json_extract(readfile('qa11_p3_qr'),'$.accounts[0].models[0].cooldown_active')=1 AND json_array_length(readfile('qa11_p3_sr'),'$.alerts')=1 AND json_extract(readfile('qa11_p3_sr'),'$.alerts[0].spin_mode')='quota_backoff'"
+checks=$((checks + 4))
+
+# P1 #4: spin-check escalate_model skips disabled or exhausted Codex and suggests claude-sonnet-5-6 (CLI & MCP).
+mkdir -p qa11_p4/claude qa11_p4/codex
+printf '{"timestamp":"%s","type":"user","message":{"role":"user","content":"Fix parser bug"}}\n' "$now_qa9" >qa11_p4/claude/s.jsonl
+for k in 1 2 3 4 5; do
+    printf '{"timestamp":"%s","type":"assistant","message":{"id":"m_%s","model":"claude-opus-5-6","usage":{"input_tokens":300,"output_tokens":50},"content":[{"type":"tool_use","id":"tu_%s","name":"Bash","input":{"command":"pytest -q"}}]}}\n{"timestamp":"%s","type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_%s","is_error":true,"content":"AssertionError: boom"}]}}\n' "$now_qa9" "$k" "$k" "$now_qa9" "$k" >>qa11_p4/claude/s.jsonl
+done
+printf '{"instances":[{"id":"c","provider":"claude","dir":"%s/qa11_p4/claude","enabled":true},{"id":"x","provider":"codex","dir":"%s/qa11_p4/codex","enabled":false}]}\n' "$root" "$root" >qa11_p4/dis.json
+printf '{"instances":[{"id":"c","provider":"claude","dir":"%s/qa11_p4/claude","enabled":true},{"id":"x","provider":"codex","dir":"%s/qa11_p4/codex","enabled":true}]}\n' "$root" "$root" >qa11_p4/both.json
+printf '%s\n' '{"schema":1,"accounts":[{"id":"x","provider":"codex","status":"ok","windows":[{"kind":"session","used_percent":100}]}]}' >qa11_p4/u_x100.json
+"$bin" spin-check --instances qa11_p4/dis.json --json >qa11_p4_dis
+"$bin" spin-check --instances qa11_p4/both.json --usage-snapshot qa11_p4/u_x100.json --json >qa11_p4_exh
+printf '%s\n' '{"jsonrpc":"2.0","id":1141,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{}}}' | "$bin" mcp --instances qa11_p4/dis.json >qa11_p4_mcp_dis_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa11_p4_mcp_dis_raw'),'$.result.content[0].text');" >qa11_p4_mcp_dis
+printf '%s\n' '{"jsonrpc":"2.0","id":1142,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{}}}' | BROUTE_USAGE_SNAPSHOT="$root/qa11_p4/u_x100.json" "$bin" mcp --instances qa11_p4/both.json >qa11_p4_mcp_exh_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa11_p4_mcp_exh_raw'),'$.result.content[0].text');" >qa11_p4_mcp_exh
+check_sql "json_extract(readfile('qa11_p4_dis'),'$.alerts[0].suggested_fallback')='claude-sonnet-5-6' AND json_extract(readfile('qa11_p4_exh'),'$.alerts[0].suggested_fallback')='claude-sonnet-5-6' AND json_extract(readfile('qa11_p4_mcp_dis'),'$.alerts[0].suggested_fallback')='claude-sonnet-5-6' AND json_extract(readfile('qa11_p4_mcp_exh'),'$.alerts[0].suggested_fallback')='claude-sonnet-5-6'"
+checks=$((checks + 4))
+
+# P2 #1: sibling model at 99% or 100% never drags down Astra (95%) in plan, pick, quota (CLI & MCP).
+mkdir -p qa11_p21/a_logs
+printf '%s\n' '{"schema":1,"accounts":[{"id":"a","provider":"codex","status":"ok","windows":[{"kind":"session","used_percent":5},{"kind":"model","model":"gpt-6.2-sol","used_percent":99}]}]}' >qa11_p21/u99.json
+"$bin" pick --task "fix bug" --instance "a:codex:$root/qa11_p21/a_logs" --usage-snapshot qa11_p21/u99.json --json >qa11_p21_pick
+"$bin" plan --tasks "fix bug" --instance "a:codex:$root/qa11_p21/a_logs" --usage-snapshot qa11_p21/u99.json --json >qa11_p21_plan
+printf '%s\n' '{"jsonrpc":"2.0","id":1211,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix bug"]}}}' | BROUTE_USAGE_SNAPSHOT="$root/qa11_p21/u99.json" "$bin" mcp --instance "a:codex:$root/qa11_p21/a_logs" >qa11_p21_mcp_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa11_p21_mcp_raw'),'$.result.content[0].text');" >qa11_p21_mcp
+check_sql "json_extract(readfile('qa11_p21_pick'),'$.model')='gpt-6.3-astra' AND json_extract(readfile('qa11_p21_pick'),'$.quota_headroom_pct')=95 AND json_extract(readfile('qa11_p21_plan'),'$.assignments[0].builder.model')='gpt-6.3-astra' AND json_extract(readfile('qa11_p21_plan'),'$.assignments[0].builder.headroom_pct')=95 AND json_extract(readfile('qa11_p21_plan'),'$.assignments[0].builder.risk')='green' AND json_extract(readfile('qa11_p21_mcp'),'$.assignments[0].builder.headroom_pct')=95"
+checks=$((checks + 3))
+
+# P2 #2: snapshot used_percent 99.996 remains eligible (only >= 100.0 is exhausted).
+mkdir -p qa11_p22/a_logs
+printf '%s\n' '{"schema":1,"accounts":[{"id":"a","provider":"codex","status":"ok","windows":[{"kind":"session","used_percent":99.996}]}]}' >qa11_p22/u99996.json
+"$bin" pick --task "fix bug" --instance "a:codex:$root/qa11_p22/a_logs" --usage-snapshot qa11_p22/u99996.json --json >qa11_p22_pick
+printf '%s\n' '{"jsonrpc":"2.0","id":1221,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix bug"}}}' | BROUTE_USAGE_SNAPSHOT="$root/qa11_p22/u99996.json" "$bin" mcp --instance "a:codex:$root/qa11_p22/a_logs" >qa11_p22_mcp_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa11_p22_mcp_raw'),'$.result.content[0].text');" >qa11_p22_mcp
+check_sql "json_extract(readfile('qa11_p22_pick'),'$.status')='ok' AND json_extract(readfile('qa11_p22_pick'),'$.model')='gpt-6.3-astra' AND json_extract(readfile('qa11_p22_mcp'),'$.status')='ok' AND json_extract(readfile('qa11_p22_mcp'),'$.model')='gpt-6.3-astra'"
+checks=$((checks + 2))
+
+# P2 #3: explicit malformed --session fails in spin-check (CLI exit 1 & MCP -32602), plus CLI flag conflicts exit 2.
+mkdir -p qa11_p23
+printf '%s\n' '{"a":bad}' >qa11_p23/bad.jsonl
+assert_exit 1 "$bin" spin-check --session qa11_p23/bad.jsonl --json
+printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":1231,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_spin_check\",\"arguments\":{\"session\":\"$root/qa11_p23/bad.jsonl\"}}}" | "$bin" mcp >qa11_p23_mcp_bad
+check_sql "json_extract(readfile('qa11_p23_mcp_bad'),'$.error.code')=-32602"
+assert_exit 2 "$bin" quota --cache qa11_p23/c.json --no-cache --json
+assert_exit 2 "$bin" plan --tasks foo --task bar --json
+checks=$((checks + 4))
+
+printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3, QA Audit and Stress Test #4 checks passed\n'
 printf 'PASS %s release checks\n' "$checks"

@@ -138,7 +138,7 @@ priv fn resolve_cli_instances(
     has_explicit_sources: bool,
 ) -> Result<Vec<InstanceConfig>, u8> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if !has_explicit_sources {
-        return .Ok(discover_local_instances())
+        return .Ok(link_shared_dir_instances(discover_local_instances()))
     }
 
     let out: Vec<InstanceConfig> = Vec.new<InstanceConfig>()
@@ -194,7 +194,7 @@ priv fn resolve_cli_instances(
         })
     }
 
-    .Ok(out)
+    .Ok(link_shared_dir_instances(out))
 }
 
 priv fn load_opt_usage_snapshot(
@@ -418,6 +418,7 @@ priv fn cmd_spin_check(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
     let explicit_specs: Vec<str> = Vec.new<str>()
     let has_explicit_sources: bool = false
     let policy_path: str = ""
+    let usage_path: str = ""
     let pin_models: Vec<str> = Vec.new<str>()
     let allow_models: Vec<str> = Vec.new<str>()
     let no_supersede: bool = false
@@ -434,6 +435,8 @@ priv fn cmd_spin_check(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
             as_json = true
         } else if a == "--no-supersede" {
             no_supersede = true
+        } else if take_opt_val(args, mut i, "--usage-snapshot") is .Some(v) {
+            usage_path = v
         } else if take_opt_val(args, mut i, "--pin-model") is .Some(v) {
             pin_models.push(v)
         } else if take_opt_val(args, mut i, "--allow-model") is .Some(v) {
@@ -501,9 +504,20 @@ priv fn cmd_spin_check(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
         .Some(p) => apply_cli_policy_overrides(p, pin_models, allow_models, no_supersede),
         .None => return 1u8,
     }
+    let .Some(usage_snap) = load_opt_usage_snapshot("spin-check", usage_path, policy_opt) else { return 1u8 }
 
-    let rep = run_spin_check_instances(insts, hours, session_path, policy_opt)
-    enrich_spin_report_for_instances(mut rep, insts, policy_opt)
+    let rep = match run_spin_check_session_strict(insts, hours, session_path, policy_opt) {
+        .Ok(r) => r,
+        .Err(detail) => {
+            let msg = redact_home_paths("broute spin-check: ${detail}")
+            write_stderr(msg)
+            if as_json {
+                let _ = write_stdout("${std.json.encode(CliErrorPayload { error: msg, code: 1u8 })}\n")
+            }
+            return 1u8
+        },
+    }
+    enrich_spin_report_for_instances_with_usage(mut rep, insts, usage_snap, policy_opt)
     if as_json {
         let pretty: str = pretty_json(std.json.encode(rep))
         return write_stdout("${pretty}\n")
@@ -917,6 +931,10 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, st
         i = i + 1u64
     }
 
+    if no_cache && cache_path.len() > 0u64 {
+        write_stderr("broute quota: conflicting flags --cache and --no-cache (choose one)")
+        return 2u8
+    }
     let timer = std.time.Timer.start()
     let policy_opt = match load_opt_policy("quota", policy_path) {
         .Some(p) => apply_exclusions(apply_cli_policy_overrides(p, pin_models, allow_models, no_supersede), exclusions),
@@ -1325,6 +1343,8 @@ priv fn cmd_doctor(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
 
 priv fn cmd_plan(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let tasks = Vec.new<PlanTaskInput>()
+    let has_tasks_flag = false
+    let has_task_flag = false
     let file_path = ""
     let read_stdin = false
     let with_qa = false
@@ -1375,11 +1395,13 @@ priv fn cmd_plan(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Env, std
         } else if a == "--no-supersede" {
             no_supersede = true
         } else if take_opt_val(args, mut i, "--tasks") is .Some(v) {
+            has_tasks_flag = true
             for part in v.split("|") {
                 let t = part.trim()
                 if t != "" { tasks.push(PlanTaskInput { task: t }) }
             }
         } else if take_opt_val(args, mut i, "--task") is .Some(v) {
+            has_task_flag = true
             let t = v.trim()
             if t != "" { tasks.push(PlanTaskInput { task: t }) }
         } else if take_opt_val(args, mut i, "--file") is .Some(v) {
@@ -1438,6 +1460,10 @@ priv fn cmd_plan(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Env, std
         i = i + 1u64
     }
 
+    if has_tasks_flag && has_task_flag {
+        write_stderr("broute plan: conflicting flags --tasks and --task (choose one)")
+        return 2u8
+    }
     if live_quota && quota_path.len() > 0u64 {
         write_stderr("broute plan: conflicting flags --live-quota and --quota-json (choose one)")
         return 2u8

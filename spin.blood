@@ -38,20 +38,6 @@ pub fn validate_readable_session_file(session_path: str) -> Result<str, str> nee
     }
 }
 
-priv fn canonical_fs_path(path: str) -> str needs { std.sys.Fs } {
-    let trimmed = path.trim()
-    if trimmed == "" { return "" }
-    let resolved = try { std.sys.Fs.resolve(trimmed)? } catch {
-        std.sys.IoError { .. } => std.path.normalize(trimmed)
-    }
-    let norm = std.path.normalize(resolved)
-    if norm.len() > 1u64 && norm.ends_with("/") {
-        let raw: [u8] = norm
-        return std.text.from_utf8_lossy(raw[0..raw.len() - 1u64])
-    }
-    norm
-}
-
 priv fn path_is_within_dir(file_canon: str, dir_canon: str) -> bool {
     if file_canon == "" || dir_canon == "" { return false }
     if file_canon == dir_canon { return true }
@@ -168,7 +154,11 @@ pub fn build_spin_diagnosis(
     bucket: str,
     fallback: str,
 ) -> str {
-    let advice = if spin_action(kind, metric) == "reroute" { "reroute to ${fallback}" } else { spin_action(kind, metric) }
+    let advice = if spin_action(kind, metric) == "reroute" {
+        if fallback != "" { "reroute to ${fallback}" } else { "pause_for_human (no eligible fallback available)" }
+    } else {
+        spin_action(kind, metric)
+    }
     match kind {
         SpinKind.RepeatedToolError =>
             "[REPEATED_TOOL_ERROR] ${tool} failed ${metric}x consecutively with no file edit (model=${model}, bucket=${bucket}) -> ${advice}",
@@ -261,24 +251,34 @@ priv fn usage_account_canonical_pool(
     default_pool(a.id, prov)
 }
 
-// Enrich quota_backoff spin alerts with live/cached rate-limit checks across
-// configured instance dirs + local usage snapshot, so blocked alternatives are
-// excluded even on a cold cache.
+// Enrich spin alerts with live/cached fleet eligibility & rate-limit checks across
+// configured instance dirs + local usage snapshot, so disabled/exhausted models and
+// blocked pools are excluded even on a cold cache.
 pub fn enrich_spin_report_for_instances(
     mut rep: SpinReport,
     instances: Vec<InstanceConfig>,
     policy_opt: Option<PolicyConfig>,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let has_qb = for a in rep.alerts { if a.spin_mode == "quota_backoff" { break true } } else { false }
-    if !has_qb { return }
-    let cache_path = default_quota_cache_path()
-    let q = scan_quota_readonly_for_spin(instances, policy_opt, cache_path)
-    if q.is_none() {
-        q = cached_quota_for_policy(instances, cache_path, policy_opt)
-    }
-    share_pool_quota(mut q, instances, policy_opt)
+    if rep.alerts.is_empty() { return }
     let u = load_usage_snapshot("", policy_opt)
-    enrich_spin_report_pools(mut rep, q, u, instances, policy_opt)
+    enrich_spin_report_for_instances_with_usage(mut rep, instances, u, policy_opt)
+}
+
+pub fn enrich_spin_report_for_instances_with_usage(
+    mut rep: SpinReport,
+    instances: Vec<InstanceConfig>,
+    usage: UsageSnapshot,
+    policy_opt: Option<PolicyConfig>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if rep.alerts.is_empty() { return }
+    let linked = link_shared_dir_instances(instances)
+    let cache_path = default_quota_cache_path()
+    let q = scan_quota_readonly_for_spin(linked, policy_opt, cache_path)
+    if q.is_none() {
+        q = cached_quota_for_policy(linked, cache_path, policy_opt)
+    }
+    share_pool_quota(mut q, linked, policy_opt)
+    enrich_spin_report_pools(mut rep, q, usage, linked, policy_opt)
 }
 
 // Upgrade quota_backoff alerts with the healthiest known sibling pool from local quota/usage cache,
@@ -331,19 +331,19 @@ priv fn best_spin_pool_for_alert(
             let pool = effective_entry_pool(e, policy, pool_map)
             if pool == "" || alert_blocked.contains(pool) { continue }
             if restrict_to_fleet && !enabled_pools.contains(pool) { continue }
-            let st = quota_status(e.quota_source, e.headroom_pct, e.cooldown_active)
+            let st = quota_status_exact(e.quota_source, e.headroom_pct, e.cooldown_active, e.exhausted)
             let is_exact = target_base != "" && base_model_name(e.model) == target_base
             let is_wide = e.quota_source == "provider" || e.quota_source == "supplied"
             if is_exact {
-                if st == "blocked" || e.headroom_pct <= 0.0 {
-                    let _ = alert_blocked.insert(pool)
+                if st == "blocked" || e.exhausted || e.headroom_pct <= 0.0 {
+                    let _ = alert_blocked.insert(pool.clone())
                 } else if st == "ok" && e.headroom_pct > 0.0 {
                     let _ = seen_pools.insert(pool.clone())
                     min_insert_f64(mut exact_hr, pool, e.headroom_pct)
                 }
             } else if is_wide {
-                if st == "blocked" || e.headroom_pct <= 0.0 {
-                    let _ = alert_blocked.insert(pool)
+                if st == "blocked" || e.exhausted || e.headroom_pct <= 0.0 {
+                    let _ = alert_blocked.insert(pool.clone())
                 } else if st == "ok" && e.headroom_pct > 0.0 {
                     let _ = seen_pools.insert(pool.clone())
                     min_insert_f64(mut wide_hr, pool, e.headroom_pct)
@@ -353,6 +353,9 @@ priv fn best_spin_pool_for_alert(
                 // per-model exhaustions and must not block a healthy target model.
                 let _ = seen_pools.insert(pool.clone())
                 min_insert_f64(mut other_hr, pool, e.headroom_pct)
+            }
+            if !timestamp_expired(e.account_resets_at, now_ns) && e.account_exhausted {
+                let _ = alert_blocked.insert(pool)
             }
         }
     }
@@ -397,8 +400,8 @@ priv fn best_spin_pool_for_alert(
                 if w.used_percent is .Some(u) && u > max_used { max_used = u }
             }
             if max_used < 0.0 { continue }
-            let h = std.num.clamp(100.0 - max_used, 0.0, 100.0)
-            if h <= 0.0 {
+            let h = remaining_headroom_pct(max_used)
+            if max_used >= 100.0 || h <= 0.0 {
                 let _ = alert_blocked.insert(pool)
             } else {
                 min_insert_f64(mut usage_headroom, pool, h)
@@ -421,6 +424,148 @@ priv fn best_spin_pool_for_alert(
         }
     })
     (best_pool, best_pct)
+}
+
+priv fn parse_spin_kind(kind: str) -> SpinKind {
+    match kind {
+        "REPEATED_TOOL_ERROR" => SpinKind.RepeatedToolError,
+        "ZERO_EDIT_BURN" => SpinKind.ZeroEditBurn,
+        "TEST_THRASH" => SpinKind.TestThrash,
+        "EDIT_OSCILLATION" => SpinKind.EditOscillation,
+        "CONTEXT_THRASH" => SpinKind.ContextThrash,
+        "QUOTA_BACKOFF" => SpinKind.QuotaBackoff,
+        "READ_LOOP" => SpinKind.ReadLoop,
+        _ => SpinKind.RepeatedToolError,
+    }
+}
+
+priv fn spin_model_is_eligible(
+    model: str,
+    quota: Option<QuotaSnapshot>,
+    usage: UsageSnapshot,
+    instances: Vec<InstanceConfig>,
+    policy: Option<PolicyConfig>,
+    pool_map: PoolIdentityMap,
+    restrict_to_fleet: bool,
+    now_ns: i64,
+) -> bool {
+    let m_prov = model_provider(model)
+    let matched_enabled = 0u64
+    let matched_disabled = 0u64
+    for inst in instances {
+        if m_prov is Provider.Unknown || parse_provider(inst.provider) != m_prov { continue }
+        if !inst.enabled {
+            matched_disabled = matched_disabled + 1u64
+            continue
+        }
+        matched_enabled = matched_enabled + 1u64
+        let key = if inst.provider_instance_id != "" { inst.provider_instance_id.clone() } else { inst.id.clone() }
+        let mapped = explicit_instance_pool(inst, policy, pool_map)
+        let pool = resolve_instance_pool(inst, policy, pool_map)
+        let reading = lookup_quota_for_instance(
+            quota,
+            QuotaLookupTarget { instance_id: inst.id.clone(), provider: inst.provider.clone(), pool: pool, model: model.clone() },
+            policy,
+            pool_map,
+            now_ns,
+        )
+        apply_usage(usage, key, inst.provider, mapped, now_ns, model, mut reading)
+        let st = quota_status_exact(reading.source, reading.pct, reading.cooldown, reading.exhausted)
+        if st != "blocked" && !reading.cooldown && !reading.exhausted {
+            return true
+        }
+    }
+    if matched_enabled > 0u64 { return false }
+    if matched_disabled > 0u64 || restrict_to_fleet { return false }
+
+    // No explicit instance configured for this provider and not restricted to a multi-instance fleet:
+    // still respect explicit exhaustion/cooldown in supplied usage snapshots or quota snapshots.
+    if usage.schema == 1u64 && !(m_prov is Provider.Unknown) {
+        let saw_prov = false
+        let any_ok = for a in usage.accounts {
+            if parse_provider(a.provider) != m_prov { continue }
+            saw_prov = true
+            if a.status != "ok" { continue }
+            let max_used = -1.0
+            for w in a.windows {
+                if usage_window_expired(w, now_ns) { continue }
+                if w.kind == "model" {
+                    let .Some(wn) = w.model else { continue }
+                    if !window_applies(wn, model) { continue }
+                } else if w.kind != "session" && w.kind != "week" {
+                    continue
+                }
+                if w.used_percent is .Some(u) && u > max_used { max_used = u }
+            }
+            if max_used < 100.0 { break true }
+        } else { false }
+        if saw_prov && !any_ok { return false }
+    }
+    if quota is .Some(snap) {
+        let target_base = base_model_name(model)
+        let saw_row = false
+        let any_ok = for e in snap.entries {
+            let eprov = normalize_provider_str(e.provider, e.model)
+            let same_prov = !(m_prov is Provider.Unknown) && parse_provider(eprov) == m_prov
+            let same_model = base_model_name(e.model) == target_base
+            if !same_model && !same_prov { continue }
+            if !timestamp_expired(e.account_resets_at, now_ns) && e.account_exhausted {
+                saw_row = true
+                continue
+            }
+            if quota_entry_expired(e, now_ns) { continue }
+            if same_model || e.cooldown_active || e.rate_limited || e.quota_source == "provider" {
+                saw_row = true
+                let st = quota_status_exact(e.quota_source, e.headroom_pct, e.cooldown_active || e.rate_limited, e.exhausted)
+                if st != "blocked" && !e.cooldown_active && !e.rate_limited && !e.exhausted {
+                    break true
+                }
+            }
+        } else { false }
+        if saw_row && !any_ok { return false }
+    }
+    true
+}
+
+priv fn choose_eligible_spin_fallback(
+    alert: SpinAlert,
+    quota: Option<QuotaSnapshot>,
+    usage: UsageSnapshot,
+    instances: Vec<InstanceConfig>,
+    policy: Option<PolicyConfig>,
+    pool_map: PoolIdentityMap,
+    restrict_to_fleet: bool,
+    now_ns: i64,
+) -> str {
+    let all_known = Vec.new<str>()
+    if alert.model != "" { all_known.push(alert.model.clone()) }
+    if quota is .Some(snap) {
+        for e in snap.entries { all_known.push(e.model.clone()) }
+        for nm in snap.available_models { all_known.push(nm.clone()) }
+    }
+    for nm in usage_models(usage) { all_known.push(nm.clone()) }
+    let sup_idx = build_supersession_index(policy, all_known)
+    let bucket = parse_bucket(alert.bucket) ?? TaskBucket.TightFix
+    let cur_base = base_model_name(alert.model)
+
+    let seen = Set.new<str>()
+    let cands = Vec.new<str>()
+    for m in raw_qualified_for_bucket(bucket, policy, sup_idx) {
+        if is_model_eligible(sup_idx, m) && m != alert.model && base_model_name(m) != cur_base && seen.insert(m.clone()) {
+            cands.push(m.clone())
+        }
+    }
+    for m in default_qualified_models(bucket, sup_idx) {
+        if is_model_eligible(sup_idx, m) && m != alert.model && base_model_name(m) != cur_base && seen.insert(m.clone()) {
+            cands.push(m.clone())
+        }
+    }
+    for m in cands {
+        if spin_model_is_eligible(m, quota, usage, instances, policy, pool_map, restrict_to_fleet, now_ns) {
+            return m.clone()
+        }
+    }
+    ""
 }
 
 pub fn enrich_spin_report_pools_at(
@@ -483,10 +628,13 @@ pub fn enrich_spin_report_pools_at(
     // block ALL models on that canonical pool.
     if quota is .Some(snap) {
         for e in snap.entries {
-            if quota_entry_expired(e, now_ns) { continue }
             let pool = effective_entry_pool(e, policy, pool_map)
             if pool == "" { continue }
-            if e.cooldown_active || e.rate_limited || (e.quota_source == "provider" && e.headroom_pct <= 0.0) {
+            if !timestamp_expired(e.account_resets_at, now_ns) && e.account_exhausted {
+                let _ = pool_blocked.insert(pool.clone())
+            }
+            if quota_entry_expired(e, now_ns) { continue }
+            if e.cooldown_active || e.rate_limited || (e.quota_source == "provider" && (e.exhausted || e.headroom_pct <= 0.0)) {
                 let _ = pool_blocked.insert(pool)
             }
         }
@@ -511,6 +659,30 @@ pub fn enrich_spin_report_pools_at(
     }
 
     for i in 0u64..rep.alerts.len() {
+        let kind = parse_spin_kind(rep.alerts[i].kind)
+        let eligible_fb = choose_eligible_spin_fallback(
+            rep.alerts[i],
+            quota,
+            usage,
+            instances,
+            policy,
+            pool_map,
+            restrict_to_fleet,
+            now_ns,
+        )
+        rep.alerts[i].suggested_fallback = eligible_fb.clone()
+        rep.alerts[i].diagnosis = build_spin_diagnosis(
+            kind,
+            rep.alerts[i].tool,
+            rep.alerts[i].metric,
+            rep.alerts[i].model,
+            rep.alerts[i].bucket,
+            eligible_fb,
+        )
+        let (rec_action, rec_detail) = spin_recommended_action(kind, rep.alerts[i].metric, eligible_fb, "")
+        rep.alerts[i].recommended_action = rec_action
+        rep.alerts[i].recovery_detail = rec_detail
+
         if rep.alerts[i].spin_mode != "quota_backoff" { continue }
         let failing_pool = alert_canonical_pool(rep.alerts[i], instances, policy, pool_map)
         let (best_pool, best_pct) = best_spin_pool_for_alert(
@@ -531,66 +703,105 @@ pub fn enrich_spin_report_pools_at(
     }
 }
 
+pub fn run_spin_check_session_strict(
+    instances: Vec<InstanceConfig>,
+    hours: u64,
+    session_path: str,
+    policy_opt: Option<PolicyConfig>,
+) -> Result<SpinReport, str> needs { std.sys.Fs, std.sys.Clock } {
+    if session_path.len() == 0u64 {
+        return .Ok(run_spin_check_instances(instances, hours, "", policy_opt))
+    }
+    let timer = std.time.Timer.start()
+    let buf = std.bytes.Bytes.with_capacity(STREAM_BUF_CAP)
+    let alerts: Vec<SpinAlert> = Vec.new<SpinAlert>()
+    let (matched_id, matched_prov) = match_session_instance(session_path, instances)
+    let sum_opt: Option<SessionSummary> = try {
+        .Some(analyze_transcript_file_instance(session_path, matched_id, matched_prov, mut buf)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(s) = sum_opt else {
+        return .Err("cannot read session file '${session_path}'")
+    }
+    if s.malformed_lines > 0u64 && s.valid_lines == 0u64 {
+        return .Err("malformed JSONL in session '${session_path}'")
+    }
+    append_session_alerts(session_path, s, policy_opt, mut alerts)
+    let elapsed_ms: f64 = round2(timer.elapsed_ns().to_f64() / 1000000.0)
+    let follow_ups = Vec.new<str>()
+    if alerts.len() > 0u64 {
+        follow_ups.push("broute pick --role worker --explain")
+        follow_ups.push("broute quota --compact")
+        follow_ups.push("broute doctor")
+    } else {
+        follow_ups.push("broute quota --compact")
+        follow_ups.push("broute doctor")
+    }
+    .Ok(SpinReport {
+        hours: hours,
+        files_scanned: 1u64,
+        bytes_scanned: s.bytes_scanned,
+        elapsed_ms: elapsed_ms,
+        alerts: alerts,
+        follow_ups: follow_ups,
+    })
+}
+
 pub fn run_spin_check_instances(
     instances: Vec<InstanceConfig>,
     hours: u64,
     session_path: str,
     policy_opt: Option<PolicyConfig>,
 ) -> SpinReport needs { std.sys.Fs, std.sys.Clock } {
+    if session_path.len() > 0u64 {
+        return match run_spin_check_session_strict(instances, hours, session_path, policy_opt) {
+            .Ok(rep) => rep,
+            .Err(_) => SpinReport {
+                hours: hours,
+                files_scanned: 0u64,
+                bytes_scanned: 0u64,
+                elapsed_ms: 0.0,
+                alerts: Vec.new<SpinAlert>(),
+                follow_ups: ["broute quota --compact", "broute doctor"],
+            },
+        }
+    }
     let timer = std.time.Timer.start()
     let buf = std.bytes.Bytes.with_capacity(STREAM_BUF_CAP)
     let alerts: Vec<SpinAlert> = Vec.new<SpinAlert>()
     let files_scanned: u64 = 0u64
     let bytes_scanned: u64 = 0u64
+    let now_ns: i64 = std.time.wall_ns()
+    let cutoff_ns: i64 = if hours > 0u64 {
+        let span: i64 = hours.to_i64() * 3600i64 * 1000000000i64
+        if now_ns > span { now_ns - span } else { 0i64 }
+    } else {
+        0i64
+    }
 
-    if session_path.len() > 0u64 {
-        let (matched_id, matched_prov) = match_session_instance(session_path, instances)
+    let files: Vec<FileEntry> = collect_deduped_jsonl_files(instances, cutoff_ns)
+
+    files.sort_by(|a: FileEntry, b: FileEntry| -> std.Ordering {
+        if a.mtime_ns > b.mtime_ns {
+            std.Ordering.Less
+        } else if a.mtime_ns < b.mtime_ns {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+
+    for fe in files {
         let sum_opt: Option<SessionSummary> = try {
-            .Some(analyze_transcript_file_instance(session_path, matched_id, matched_prov, mut buf)?)
+            .Some(analyze_transcript_file_instance(fe.path, fe.instance_id, fe.provider, mut buf)?)
         } catch {
             std.sys.IoError { .. } => .None
         }
         if sum_opt is .Some(s) {
-            files_scanned = 1u64
-            bytes_scanned = s.bytes_scanned
-            append_session_alerts(session_path, s, policy_opt, mut alerts)
-        }
-    } else {
-        let now_ns: i64 = std.time.wall_ns()
-        let cutoff_ns: i64 = if hours > 0u64 {
-            let span: i64 = hours.to_i64() * 3600i64 * 1000000000i64
-            if now_ns > span { now_ns - span } else { 0i64 }
-        } else {
-            0i64
-        }
-
-        let files: Vec<FileEntry> = Vec.new<FileEntry>()
-        for inst in instances {
-            if !inst.enabled || inst.dir.len() == 0u64 { continue }
-            collect_jsonl_files_instance(inst.dir, inst.id, parse_provider(inst.provider), cutoff_ns, mut files)
-        }
-
-        files.sort_by(|a: FileEntry, b: FileEntry| -> std.Ordering {
-            if a.mtime_ns > b.mtime_ns {
-                std.Ordering.Less
-            } else if a.mtime_ns < b.mtime_ns {
-                std.Ordering.Greater
-            } else {
-                std.Ordering.Equal
-            }
-        })
-
-        for fe in files {
-            let sum_opt: Option<SessionSummary> = try {
-                .Some(analyze_transcript_file_instance(fe.path, fe.instance_id, fe.provider, mut buf)?)
-            } catch {
-                std.sys.IoError { .. } => .None
-            }
-            if sum_opt is .Some(s) {
-                files_scanned = files_scanned + 1u64
-                bytes_scanned = bytes_scanned + s.bytes_scanned
-                append_session_alerts(fe.path, s, policy_opt, mut alerts)
-            }
+            files_scanned = files_scanned + 1u64
+            bytes_scanned = bytes_scanned + s.bytes_scanned
+            append_session_alerts(fe.path, s, policy_opt, mut alerts)
         }
     }
 

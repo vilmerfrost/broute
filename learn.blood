@@ -1076,16 +1076,10 @@ priv fn parse_codex_payload(mut st: SessionState, top_type: [u8], payload: std.j
                     .None => "",
                 },
             }
-            if bytes_contains_ci(err_msg, "429")
-                || bytes_contains_ci(err_msg, "rate limit")
-                || bytes_contains_ci(err_msg, "rate_limit")
-            {
+            if is_rate_limit_text(err_msg) || cursor_is_rate_limit_error(payload, 0u64)? {
                 st.rate_limit_hits = st.rate_limit_hits + 1u64
             }
-            if bytes_contains_ci(err_msg, "context_length")
-                || bytes_contains_ci(err_msg, "context window")
-                || bytes_contains_ci(err_msg, "compacted")
-            {
+            if is_context_limit_text(err_msg) || bytes_contains_ci(err_msg, "compacted") || cursor_is_context_limit_error(payload, 0u64)? {
                 record_compaction(mut st)
             }
         }
@@ -1371,21 +1365,11 @@ priv fn parse_antigravity_line(mut st: SessionState, top_type: [u8], cur: std.js
         if cur.opt_field("error_code")? is .Some(ec) {
             if ec.kind()? is .Number { err_code = ec.as_i64()? }
         }
-        let err_raw: [u8] = match cur.opt_str_raw("error")? {
-            .Some(e) => e,
-            .None => line,
-        }
-        if err_code == 429i64
-            || bytes_contains_ci(err_raw, "429")
-            || bytes_contains_ci(err_raw, "rate_limit")
-            || bytes_contains_ci(err_raw, "rate limit")
-            || bytes_contains_ci(err_raw, "resource_exhausted")
-            || bytes_contains_ci(err_raw, "quota")
-            || bytes_contains_ci(err_raw, "overloaded")
-        {
+        let has_rl = err_code == 429i64 || cursor_is_rate_limit_error(cur, 0u64)?
+        if has_rl {
             st.rate_limit_hits = st.rate_limit_hits + 1u64
         }
-        if bytes_contains_ci(err_raw, "context_length") || bytes_contains_ci(err_raw, "context window") {
+        if cursor_is_context_limit_error(cur, 0u64)? {
             record_compaction(mut st)
         }
     }
@@ -1446,10 +1430,10 @@ priv fn parse_muse_record_line(mut st: SessionState, ptype: [u8], cur: std.json.
             } else if bytes_eq(ekind, "compacted") || bytes_eq(ekind, "context_compacted") {
                 record_compaction(mut st)
             } else if bytes_eq(ekind, "error") || bytes_eq(ekind, "failed") || bytes_eq(ekind, "rate_limit") {
-                if bytes_contains_ci(line, "429") || bytes_contains_ci(line, "rate_limit") || bytes_contains_ci(line, "rate limit") {
+                if bytes_eq(ekind, "rate_limit") || cursor_is_rate_limit_error(ev, 0u64)? {
                     st.rate_limit_hits = st.rate_limit_hits + 1u64
                 }
-                if bytes_contains_ci(line, "context_length") || bytes_contains_ci(line, "context window") {
+                if cursor_is_context_limit_error(ev, 0u64)? {
                     record_compaction(mut st)
                 }
             }
@@ -1620,10 +1604,10 @@ priv fn parse_generic_provider_line(mut st: SessionState, top_type: [u8], cur: s
     }
 
     if bytes_eq(top_type, "error") || bytes_eq(top_type, "rate_limit") {
-        if bytes_contains_ci(line, "429") || bytes_contains_ci(line, "rate_limit") || bytes_contains_ci(line, "rate limit") || bytes_contains_ci(line, "overloaded") {
+        if bytes_eq(top_type, "rate_limit") || cursor_is_rate_limit_error(cur, 0u64)? {
             st.rate_limit_hits = st.rate_limit_hits + 1u64
         }
-        if bytes_contains_ci(line, "context_length") || bytes_contains_ci(line, "context window") {
+        if cursor_is_context_limit_error(cur, 0u64)? {
             record_compaction(mut st)
         }
     }
@@ -1737,23 +1721,13 @@ pub fn process_jsonl_line(mut st: SessionState, line: [u8]) {
         // Rate-limit / compaction signals on Claude / generic records.
         let counted_rl: bool = false
         let is_api_err: bool = cur.bool_or("isApiErrorMessage", false)?
-        let err_field: [u8] = if cur.opt_field("error")? is .Some(ef) {
-            if ef.kind()? is .Str { ef.as_str_raw()? } else { ef.raw()? }
-        } else {
-            ""
-        }
-        if is_api_err || err_field.len() > 0u64 {
-            if bytes_contains_ci(err_field, "429")
-                || bytes_contains_ci(err_field, "rate_limit")
-                || bytes_contains_ci(err_field, "rate limit")
-                || bytes_contains_ci(err_field, "overloaded")
-            {
+        let has_err_field: bool = cur.opt_field("error")?.is_some()
+        if is_api_err || has_err_field {
+            if cursor_is_rate_limit_error(cur, 0u64)? {
                 st.rate_limit_hits = st.rate_limit_hits + 1u64
                 counted_rl = true
             }
-            if bytes_contains_ci(err_field, "context_length")
-                || bytes_contains_ci(err_field, "prompt is too long")
-            {
+            if cursor_is_context_limit_error(cur, 0u64)? {
                 record_compaction(mut st)
             }
         }
@@ -1774,7 +1748,7 @@ pub fn process_jsonl_line(mut st: SessionState, line: [u8]) {
             if bytes_eq(subtype, "compact_boundary") || bytes_eq(subtype, "microcompact_boundary") {
                 record_compaction(mut st)
             } else if bytes_eq(subtype, "api_error") {
-                if !counted_rl && (bytes_contains_ci(trimmed, "429") || bytes_contains_ci(trimmed, "rate_limit") || bytes_contains_ci(trimmed, "rate limit") || bytes_contains_ci(trimmed, "overloaded")) {
+                if !counted_rl && cursor_is_rate_limit_error(cur, 0u64)? {
                     st.rate_limit_hits = st.rate_limit_hits + 1u64
                 }
             }
@@ -2253,6 +2227,8 @@ pub fn collect_jsonl_files_instance(
                     provider: provider,
                     mtime_ns: st_res.modified.ns,
                     size: st_res.len,
+                    dev: st_res.dev,
+                    inode: st_res.inode,
                 })
             } else if old_cutoff > 0i64 && st_res.modified.ns < old_cutoff {
                 if (provider is Provider.Claude) && e.name.len() > 6u64 {
@@ -2297,6 +2273,8 @@ pub fn collect_jsonl_files_instance(
                                 provider: provider,
                                 mtime_ns: st_res.modified.ns,
                                 size: st_res.len,
+                                dev: st_res.dev,
+                                inode: st_res.inode,
                             })
                         }
                         continue
@@ -2363,6 +2341,43 @@ pub fn confidence_tier_name(runs: u64) -> str {
     "low"
 }
 
+pub fn dedupe_file_entries(files: Vec<FileEntry>) -> Vec<FileEntry> needs { std.sys.Fs } {
+    let seen_paths: Set<str> = Set.new<str>()
+    let seen_inodes: Set<str> = Set.new<str>()
+    let out: Vec<FileEntry> = Vec.new<FileEntry>()
+    for fe in files {
+        let cpath = canonical_fs_path(fe.path)
+        let pkey = if cpath != "" { cpath } else { fe.path.clone() }
+        if !seen_paths.insert(pkey) { continue }
+        if fe.inode != 0u64 {
+            let ikey = "${fe.dev}:${fe.inode}"
+            if !seen_inodes.insert(ikey) { continue }
+        }
+        out.push(FileEntry {
+            path: fe.path.clone(),
+            instance_id: fe.instance_id.clone(),
+            provider: fe.provider,
+            mtime_ns: fe.mtime_ns,
+            size: fe.size,
+            dev: fe.dev,
+            inode: fe.inode,
+        })
+    }
+    out
+}
+
+pub fn collect_deduped_jsonl_files(
+    instances: Vec<InstanceConfig>,
+    cutoff_ns: i64,
+) -> Vec<FileEntry> needs { std.sys.Fs } {
+    let owners = scan_owner_instances(instances)
+    let files: Vec<FileEntry> = Vec.new<FileEntry>()
+    for inst in owners {
+        collect_jsonl_files_instance(inst.dir, inst.id, parse_provider(inst.provider), cutoff_ns, mut files)
+    }
+    dedupe_file_entries(files)
+}
+
 pub fn run_learn_instances(
     instances: Vec<InstanceConfig>,
     days: u64,
@@ -2379,11 +2394,7 @@ pub fn run_learn_instances(
         0i64
     }
 
-    let files: Vec<FileEntry> = Vec.new<FileEntry>()
-    for inst in instances {
-        if !inst.enabled || inst.dir.len() == 0u64 { continue }
-        collect_jsonl_files_instance(inst.dir, inst.id, parse_provider(inst.provider), cutoff_ns, mut files)
-    }
+    let files: Vec<FileEntry> = collect_deduped_jsonl_files(instances, cutoff_ns)
 
     // Sort newest-first so --limit N always samples the most recent sessions.
     files.sort_by(|a: FileEntry, b: FileEntry| -> std.Ordering {

@@ -7,6 +7,11 @@ pub struct QuotaAccount {
     pub shared_pool: str,
     pub status: str,
     pub headroom_pct: Option<f64>,
+    @std.Json(omit_empty)
+    pub account_headroom_pct: Option<f64> = .None,
+    pub account_exhausted: bool = false,
+    @std.Json(omit_empty)
+    pub account_resets_at: Option<str> = .None,
     pub quota_source: str,
     pub tokens_5h: u64,
     pub tokens_7d: u64,
@@ -45,6 +50,8 @@ pub struct QuotaModel {
     pub status: str,
     pub quota_source: str,
     pub headroom_pct: Option<f64>,
+    pub exhausted: bool = false,
+    pub model_specific: bool = false,
 }
 
 pub struct PoolIdentityMap {
@@ -413,6 +420,36 @@ pub fn build_pool_identity_map(
         }
         i = i + 1u64
     }
+    // Unify launchers pointing to the exact same normalized transcript directory
+    // (for compatible providers) so shared physical dirs share one canonical pool
+    // even when `shared_with` is omitted.
+    let dir_owner: Map<str, u64> = Map.new<str, u64>()
+    for pass in [0u64, 1u64] {
+        let j = 0u64
+        while j < n {
+            let r = records[j]
+            let is_primary = r.shared_with == "" && !r.id.ends_with("-fenced")
+            if (pass == 0u64 && !is_primary) || (pass == 1u64 && is_primary) {
+                j = j + 1u64
+                continue
+            }
+            let raw_dir = r.dir.trim()
+            if raw_dir != "" {
+                let nd = std.path.normalize(raw_dir)
+                if nd.len() > 1u64 && nd.ends_with("/") {
+                    let nb: [u8] = nd
+                    nd = std.text.from_utf8_lossy(nb[0u64..nb.len() - 1u64])
+                }
+                let dkey = "${r.provider}\t${nd}"
+                if dir_owner.lookup(dkey) is .Some(owner_idx) {
+                    uf_union_toward(mut uf, j, owner_idx)
+                } else {
+                    dir_owner.insert(move dkey, j)
+                }
+            }
+            j = j + 1u64
+        }
+    }
 
     // Group record indices by union-find component root.
     let comp_idx: Map<u64, u64> = Map.new<u64, u64>()
@@ -600,9 +637,13 @@ pub fn quota_source_has_headroom(source: str) -> bool {
 }
 
 pub fn quota_status(source: str, pct: f64, cooldown: bool) -> str {
+    quota_status_exact(source, pct, cooldown, false)
+}
+
+priv fn quota_status_exact(source: str, pct: f64, cooldown: bool, exhausted: bool) -> str {
     if cooldown { return "blocked" }
     if !quota_source_has_headroom(source) { return "unknown" }
-    if pct <= 0.0 { "blocked" } else { "ok" }
+    if exhausted || pct <= 0.0 { "blocked" } else { "ok" }
 }
 
 pub fn round1(v: f64) -> f64 {
@@ -693,14 +734,22 @@ pub fn grouped_quota_for_instances(
         }
         let eff_429 = if expired { 0u64 } else { e.recent_429 }
         let eff_resets_in: Option<i64> = if expired { .None } else { e.resets_in_min }
-        let status = quota_status(eff_source, e.headroom_pct, eff_cooldown || eff_rate_limited)
+        let eff_exhausted = !expired && (e.exhausted || (quota_source_has_headroom(eff_source) && e.headroom_pct <= 0.0))
+        let status = quota_status_exact(eff_source, e.headroom_pct, eff_cooldown || eff_rate_limited, eff_exhausted)
         let pct: Option<f64> = if !quota_source_has_headroom(eff_source) { .None } else { .Some(e.headroom_pct) }
+        let acct_win_expired = timestamp_expired(e.account_resets_at, now_ns)
+        let acct_win_pct: Option<f64> = if acct_win_expired { .None } else { e.account_window_headroom_pct }
+        let acct_win_exhausted = !acct_win_expired && e.account_exhausted
+        let acct_win_reset: Option<str> = if acct_win_expired { .None } else { e.account_resets_at.clone() }
         let idx = by_pool.lookup(pool) ?? rep.accounts.len()
         let eff_cap = if e.cap_5h > 0.0 { e.cap_5h } else { model_soft_caps(e.model).0 }
         if idx == rep.accounts.len() {
             by_pool.insert(pool.clone(), idx)
             rep.accounts.push(QuotaAccount {
                 shared_pool: pool, status: status.clone(), headroom_pct: pct,
+                account_headroom_pct: acct_win_pct,
+                account_exhausted: acct_win_exhausted,
+                account_resets_at: acct_win_reset,
                 quota_source: eff_source.clone(), tokens_5h: e.account_tokens_5h, tokens_7d: e.account_tokens_7d,
                 billed_5h: e.billed_5h, billed_7d: e.billed_7d, burn_tokens_per_min: e.burn_tokens_per_min,
             })
@@ -714,6 +763,19 @@ pub fn grouped_quota_for_instances(
                 rep.accounts[idx].status = "per_model"
                 rep.accounts[idx].headroom_pct = .None
                 rep.accounts[idx].quota_source = "per_model"
+            }
+            if acct_win_pct is .Some(ap) {
+                let take_acct = match rep.accounts[idx].account_headroom_pct {
+                    .Some(cur_ap) => ap < cur_ap || (ap == cur_ap && acct_win_exhausted && !rep.accounts[idx].account_exhausted),
+                    .None => true,
+                }
+                if take_acct {
+                    rep.accounts[idx].account_headroom_pct = .Some(ap)
+                    rep.accounts[idx].account_exhausted = acct_win_exhausted
+                    rep.accounts[idx].account_resets_at = acct_win_reset
+                }
+            } else if acct_win_exhausted {
+                rep.accounts[idx].account_exhausted = true
             }
             if e.burn_tokens_per_min > rep.accounts[idx].burn_tokens_per_min {
                 rep.accounts[idx].burn_tokens_per_min = e.burn_tokens_per_min
@@ -745,7 +807,8 @@ pub fn grouped_quota_for_instances(
             last_429_at: e.last_429_at.clone(), last_context_limit_at: e.last_context_limit_at.clone(),
             cooldown_active: eff_cooldown, rate_limited: eff_rate_limited, reading_ns: e.reading_ns,
             resets_at: e.resets_at.clone(), resets_in_min: eff_resets_in, status,
-            quota_source: eff_source, headroom_pct: pct,
+            quota_source: eff_source, headroom_pct: pct, exhausted: eff_exhausted,
+            model_specific: !expired && e.model_specific,
         })
     }
     let any_unknown = false
@@ -1109,7 +1172,13 @@ pub fn decode_quota_report(text: str) -> QuotaReport fails { std.json.Bad } {
                 cooldown_active: m.cooldown_active, rate_limited: m.rate_limited, reading_ns: m.reading_ns,
                 resets_at: m.resets_at.clone(), resets_in_min: m.resets_in_min,
                 quota_source: if m.status == "unknown" { "unknown" } else { m.quota_source.clone() },
-                headroom_pct: m.headroom_pct ?? 100.0, account_headroom_pct: m.headroom_pct ?? 100.0,
+                headroom_pct: m.headroom_pct ?? 100.0,
+                exhausted: m.exhausted || (m.status == "blocked" && !m.cooldown_active && !m.rate_limited && m.headroom_pct is .Some(v) && v <= 0.0),
+                model_specific: m.model_specific,
+                account_headroom_pct: a.account_headroom_pct ?? (m.headroom_pct ?? 100.0),
+                account_window_headroom_pct: a.account_headroom_pct,
+                account_exhausted: a.account_exhausted,
+                account_resets_at: a.account_resets_at.clone(),
             })
         }
     }

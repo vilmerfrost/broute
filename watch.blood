@@ -312,11 +312,7 @@ pub fn run_watch_cycle(mut watcher: WatchState) -> WatchCycleReport needs { std.
         0i64
     }
 
-    let entries: Vec<FileEntry> = Vec.new<FileEntry>()
-    for inst in watcher.instances {
-        if !inst.enabled || inst.dir.len() == 0u64 { continue }
-        collect_jsonl_files_instance(inst.dir, inst.id, parse_provider(inst.provider), cutoff_ns, mut entries)
-    }
+    let entries: Vec<FileEntry> = collect_deduped_jsonl_files(watcher.instances, cutoff_ns)
 
     let active_paths: Set<str> = Set.new<str>()
     let files_updated: u64 = 0u64

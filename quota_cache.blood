@@ -295,6 +295,8 @@ priv fn max_rfc3339_str(a: str, b: str) -> str {
 @derive(std.Eq)
 pub struct PoolReading {
     pub pct: f64 = 100.0,
+    pub exhausted: bool = false,
+    pub model_specific: bool = false,
     pub ns: i64 = 0i64,
     pub cooldown: bool = false,
     pub reset: Option<str> = .None,
@@ -308,6 +310,7 @@ pub struct AccountPool {
     pub weighted: bool = false,
     pub had_429: bool = false,
     pub provider_reading: Option<PoolReading> = .None,
+    pub account_snapshot: Option<PoolReading> = .None,
     pub model_providers: Map<str, PoolReading> = Map.new<str, PoolReading>(),
     pub model_snapshots: Map<str, PoolReading> = Map.new<str, PoolReading>(),
     pub supplied: Option<f64> = .None,
@@ -360,6 +363,21 @@ pub fn collect_account_usage_with_pools(
             p.weighted = p.weighted || e.billed_5h.is_some()
             p.burn = p.burn + e.burn_tokens_per_min
         }
+        if !timestamp_expired(e.account_resets_at, now_ns) {
+            if e.account_window_headroom_pct is .Some(apct) {
+                let ard = PoolReading {
+                    pct: round_headroom_pct(apct),
+                    exhausted: e.account_exhausted || apct <= 0.0,
+                    ns: e.reading_ns,
+                    cooldown: false,
+                    reset: e.account_resets_at.clone(),
+                    minutes: reset_minutes(usage_time(e.account_resets_at), now_ns),
+                }
+                if reading_supersedes(p.account_snapshot, ard.ns, ard.pct, ard.exhausted) {
+                    p.account_snapshot = .Some(move ard)
+                }
+            }
+        }
         // Expired rows (resets_at <= now) must NEVER propagate rate_limited,
         // cooldown_active, or stale headroom onto sibling rows or the pool.
         if !quota_entry_expired(e, now_ns) {
@@ -371,7 +389,8 @@ pub fn collect_account_usage_with_pools(
             // are per-model and must never overwrite another model's unknown headroom.
             if e.quota_source == "provider" {
                 let rd = PoolReading {
-                    pct: e.headroom_pct, ns: e.reading_ns, cooldown: e.cooldown_active,
+                    pct: e.headroom_pct, exhausted: e.exhausted || e.headroom_pct <= 0.0,
+                    ns: e.reading_ns, cooldown: e.cooldown_active,
                     reset: e.resets_at.clone(), minutes: e.resets_in_min,
                 }
                 if reading_supersedes(p.provider_reading, rd.ns, rd.pct, rd.cooldown) {
@@ -382,7 +401,9 @@ pub fn collect_account_usage_with_pools(
                 }
             } else if e.quota_source == "snapshot" {
                 let rd = PoolReading {
-                    pct: e.headroom_pct, ns: e.reading_ns, cooldown: e.cooldown_active,
+                    pct: e.headroom_pct, exhausted: e.exhausted || e.headroom_pct <= 0.0,
+                    model_specific: e.model_specific,
+                    ns: e.reading_ns, cooldown: e.cooldown_active,
                     reset: e.resets_at.clone(), minutes: e.resets_in_min,
                 }
                 if reading_supersedes(p.model_snapshots.lookup(mkey), rd.ns, rd.pct, rd.cooldown) {
@@ -446,18 +467,48 @@ pub fn apply_account_usage_with_pools(
                 chosen_reading = .Some(prov.clone())
             }
             let limited = false
+            let ex = false
+            let mspec = false
+            if p.account_snapshot is .Some(asnap) {
+                rows[i].account_window_headroom_pct = .Some(asnap.pct)
+                rows[i].account_exhausted = asnap.exhausted
+                rows[i].account_resets_at = asnap.reset.clone()
+            }
             if chosen_reading is .Some(rd) {
                 hr = rd.pct
+                ex = rd.exhausted
+                mspec = rd.model_specific
                 limited = rd.cooldown
                 rows[i].quota_source = chosen_source.clone()
                 rows[i].reading_ns = rd.ns
                 rows[i].resets_at = rd.reset.clone()
                 rows[i].resets_in_min = rd.minutes
+                if p.account_snapshot is .Some(asnap) && (chosen_source == "snapshot" || asnap.ns >= rd.ns) {
+                    if asnap.pct < hr || (asnap.pct == hr && asnap.exhausted && !ex) {
+                        hr = asnap.pct
+                        ex = asnap.exhausted
+                        mspec = false
+                        rows[i].resets_at = asnap.reset.clone()
+                        rows[i].resets_in_min = asnap.minutes
+                    }
+                    ex = ex || asnap.exhausted
+                }
+            } else if p.account_snapshot is .Some(asnap) {
+                chosen_source = "snapshot"
+                hr = asnap.pct
+                ex = asnap.exhausted
+                mspec = false
+                rows[i].quota_source = "snapshot"
+                rows[i].reading_ns = asnap.ns
+                rows[i].resets_at = asnap.reset.clone()
+                rows[i].resets_in_min = asnap.minutes
             } else if !is_explicit_unknown && !expired && p.supplied is .Some(pct) {
                 rows[i].quota_source = "supplied"
                 hr = std.num.min(hr, pct)
             }
             rows[i].headroom_pct = hr
+            rows[i].exhausted = ex
+            rows[i].model_specific = mspec
             rows[i].account_headroom_pct = hr
             rows[i].account_tokens_5h = p.tokens5
             rows[i].account_tokens_7d = p.tokens7
@@ -466,7 +517,7 @@ pub fn apply_account_usage_with_pools(
             rows[i].rate_limited = p.cooldown
             // Preserve per-model 0% snapshot headroom WITHOUT explicit cooldown_active;
             // only account-wide provider 0% or explicit cooldown/rate_limited sets cooldown_active.
-            rows[i].cooldown_active = p.cooldown || limited || (chosen_source == "provider" && hr == 0.0)
+            rows[i].cooldown_active = p.cooldown || limited || (chosen_source == "provider" && (ex || hr == 0.0))
             rows[i].burn_tokens_per_min = p.burn
             // Raw burn is not a forecast of weighted billing units.
             rows[i].eta_to_5h_cap_min = if rows[i].quota_source != "estimate" || p.tokens5 != p.billed5 {

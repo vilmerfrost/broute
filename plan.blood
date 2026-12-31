@@ -262,10 +262,11 @@ priv fn effective_candidate_headroom(
     for other in candidates {
         let .Some(oh) = other.quota_headroom_pct else { continue }
         if effective_pool_key(other) != pk { continue }
-        let clamped = round2(std.num.clamp(oh, 0.0, 100.0))
         let same_model = base_model_name(other.model) == target_base
-        // Per-model 0% exhaustion without an explicit pool-wide cooldown must not
-        // drag down healthy sibling models on the same pool.
+        let clamped = round2(std.num.clamp(oh, 0.0, 100.0))
+        // Model-specific snapshot windows (whether at 99% or 100%) and legacy
+        // per-model 0% snapshot exhaustion must NEVER drag down unrelated sibling models.
+        if !same_model && other.model_specific { continue }
         let per_model_exhausted = !same_model
             && clamped <= 0.0
             && !other.cooldown_active
@@ -279,14 +280,24 @@ priv fn effective_candidate_headroom(
 
     if quota is .Some(snap) {
         for e in snap.entries {
-            if quota_entry_expired(e, now_ns) { continue }
-            if !quota_source_has_headroom(e.quota_source) { continue }
-            let st = quota_status(e.quota_source, e.headroom_pct, e.cooldown_active)
-            if st == "unknown" { continue }
             let epk = effective_entry_pool(e, policy, pool_map)
             if epk == "" || epk != pk { continue }
-            let h = round2(std.num.clamp(e.headroom_pct, 0.0, 100.0))
+            if !timestamp_expired(e.account_resets_at, now_ns) {
+                if e.account_window_headroom_pct is .Some(apct) {
+                    let ah = round2(std.num.clamp(apct, 0.0, 100.0))
+                    eff = match eff {
+                        .Some(cur) => .Some(std.num.min(cur, ah)),
+                        .None => .Some(ah),
+                    }
+                }
+            }
+            if quota_entry_expired(e, now_ns) { continue }
+            if !quota_source_has_headroom(e.quota_source) { continue }
+            let st = quota_status_exact(e.quota_source, e.headroom_pct, e.cooldown_active, e.exhausted)
+            if st == "unknown" { continue }
             let same_model = base_model_name(e.model) == target_base
+            if !same_model && e.model_specific { continue }
+            let h = round2(std.num.clamp(e.headroom_pct, 0.0, 100.0))
             let per_model_exhausted = !same_model
                 && h <= 0.0
                 && !e.cooldown_active

@@ -408,6 +408,82 @@ pub fn instances_from_legacy_dirs(claude_dir: str, codex_dir: str) -> Vec<Instan
     out
 }
 
+pub fn canonical_fs_path(path: str) -> str needs { std.sys.Fs } {
+    let trimmed = path.trim()
+    if trimmed == "" { return "" }
+    let resolved = try { std.sys.Fs.resolve(trimmed)? } catch {
+        std.sys.IoError { .. } => std.path.normalize(trimmed)
+    }
+    let norm = std.path.normalize(resolved)
+    if norm.len() > 1u64 && norm.ends_with("/") {
+        let raw: [u8] = norm
+        return std.text.from_utf8_lossy(raw[0..raw.len() - 1u64])
+    }
+    norm
+}
+
+// Link enabled launchers that resolve to the exact same physical transcript directory
+// (including through symlinks) onto one canonical owner via `shared_with` when not
+// already explicitly mapped, so quota/429 state propagates across all launchers sharing
+// the physical directory.
+pub fn link_shared_dir_instances(instances: Vec<InstanceConfig>) -> Vec<InstanceConfig> needs { std.sys.Fs } {
+    let out = clone_instances(instances)
+    let owner_by_dir: Map<str, str> = Map.new<str, str>()
+    let canon_dirs: Vec<str> = Vec.new<str>()
+    for inst in out {
+        canon_dirs.push(if inst.enabled && inst.dir != "" { canonical_fs_path(inst.dir) } else { "" })
+    }
+    for pass in [0u64, 1u64] {
+        let i = 0u64
+        while i < out.len() {
+            let inst = out[i]
+            let is_primary = inst.shared_with == "" && !inst.id.ends_with("-fenced")
+            if !inst.enabled || canon_dirs[i] == "" || (pass == 0u64 && !is_primary) || (pass == 1u64 && is_primary) {
+                i = i + 1u64
+                continue
+            }
+            let dkey = "${normalize_provider_str(inst.provider, "")}\t${canon_dirs[i]}"
+            if !owner_by_dir.contains(dkey) {
+                owner_by_dir.insert(move dkey, inst.id.clone())
+            }
+            i = i + 1u64
+        }
+    }
+    let i = 0u64
+    while i < out.len() {
+        if out[i].enabled && canon_dirs[i] != "" && out[i].shared_with == "" && out[i].account_pool == "" {
+            let dkey = "${normalize_provider_str(out[i].provider, "")}\t${canon_dirs[i]}"
+            if owner_by_dir.lookup(dkey) is .Some(owner_id) && owner_id != out[i].id {
+                out[i].shared_with = owner_id
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+// Select at most one enabled scan owner per canonical physical directory (per provider),
+// preferring non-`shared_with`, non-fenced launchers so shared directories are never
+// walked or counted more than once.
+pub fn scan_owner_instances(instances: Vec<InstanceConfig>) -> Vec<InstanceConfig> needs { std.sys.Fs } {
+    let seen_dirs: Set<str> = Set.new<str>()
+    let out: Vec<InstanceConfig> = Vec.new<InstanceConfig>()
+    for pass in [0u64, 1u64] {
+        for inst in instances {
+            if !inst.enabled || inst.dir == "" { continue }
+            let is_primary = inst.shared_with == "" && !inst.id.ends_with("-fenced")
+            if (pass == 0u64 && !is_primary) || (pass == 1u64 && is_primary) { continue }
+            let cdir = canonical_fs_path(inst.dir)
+            if cdir == "" { continue }
+            let dkey = "${normalize_provider_str(inst.provider, "")}\t${cdir}"
+            if seen_dirs.insert(dkey) {
+                out.push(inst.clone())
+            }
+        }
+    }
+    out
+}
+
 pub fn clone_instances(src: Vec<InstanceConfig>) -> Vec<InstanceConfig> {
     let out: Vec<InstanceConfig> = Vec.new<InstanceConfig>()
     for inst in src {

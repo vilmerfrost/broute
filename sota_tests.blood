@@ -3799,3 +3799,392 @@ test "qa_audit_p2_malformed_jsonl_session_lines_rejected_before_skip" {
         assert ok_mp.model != ""
     }
 }
+
+test "stress4_p1_1_quota_json_export_replay_preserves_account_wide_exhaustion" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/s4_p1_1_home")
+        std.sys.Fs.make_dir_all("/s4_p1_1/a_logs")?
+
+        // 1. Account-wide session window at 100% (no model-specific window):
+        // Exporting via `quota --usage-snapshot --out` and replaying via `--quota-json` MUST keep
+        // EVERY model on account `a` (including gpt-6.2-sol) unavailable in both pick & plan (CLI & MCP).
+        let u_acct = r#"{"schema":1,"accounts":[{"id":"a","provider":"codex","status":"ok","windows":[{"kind":"session","used_percent":100}]}]}"#
+        write_fixture("/s4_p1_1/u_acct.json", u_acct)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "fix bug", "--instance", "a:codex:/s4_p1_1/a_logs", "--usage-snapshot", "/s4_p1_1/u_acct.json", "--json"]) == 0u8
+        let p_direct = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert p_direct.status == "unavailable" && p_direct.model == ""
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["quota", "--no-cache", "--instance", "a:codex:/s4_p1_1/a_logs", "--usage-snapshot", "/s4_p1_1/u_acct.json", "--out", "/s4_p1_1/q_acct.json", "--json"]) == 0u8
+        let q_out = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert q_out.accounts.len() == 1u64
+        assert q_out.accounts[0u64].account_exhausted
+        assert q_out.accounts[0u64].account_headroom_pct == .Some(0.0)
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "fix bug", "--quota-json", "/s4_p1_1/q_acct.json", "--json"]) == 0u8
+        let p_replay = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert p_replay.status == "unavailable" && p_replay.model == ""
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["plan", "--tasks", "fix bug", "--quota-json", "/s4_p1_1/q_acct.json", "--json"]) == 0u8
+        let pl_replay = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pl_replay.assignments[0u64].builder.model == ""
+
+        let mcp_empty = McpConfig { stats_path: "", alerts_dir: "", instances: Vec.new<InstanceConfig>(), has_explicit_instances: false, policy_path: "" }
+        let .Some(rm_p) = handle_mcp_request(mcp_empty, .None, .None, r#"{"jsonrpc":"2.0","id":1101,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix bug","quota_json":"/s4_p1_1/q_acct.json"}}}"#) else { assert false; return }
+        let mp_replay = std.json.decode<McpPickPayload>(mcp_tool_text(rm_p)?)?
+        assert mp_replay.status == "unavailable" && mp_replay.model == ""
+
+        let .Some(rm_pl) = handle_mcp_request(mcp_empty, .None, .None, r#"{"jsonrpc":"2.0","id":1102,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix bug"],"quota_json":"/s4_p1_1/q_acct.json"}}}"#) else { assert false; return }
+        let mpl_replay = std.json.decode<PlanReport>(mcp_tool_text(rm_pl)?)?
+        assert mpl_replay.assignments[0u64].builder.model == ""
+
+        // 2. Control: model-specific Astra exhaustion (100%) + healthy account-wide session (5%)
+        // MUST keep Astra blocked while Sol stays 95% on replay in pick & plan (CLI & MCP)!
+        let u_model = r#"{"schema":1,"accounts":[{"id":"a","provider":"codex","status":"ok","windows":[{"kind":"session","used_percent":5},{"kind":"model","model":"gpt-6.3-astra","used_percent":100}]}]}"#
+        write_fixture("/s4_p1_1/u_model.json", u_model)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["quota", "--no-cache", "--instance", "a:codex:/s4_p1_1/a_logs", "--usage-snapshot", "/s4_p1_1/u_model.json", "--out", "/s4_p1_1/q_model.json", "--json"]) == 0u8
+        let qm = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert qm.accounts.len() == 1u64 && !qm.accounts[0u64].account_exhausted && qm.accounts[0u64].account_headroom_pct == .Some(95.0)
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "fix bug", "--quota-json", "/s4_p1_1/q_model.json", "--json"]) == 0u8
+        let pm = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pm.status == "ok" && pm.model == "gpt-6.2-sol" && pm.quota_headroom_pct == .Some(95.0)
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["plan", "--tasks", "fix bug", "--quota-json", "/s4_p1_1/q_model.json", "--json"]) == 0u8
+        let plm = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert plm.assignments[0u64].builder.model == "gpt-6.2-sol" && plm.assignments[0u64].builder.headroom_pct == .Some(95.0) && plm.assignments[0u64].builder.risk == "green"
+
+        let .Some(rm_pm) = handle_mcp_request(mcp_empty, .None, .None, r#"{"jsonrpc":"2.0","id":1103,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix bug","quota_json":"/s4_p1_1/q_model.json"}}}"#) else { assert false; return }
+        let mpm = std.json.decode<McpPickPayload>(mcp_tool_text(rm_pm)?)?
+        assert mpm.status == "ok" && mpm.model == "gpt-6.2-sol" && mpm.quota_headroom_pct == .Some(95.0)
+
+        let .Some(rm_plm) = handle_mcp_request(mcp_empty, .None, .None, r#"{"jsonrpc":"2.0","id":1104,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix bug"],"quota_json":"/s4_p1_1/q_model.json"}}}"#) else { assert false; return }
+        let mplm = std.json.decode<PlanReport>(mcp_tool_text(rm_plm)?)?
+        assert mplm.assignments[0u64].builder.model == "gpt-6.2-sol" && mplm.assignments[0u64].builder.headroom_pct == .Some(95.0)
+    }
+}
+
+test "stress4_p1_2_shared_physical_dir_dedupes_counts_and_propagates_pool_state" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/s4_p1_2_home")
+        let ts = ts_ago(std.time.wall_ns(), 30i64)
+        let log = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10},\"content\":[]}}\n"
+        log.push("{\"timestamp\":\"${ts}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"HTTP 429 Too Many Requests\"}\n")
+        write_fixture("/s4_p1_2/dup/s.jsonl", log)?
+
+        // Two launchers sharing the same physical dir — both WITH shared_with and WITHOUT shared_with!
+        let insts_shared = r#"{"instances":[
+            {"id":"d","provider":"claude","dir":"/s4_p1_2/dup","enabled":true},
+            {"id":"d-fenced","provider":"claude","dir":"/s4_p1_2/dup","shared_with":"d","role_tags":["fenced","worker"],"enabled":true}
+        ]}"#
+        let insts_plain = r#"{"instances":[
+            {"id":"d","provider":"claude","dir":"/s4_p1_2/dup","enabled":true},
+            {"id":"d-alias","provider":"claude","dir":"/s4_p1_2/dup","enabled":true}
+        ]}"#
+        write_fixture("/s4_p1_2/shared.json", insts_shared)?
+        write_fixture("/s4_p1_2/plain.json", insts_plain)?
+
+        for inst_file in ["/s4_p1_2/shared.json", "/s4_p1_2/plain.json"] {
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["quota", "--no-cache", "--instances", inst_file.clone(), "--json"]) == 0u8
+            let q = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert q.files_scanned == 1u64
+            assert q.total_tokens_5h == 110u64
+            assert q.total_recent_429 == 1u64
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["learn", "--instances", inst_file.clone(), "--json"]) == 0u8
+            let l = std.json.decode<LearnReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert l.files_scanned == 1u64 && l.sessions_parsed == 1u64
+            assert l.stats.len() == 1u64 && l.stats[0u64].sessions == 1u64 && l.stats[0u64].rate_limit_hits == 1u64
+
+            // Cooldown from the shared directory MUST still propagate to ALL launchers sharing it!
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["pick", "--task", "fix bug", "--live-quota", "--no-quota-cache", "--instances", inst_file.clone(), "--json"]) == 0u8
+            let pk = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert pk.status == "unavailable"
+        }
+
+        // 3 real 429s -> spin-check reports exactly 1 alert (NOT 2) across CLI and MCP!
+        let log3 = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10},\"content\":[]}}\n"
+        for _k in 0u64..3u64 {
+            log3.push("{\"timestamp\":\"${ts}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"rate_limit_error 429\"}\n")
+        }
+        write_fixture("/s4_p1_2/dup/s.jsonl", log3)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--instances", "/s4_p1_2/shared.json", "--json"]) == 0u8
+        let sp = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert sp.files_scanned == 1u64 && sp.alerts.len() == 1u64 && sp.alerts[0u64].metric == 3u64
+
+        let loaded_insts = link_shared_dir_instances(load_instances_file("/s4_p1_2/shared.json")?)
+        let mcp_cfg = McpConfig { stats_path: "", alerts_dir: "", instances: loaded_insts, has_explicit_instances: true, policy_path: "" }
+        let .Some(rm_q) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1121,"method":"tools/call","params":{"name":"broute_quota","arguments":{}}}"#) else { assert false; return }
+        let mq = std.json.decode<QuotaReport>(mcp_tool_text(rm_q)?)?
+        assert mq.files_scanned == 1u64 && mq.total_tokens_5h == 110u64 && mq.total_recent_429 == 3u64
+
+        let .Some(rm_s) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1122,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{}}}"#) else { assert false; return }
+        let ms = std.json.decode<SpinReport>(mcp_tool_text(rm_s)?)?
+        assert ms.files_scanned == 1u64 && ms.alerts.len() == 1u64
+    }
+}
+
+test "stress4_p1_3_timestamp_429z_does_not_manufacture_rate_limit_cooldown" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/s4_p1_3_home")
+        let base_ts = ts_ago(std.time.wall_ns(), 20i64)
+        let prefix = if base_ts.len() >= 19u64 { base_ts[0u64..19u64].clone() } else { "2026-12-31T21:19:19" }
+        let ts_429 = "${prefix}.429Z"
+
+        // Unit checks on token matcher.
+        assert !has_http_429_token("2026-12-31T21:19:19.429Z")
+        assert !has_http_429_token("timed out after 429ms")
+        assert !has_http_429_token("port 1429 failed")
+        assert has_http_429_token("HTTP 429 Too Many Requests")
+        assert has_http_429_token("rate_limit_error 429")
+        assert has_http_429_token("status: 429")
+
+        // 3 records with .429Z timestamp and "error":"request timeout" -> 0 429s, 0 cooldown, 0 spin alerts!
+        let fake_log = "{\"timestamp\":\"${ts_429}\",\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":500,\"output_tokens\":50},\"content\":[]}}\n"
+        for _k in 0u64..3u64 {
+            fake_log.push("{\"timestamp\":\"${ts_429}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"request timeout\"}\n")
+        }
+        write_fixture("/s4_p1_3/fake/s.jsonl", fake_log)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["quota", "--no-cache", "--instance", "c:claude:/s4_p1_3/fake", "--json"]) == 0u8
+        let q_fake = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert q_fake.total_recent_429 == 0u64
+        assert !q_fake.accounts[0u64].models[0u64].cooldown_active
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--instance", "c:claude:/s4_p1_3/fake", "--json"]) == 0u8
+        let s_fake = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert s_fake.alerts.is_empty()
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["learn", "--instance", "c:claude:/s4_p1_3/fake", "--json"]) == 0u8
+        let l_fake = std.json.decode<LearnReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert l_fake.stats.len() == 1u64 && l_fake.stats[0u64].rate_limit_hits == 0u64
+
+        // Real 429s (HTTP 429, status: 429, rate_limit_error 429) STILL give exact count 3 & cooldown!
+        let real_log = "{\"timestamp\":\"${ts_429}\",\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":500,\"output_tokens\":50},\"content\":[]}}\n"
+        real_log.push("{\"timestamp\":\"${ts_429}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"rate_limit_error 429\"}\n")
+        real_log.push("{\"timestamp\":\"${ts_429}\",\"type\":\"system\",\"subtype\":\"api_error\",\"status\":429,\"error\":\"Too many requests\"}\n")
+        real_log.push("{\"timestamp\":\"${ts_429}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"HTTP 429\"}\n")
+        write_fixture("/s4_p1_3/real/s.jsonl", real_log)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["quota", "--no-cache", "--instance", "c:claude:/s4_p1_3/real", "--json"]) == 0u8
+        let q_real = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert q_real.total_recent_429 == 3u64
+        assert q_real.accounts[0u64].models[0u64].cooldown_active
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--instance", "c:claude:/s4_p1_3/real", "--json"]) == 0u8
+        let s_real = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert s_real.alerts.len() == 1u64 && s_real.alerts[0u64].spin_mode == "quota_backoff" && s_real.alerts[0u64].metric == 3u64
+    }
+}
+
+test "stress4_p1_4_spin_check_escalate_model_skips_disabled_and_exhausted_models" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/s4_p1_4_home")
+        let ts = ts_ago(std.time.wall_ns(), 30i64)
+        let log = "{\"timestamp\":\"${ts}\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Fix parser bug\"}}\n"
+        for k in 1u64..6u64 {
+            log.push("{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"m_${k}\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":300,\"output_tokens\":50},\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_${k}\",\"name\":\"Bash\",\"input\":{\"command\":\"pytest -q\"}}]}}\n")
+            log.push("{\"timestamp\":\"${ts}\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_${k}\",\"is_error\":true,\"content\":\"AssertionError: boom\"}]}}\n")
+        }
+        write_fixture("/s4_p1_4/claude/s.jsonl", log)?
+        std.sys.Fs.make_dir_all("/s4_p1_4/codex")?
+
+        // Case A: enabled Claude + disabled Codex -> must NOT suggest gpt-6.3-astra; selects claude-sonnet-5-6!
+        let insts_disabled = r#"{"instances":[
+            {"id":"c","provider":"claude","dir":"/s4_p1_4/claude","enabled":true},
+            {"id":"x","provider":"codex","dir":"/s4_p1_4/codex","enabled":false}
+        ]}"#
+        write_fixture("/s4_p1_4/insts_disabled.json", insts_disabled)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--instances", "/s4_p1_4/insts_disabled.json", "--json"]) == 0u8
+        let r_dis = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert r_dis.alerts.len() == 1u64
+        assert r_dis.alerts[0u64].recommended_action == "escalate_model"
+        assert r_dis.alerts[0u64].suggested_fallback == "claude-sonnet-5-6"
+        assert r_dis.alerts[0u64].recovery_detail.contains("claude-sonnet-5-6")
+
+        // MCP parity for disabled Codex.
+        let mcp_dis = McpConfig { stats_path: "", alerts_dir: "", instances: load_instances_file("/s4_p1_4/insts_disabled.json")?, has_explicit_instances: true, policy_path: "" }
+        let .Some(rm_dis) = handle_mcp_request(mcp_dis, .None, .None, r#"{"jsonrpc":"2.0","id":1141,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{}}}"#) else { assert false; return }
+        let mr_dis = std.json.decode<SpinReport>(mcp_tool_text(rm_dis)?)?
+        assert mr_dis.alerts.len() == 1u64 && mr_dis.alerts[0u64].suggested_fallback == "claude-sonnet-5-6"
+
+        // Case B: enabled Claude + enabled Codex at 100% usage -> must NOT suggest gpt-6.3-astra; selects claude-sonnet-5-6!
+        let insts_both = r#"{"instances":[
+            {"id":"c","provider":"claude","dir":"/s4_p1_4/claude","enabled":true},
+            {"id":"x","provider":"codex","dir":"/s4_p1_4/codex","enabled":true}
+        ]}"#
+        let u_codex_100 = r#"{"schema":1,"accounts":[{"id":"x","provider":"codex","status":"ok","windows":[{"kind":"session","used_percent":100}]}]}"#
+        write_fixture("/s4_p1_4/insts_both.json", insts_both)?
+        write_fixture("/s4_p1_4/u_codex_100.json", u_codex_100)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--instances", "/s4_p1_4/insts_both.json", "--usage-snapshot", "/s4_p1_4/u_codex_100.json", "--json"]) == 0u8
+        let r_exh = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert r_exh.alerts.len() == 1u64 && r_exh.alerts[0u64].suggested_fallback == "claude-sonnet-5-6"
+
+        // MCP parity for exhausted Codex via BROUTE_USAGE_SNAPSHOT.
+        std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "/s4_p1_4/u_codex_100.json")
+        let mcp_both = McpConfig { stats_path: "", alerts_dir: "", instances: load_instances_file("/s4_p1_4/insts_both.json")?, has_explicit_instances: true, policy_path: "" }
+        let .Some(rm_exh) = handle_mcp_request(mcp_both, .None, .None, r#"{"jsonrpc":"2.0","id":1142,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{}}}"#) else { assert false; return }
+        let mr_exh = std.json.decode<SpinReport>(mcp_tool_text(rm_exh)?)?
+        assert mr_exh.alerts.len() == 1u64 && mr_exh.alerts[0u64].suggested_fallback == "claude-sonnet-5-6"
+
+        // Case C: BOTH Claude and Codex at 100% -> no eligible alternative -> pause_for_human, empty fallback!
+        let u_all_100 = r#"{"schema":1,"accounts":[
+            {"id":"c","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":100}]},
+            {"id":"x","provider":"codex","status":"ok","windows":[{"kind":"session","used_percent":100}]}
+        ]}"#
+        write_fixture("/s4_p1_4/u_all_100.json", u_all_100)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--instances", "/s4_p1_4/insts_both.json", "--usage-snapshot", "/s4_p1_4/u_all_100.json", "--json"]) == 0u8
+        let r_none = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert r_none.alerts.len() == 1u64
+        assert r_none.alerts[0u64].suggested_fallback == ""
+        assert r_none.alerts[0u64].recommended_action == "pause_for_human"
+
+        std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "")
+    }
+}
+
+test "stress4_p2_1_sibling_model_99pct_never_drags_down_astra_in_plan" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/s4_p2_1_home")
+        std.sys.Fs.make_dir_all("/s4_p2_1/a_logs")?
+
+        for sol_used in ["99", "100"] {
+            let u = "{\"schema\":1,\"accounts\":[{\"id\":\"a\",\"provider\":\"codex\",\"status\":\"ok\",\"windows\":[{\"kind\":\"session\",\"used_percent\":5},{\"kind\":\"model\",\"model\":\"gpt-6.2-sol\",\"used_percent\":${sol_used}}]}]}"
+            let upath = "/s4_p2_1/u_${sol_used}.json"
+            write_fixture(upath, u)?
+
+            // CLI pick -> Astra 95%
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["pick", "--task", "fix bug", "--instance", "a:codex:/s4_p2_1/a_logs", "--usage-snapshot", upath.clone(), "--json"]) == 0u8
+            let pk = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert pk.model == "gpt-6.3-astra" && pk.quota_headroom_pct == .Some(95.0)
+
+            // CLI plan -> Astra 95% (green), NOT 1% (red)!
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["plan", "--tasks", "fix bug", "--instance", "a:codex:/s4_p2_1/a_logs", "--usage-snapshot", upath.clone(), "--json"]) == 0u8
+            let pl = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert pl.assignments[0u64].builder.model == "gpt-6.3-astra"
+            assert pl.assignments[0u64].builder.headroom_pct == .Some(95.0)
+            assert pl.assignments[0u64].builder.risk == "green"
+
+            // CLI quota --out + plan --quota-json replay -> STILL Astra 95% (green)!
+            let qpath = "/s4_p2_1/q_${sol_used}.json"
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["quota", "--no-cache", "--instance", "a:codex:/s4_p2_1/a_logs", "--usage-snapshot", upath.clone(), "--out", qpath.clone(), "--json"]) == 0u8
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["plan", "--tasks", "fix bug", "--quota-json", qpath.clone(), "--json"]) == 0u8
+            let pl_q = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert pl_q.assignments[0u64].builder.model == "gpt-6.3-astra"
+            assert pl_q.assignments[0u64].builder.headroom_pct == .Some(95.0)
+            assert pl_q.assignments[0u64].builder.risk == "green"
+
+            // MCP plan parity -> Astra 95% (green)!
+            std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", upath)
+            let mcp_cfg = McpConfig {
+                stats_path: "",
+                alerts_dir: "",
+                instances: [InstanceConfig { id: "a", provider: "codex", dir: "/s4_p2_1/a_logs", enabled: true }],
+                has_explicit_instances: true,
+                policy_path: "",
+            }
+            let .Some(rm_pl) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1211,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix bug"]}}}"#) else { assert false; return }
+            let mpl = std.json.decode<PlanReport>(mcp_tool_text(rm_pl)?)?
+            assert mpl.assignments[0u64].builder.model == "gpt-6.3-astra"
+            assert mpl.assignments[0u64].builder.headroom_pct == .Some(95.0)
+            assert mpl.assignments[0u64].builder.risk == "green"
+        }
+        std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "")
+    }
+}
+
+test "stress4_p2_2_snapshot_used_percent_99_996_remains_eligible" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/s4_p2_2_home")
+        std.sys.Fs.make_dir_all("/s4_p2_2/a_logs")?
+
+        let u_99996 = r#"{"schema":1,"accounts":[{"id":"a","provider":"codex","status":"ok","windows":[{"kind":"session","used_percent":99.996}]}]}"#
+        let u_100 = r#"{"schema":1,"accounts":[{"id":"a","provider":"codex","status":"ok","windows":[{"kind":"session","used_percent":100.0}]}]}"#
+        write_fixture("/s4_p2_2/u_99996.json", u_99996)?
+        write_fixture("/s4_p2_2/u_100.json", u_100)?
+
+        // 99.996% remains eligible in CLI pick, CLI plan, exported --quota-json replay, and MCP!
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "fix bug", "--instance", "a:codex:/s4_p2_2/a_logs", "--usage-snapshot", "/s4_p2_2/u_99996.json", "--json"]) == 0u8
+        let pk_ok = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pk_ok.status == "ok" && pk_ok.model == "gpt-6.3-astra"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["quota", "--no-cache", "--instance", "a:codex:/s4_p2_2/a_logs", "--usage-snapshot", "/s4_p2_2/u_99996.json", "--out", "/s4_p2_2/q_99996.json", "--json"]) == 0u8
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "fix bug", "--quota-json", "/s4_p2_2/q_99996.json", "--json"]) == 0u8
+        let pk_replay = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pk_replay.status == "ok" && pk_replay.model == "gpt-6.3-astra"
+
+        // 100.0% is exhausted (unavailable)!
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "fix bug", "--instance", "a:codex:/s4_p2_2/a_logs", "--usage-snapshot", "/s4_p2_2/u_100.json", "--json"]) == 0u8
+        let pk_exh = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pk_exh.status == "unavailable" && pk_exh.model == ""
+
+        // MCP parity
+        std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "/s4_p2_2/u_99996.json")
+        let mcp_cfg = McpConfig {
+            stats_path: "",
+            alerts_dir: "",
+            instances: [InstanceConfig { id: "a", provider: "codex", dir: "/s4_p2_2/a_logs", enabled: true }],
+            has_explicit_instances: true,
+            policy_path: "",
+        }
+        let .Some(rm_ok) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1221,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix bug"}}}"#) else { assert false; return }
+        let mp_ok = std.json.decode<McpPickPayload>(mcp_tool_text(rm_ok)?)?
+        assert mp_ok.status == "ok" && mp_ok.model == "gpt-6.3-astra"
+        std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "")
+    }
+}
+
+test "stress4_p2_3_spin_malformed_session_and_cli_flag_conflicts" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/s4_p2_3_home")
+        write_fixture("/s4_p2_3/bad.jsonl", "{\"a\":bad}\n")?
+        write_fixture("/s4_p2_3/partial_tail.jsonl", "{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"content\":[]}}\n{\"a\":trunc\n")?
+
+        // Malformed --session (0 valid lines, >=1 malformed) fails cleanly in CLI (exit 1) & MCP (-32602).
+        assert dispatch_cli(["spin-check", "--session", "/s4_p2_3/bad.jsonl", "--json"]) == 1u8
+        let mcp_empty = McpConfig { stats_path: "", alerts_dir: "", instances: Vec.new<InstanceConfig>(), has_explicit_instances: false, policy_path: "" }
+        let .Some(rm_bad) = handle_mcp_request(mcp_empty, .None, .None, r#"{"jsonrpc":"2.0","id":1231,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{"session":"/s4_p2_3/bad.jsonl"}}}"#) else { assert false; return }
+        assert std.json.Cursor.new(rm_bad).field("error")?.field("code")?.as_i64()? == -32602i64
+
+        // Partially flushed trailing line after >=1 valid line stays tolerated (exit 0).
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--session", "/s4_p2_3/partial_tail.jsonl", "--json"]) == 0u8
+        let sp_ok = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert sp_ok.files_scanned == 1u64
+
+        // Conflicting CLI flags exit 2.
+        assert dispatch_cli(["quota", "--cache", "/s4_p2_3/c.json", "--no-cache", "--json"]) == 2u8
+        assert dispatch_cli(["plan", "--tasks", "foo", "--task", "bar", "--json"]) == 2u8
+    }
+}

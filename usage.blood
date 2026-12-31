@@ -277,6 +277,11 @@ pub fn reset_minutes(reset: i64, now: i64) -> Option<i64> {
 
 pub struct QuotaReading {
     pub pct: f64,
+    pub exhausted: bool = false,
+    pub model_specific: bool = false,
+    pub account_pct: Option<f64> = .None,
+    pub account_reset: Option<str> = .None,
+    pub account_exhausted: bool = false,
     pub source: str = "default",
     pub reset: Option<str> = .None,
     pub at: i64 = 0i64,
@@ -313,23 +318,37 @@ pub fn apply_usage(data: UsageSnapshot, id: str, provider: str, mapped: str,
 
     let max_used = -1.0
     let reset: Option<str> = .None
+    let acct_max_used = -1.0
+    let acct_reset: Option<str> = .None
     for w in a.windows {
+        let is_acct_win = w.kind == "session" || w.kind == "week"
         if w.kind == "model" {
             let .Some(name) = w.model else { continue }
             if !window_applies(name, model) { continue }
-        } else if w.kind != "session" && w.kind != "week" { continue }
+        } else if !is_acct_win { continue }
         let .Some(used) = w.used_percent else { continue }
         if usage_window_expired(w, now) { continue }
         let expires_ns = usage_time(w.resets_at)
         let pct = std.num.clamp(used, 0.0, 100.0)
+        if is_acct_win && pct > acct_max_used {
+            acct_max_used = pct
+            acct_reset = if expires_ns > 0i64 { w.resets_at.clone() } else { .None }
+        }
         if pct > max_used {
             max_used = pct
             reset = if expires_ns > 0i64 { w.resets_at.clone() } else { .None }
         }
     }
+    if acct_max_used >= 0.0 {
+        reading.account_pct = .Some(std.num.clamp(100.0 - acct_max_used, 0.0, 100.0))
+        reading.account_exhausted = acct_max_used >= 100.0
+        reading.account_reset = acct_reset
+    }
     if max_used < 0.0 { return }
     let preserve_cooldown = reading.limited || (reading.cooldown && reading.source != "provider")
-    reading.pct = round2(100.0 - max_used)
+    reading.pct = std.num.clamp(100.0 - max_used, 0.0, 100.0)
+    reading.exhausted = max_used >= 100.0
+    reading.model_specific = max_used > acct_max_used
     reading.reset = reset
     reading.source = "snapshot"
     reading.at = at
@@ -370,6 +389,11 @@ pub fn overlay_usage_for_instances(
         let expired = quota_entry_expired(e, now)
         let r = QuotaReading {
             pct: e.headroom_pct,
+            exhausted: !expired && (e.exhausted || (quota_source_has_headroom(e.quota_source) && e.headroom_pct <= 0.0)),
+            model_specific: !expired && e.model_specific,
+            account_pct: if timestamp_expired(e.account_resets_at, now) { .None } else { e.account_window_headroom_pct },
+            account_reset: if timestamp_expired(e.account_resets_at, now) { .None } else { e.account_resets_at.clone() },
+            account_exhausted: !timestamp_expired(e.account_resets_at, now) && e.account_exhausted,
             source: if expired { "unknown" } else { e.quota_source.clone() },
             reset: if expired { .None } else { e.resets_at.clone() },
             at: if expired { 0i64 } else { e.reading_ns },
@@ -388,9 +412,17 @@ pub fn overlay_usage_for_instances(
             ""
         }
         apply_usage(data, id, e.provider, mapped, now, e.model, mut r)
+        if r.account_pct is .Some(ap) {
+            rows[i].account_window_headroom_pct = .Some(round_headroom_pct(ap))
+            rows[i].account_exhausted = r.account_exhausted
+            rows[i].account_resets_at = r.account_reset.clone()
+        }
         if r.source == "snapshot" {
-            rows[i].headroom_pct = r.pct
-            rows[i].account_headroom_pct = r.pct
+            let rounded_pct = round_headroom_pct(r.pct)
+            rows[i].headroom_pct = rounded_pct
+            rows[i].exhausted = r.exhausted
+            rows[i].model_specific = r.model_specific
+            rows[i].account_headroom_pct = rounded_pct
             rows[i].eta_to_5h_cap_min = .None
             rows[i].quota_source = r.source
             rows[i].reading_ns = r.at
@@ -400,6 +432,8 @@ pub fn overlay_usage_for_instances(
             if expired { rows[i].rate_limited = false }
         } else if expired {
             rows[i].quota_source = "unknown"
+            rows[i].exhausted = false
+            rows[i].model_specific = false
             rows[i].resets_in_min = .None
             rows[i].cooldown_active = false
             rows[i].rate_limited = false

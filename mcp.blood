@@ -541,7 +541,12 @@ priv fn handle_tool_spin_check(
         }
     }
 
-    let rep = run_spin_check_instances(clone_instances(cfg.instances), hours, session, policy_opt)
+    let rep = match run_spin_check_session_strict(clone_instances(cfg.instances), hours, session, policy_opt) {
+        .Ok(r) => r,
+        .Err(detail) => {
+            return mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: ${detail}")
+        },
+    }
     enrich_spin_report_for_instances(mut rep, cfg.instances, policy_opt)
     info.code = 0
     mcp_tool_result(id_raw, std.json.encode(rep), false)

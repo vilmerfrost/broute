@@ -173,7 +173,7 @@ priv fn quota_line_interesting(line: [u8]) -> bool {
     if bytes_contains(line, "\"usage\"") { return true }
     if bytes_contains(line, "\"token_count\"") { return true }
     if bytes_contains(line, "\"isApiErrorMessage\"") { return true }
-    if bytes_contains(line, "\"error\"") && is_rate_limit_text(line) { return true }
+    if bytes_contains(line, "\"error\"") { return true }
     false
 }
 
@@ -332,23 +332,6 @@ priv fn codex_window(limits: std.json.Cursor, key: str) -> (f64, i64) fails { st
     (std.num.clamp(v.as_f64()?, 0.0, 100.0), reset)
 }
 
-priv fn is_rate_limit_text(raw: [u8]) -> bool {
-    bytes_contains_ci(raw, "429")
-        || bytes_contains_ci(raw, "rate_limit")
-        || bytes_contains_ci(raw, "rate limit")
-        || bytes_contains_ci(raw, "resource_exhausted")
-        || bytes_contains_ci(raw, "quota")
-        || bytes_contains_ci(raw, "overloaded")
-        || bytes_contains_ci(raw, "too many requests")
-}
-
-priv fn is_context_limit_text(raw: [u8]) -> bool {
-    bytes_contains_ci(raw, "context_length")
-        || bytes_contains_ci(raw, "context_limit")
-        || bytes_contains_ci(raw, "prompt is too long")
-        || bytes_contains_ci(raw, "context window")
-}
-
 priv fn extract_line_ts_ns(cur: std.json.Cursor, fallback: i64) -> i64 fails { std.json.Bad } {
     if cur.opt_str_raw("timestamp")? is .Some(ts_raw) {
         if parse_rfc3339_ns_bytes(ts_raw) is .Some(parsed) { return parsed }
@@ -464,7 +447,7 @@ priv fn process_quota_line(
                             } else if bytes_eq(ekind, "compacted") || bytes_eq(ekind, "context_compacted") {
                                 add_context_limit_to_agg(mut agg, mut fs, fs.primary_model.clone(), ts_ns, cutoff_7d_ns)
                             } else if bytes_eq(ekind, "error") || bytes_eq(ekind, "rate_limit") {
-                                if is_rate_limit_text(line) {
+                                if bytes_eq(ekind, "rate_limit") || cursor_is_rate_limit_error(ev, 0u64)? {
                                     add_429_to_agg(mut agg, mut fs, fs.primary_model.clone(), ts_ns, cutoff_5h_ns, cutoff_7d_ns, cooldown_cutoff_ns)
                                 }
                             }
@@ -542,15 +525,11 @@ priv fn process_quota_line(
             if cur.opt_field("error_code")? is .Some(ec) {
                 if ec.kind()? is .Number { err_code = ec.as_i64()? }
             }
-            let err_raw: [u8] = match cur.opt_str_raw("error")? {
-                .Some(e) => e,
-                .None => line,
-            }
             let target_model = fs.primary_model.clone()
-            if err_code == 429i64 || is_rate_limit_text(err_raw) {
+            if err_code == 429i64 || cursor_is_rate_limit_error(cur, 0u64)? {
                 add_429_to_agg(mut agg, mut fs, target_model, ts_ns, cutoff_5h_ns, cutoff_7d_ns, cooldown_cutoff_ns)
             }
-            if is_context_limit_text(err_raw) {
+            if cursor_is_context_limit_error(cur, 0u64)? {
                 add_context_limit_to_agg(mut agg, mut fs, fs.primary_model.clone(), ts_ns, cutoff_7d_ns)
             }
             return
@@ -610,10 +589,10 @@ priv fn process_quota_line(
                     row_model = mstr
                 }
             }
-            if bytes_eq(top_type, "rate_limit") || is_rate_limit_text(line) {
+            if bytes_eq(top_type, "rate_limit") || cursor_is_rate_limit_error(cur, 0u64)? {
                 add_429_to_agg(mut agg, mut fs, row_model, ts_ns, cutoff_5h_ns, cutoff_7d_ns, cooldown_cutoff_ns)
             }
-            if is_context_limit_text(line) {
+            if cursor_is_context_limit_error(cur, 0u64)? {
                 add_context_limit_to_agg(mut agg, mut fs, fs.primary_model.clone(), ts_ns, cutoff_7d_ns)
             }
             return
@@ -662,17 +641,13 @@ priv fn process_quota_line(
             }
 
             let is_api_err: bool = cur.bool_or("isApiErrorMessage", false)?
-            let err_field: [u8] = if cur.opt_field("error")? is .Some(ef) {
-                if ef.kind()? is .Str { ef.as_str_raw()? } else { ef.raw()? }
-            } else {
-                ""
-            }
-            if is_api_err || err_field.len() > 0u64 {
+            let has_err_field: bool = cur.opt_field("error")?.is_some()
+            if is_api_err || has_err_field {
                 let target_model: str = if row_model.len() > 0u64 { row_model } else { fs.primary_model.clone() }
-                if is_rate_limit_text(err_field) || (is_api_err && is_rate_limit_text(line)) {
+                if cursor_is_rate_limit_error(cur, 0u64)? {
                     add_429_to_agg(mut agg, mut fs, target_model, ts_ns, cutoff_5h_ns, cutoff_7d_ns, cooldown_cutoff_ns)
                 }
-                if is_context_limit_text(err_field) {
+                if cursor_is_context_limit_error(cur, 0u64)? {
                     add_context_limit_to_agg(mut agg, mut fs, target_model, ts_ns, cutoff_7d_ns)
                 }
             }
@@ -689,10 +664,10 @@ priv fn process_quota_line(
             if bytes_eq(subtype, "compact_boundary") || bytes_eq(subtype, "microcompact_boundary") {
                 add_context_limit_to_agg(mut agg, mut fs, target_model, ts_ns, cutoff_7d_ns)
             } else if bytes_eq(subtype, "api_error") {
-                if is_rate_limit_text(line) {
+                if cursor_is_rate_limit_error(cur, 0u64)? {
                     add_429_to_agg(mut agg, mut fs, target_model, ts_ns, cutoff_5h_ns, cutoff_7d_ns, cooldown_cutoff_ns)
                 }
-                if is_context_limit_text(line) {
+                if cursor_is_context_limit_error(cur, 0u64)? {
                     add_context_limit_to_agg(mut agg, mut fs, target_model, ts_ns, cutoff_7d_ns)
                 }
             }
@@ -704,7 +679,7 @@ priv fn process_quota_line(
             return
         }
 
-        if top_type.len() == 0u64 && cur.opt_field("error")?.is_some() && is_rate_limit_text(line) {
+        if top_type.len() == 0u64 && cur.opt_field("error")?.is_some() && cursor_is_rate_limit_error(cur, 0u64)? {
             let row_model = fs.primary_model.clone()
             if cur.opt_str_raw("model")? is .Some(mraw) && mraw.len() > 0u64 {
                 row_model = std.text.from_utf8_lossy(mraw)
@@ -1283,20 +1258,22 @@ priv fn compute_quota_entry(r: ModelQuotaAgg, now: i64) -> QuotaEntry {
     )
 
     let est: f64 = std.num.clamp(100.0 - dominant_burn - sess_pressure - ctx_pressure - rl_pressure, 0.0, 100.0)
-    if r.has_provider_used_pct {
-        est = std.num.clamp(100.0 - r.provider_used_pct, 0.0, 100.0)
+    let prov_exhausted = r.has_provider_used_pct && r.provider_used_pct >= 100.0
+    let headroom = if r.has_provider_used_pct {
+        remaining_headroom_pct(r.provider_used_pct)
+    } else {
+        let e_adj = if r.recent_429_cooldown > 0u64 && est > 10.0 { 10.0 } else { est }
+        round2(e_adj)
     }
-    let cooldown = r.recent_429_cooldown > 0u64 || (r.has_provider_used_pct && r.provider_used_pct >= 100.0)
-    if cooldown && !r.has_provider_used_pct && est > 10.0 {
-        est = 10.0
-    }
+    let cooldown = r.recent_429_cooldown > 0u64 || prov_exhausted
 
     QuotaEntry {
         instance_id: r.instance_id.clone(),
         model: r.model.clone(),
         provider: provider_name(r.provider),
         role_tags: r.role_tags.clone(),
-        headroom_pct: round2(est),
+        headroom_pct: headroom,
+        exhausted: prov_exhausted,
         quota_source: if r.has_provider_used_pct { "provider" } else { "estimate" },
         reading_ns: if r.has_provider_used_pct { r.provider_used_ts_ns } else { 0i64 },
         resets_at: if r.has_provider_used_pct && r.provider_reset_ns > now {
@@ -1381,17 +1358,25 @@ pub fn cached_quota_for_policy(instances: Vec<InstanceConfig>, cache_path: str, 
     }
     let files = read_quota_files(cache_path, 5u64, 7u64, true)
     let agg = Map.new<str, ModelQuotaAgg>()
-    let roots = Vec.new<(str, u64)>()
-    for i in 0u64..instances.len() {
-        let inst = instances[i]
-        if !inst.enabled || inst.dir == "" { continue }
-        roots.push((if inst.dir.ends_with("/") { inst.dir.clone() } else { "${inst.dir}/" }, i))
+    let owners = scan_owner_instances(instances)
+    let roots = Vec.new<(str, str, u64)>()
+    for i in 0u64..owners.len() {
+        let inst = owners[i]
+        let raw_dir = if inst.dir.ends_with("/") { inst.dir.clone() } else { "${inst.dir}/" }
+        let cdir = canonical_fs_path(inst.dir)
+        let canon_pref = if cdir == "" { "" } else if cdir.ends_with("/") { cdir } else { "${cdir}/" }
+        roots.push((raw_dir, canon_pref, i))
     }
+    let seen_cached = Set.new<str>()
     for f in files {
         if f.mtime_sec != 0i64 && f.mtime_sec < now / 1000000000i64 - 604800i64 { continue }
-        for (prefix, i) in roots {
-            if !f.path.starts_with(prefix) { continue }
-            let inst = instances[i]
+        let fcanon = canonical_fs_path(f.path)
+        let fkey = if fcanon != "" { fcanon.clone() } else { std.path.normalize(f.path) }
+        if !seen_cached.insert(fkey) { continue }
+        for (prefix, cpref, i) in roots {
+            let matched = f.path.starts_with(prefix) || (cpref != "" && fcanon != "" && fcanon.starts_with(cpref))
+            if !matched { continue }
+            let inst = owners[i]
             expires = quota_expiry(f, now, expires)
             merge_cached_file_into_agg(f, inst.id, parse_provider(inst.provider), inst.role_tags,
                 now - COOLDOWN_WINDOW_SECS * 1000000000i64, now, mut agg)
@@ -1458,20 +1443,21 @@ pub fn parallel_quota_files(instances: Vec<InstanceConfig>, hours: u64, days: u6
     -> Vec<FileEntry> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let now = std.time.wall_ns()
     let cutoff = std.num.min(window_cutoff(now, hours, 3600i64), window_cutoff(now, days, 86400i64))
-    let n = instances.len()
-    if n < 2u64 { return files_for_roots(instances, cutoff) }
+    let owners = scan_owner_instances(instances)
+    let n = owners.len()
+    if n < 2u64 { return dedupe_file_entries(files_for_roots(owners, cutoff)) }
     let files = Vec.new<FileEntry>()
     scope {
-        let a = fork { files_for_roots(instances[0u64..n / 4u64], cutoff) }
-        let b = fork { files_for_roots(instances[n / 4u64..n / 2u64], cutoff) }
-        let c = fork { files_for_roots(instances[n / 2u64..3u64 * n / 4u64], cutoff) }
-        let d = files_for_roots(instances[3u64 * n / 4u64..n], cutoff)
+        let a = fork { files_for_roots(owners[0u64..n / 4u64], cutoff) }
+        let b = fork { files_for_roots(owners[n / 4u64..n / 2u64], cutoff) }
+        let c = fork { files_for_roots(owners[n / 2u64..3u64 * n / 4u64], cutoff) }
+        let d = files_for_roots(owners[3u64 * n / 4u64..n], cutoff)
         files = std.tasks.Task.join_ok(move a)
         for f in move std.tasks.Task.join_ok(move b) { files.push(move f) }
         for f in move std.tasks.Task.join_ok(move c) { files.push(move f) }
         for f in move d { files.push(move f) }
     }
-    files
+    dedupe_file_entries(files)
 }
 
 pub fn scan_quota(
@@ -1500,7 +1486,10 @@ pub fn scan_quota(
         let tkey = "${normalize_provider_str(inst.provider, "")}:${inst.id}"
         tags_by_inst.insert(tkey, inst.role_tags.clone())
     }
-    let files = discovered ?? files_for_roots(instances, file_cutoff_ns)
+    let files = match discovered {
+        .Some(fs) => dedupe_file_entries(fs),
+        .None => collect_deduped_jsonl_files(instances, file_cutoff_ns),
+    }
 
     let cache_enabled: bool = cache_path.len() > 0u64
     let cached_map: Map<str, CachedQuotaFile> = if cache_enabled && !fresh {
@@ -1696,7 +1685,7 @@ pub fn scan_quota_readonly_for_spin(
         let tkey = "${normalize_provider_str(inst.provider, "")}:${inst.id}"
         tags_by_inst.insert(tkey, inst.role_tags.clone())
     }
-    let files = files_for_roots(instances, file_cutoff_ns)
+    let files = collect_deduped_jsonl_files(instances, file_cutoff_ns)
     if files.is_empty() { return .None }
 
     let cache_enabled = cache_path.len() > 0u64

@@ -212,9 +212,16 @@ pub struct QuotaEntry {
     pub provider: str = "",
     pub role_tags: Vec<str> = Vec.new<str>(),
     pub headroom_pct: f64 = 0.0,
+    pub exhausted: bool = false,
+    pub model_specific: bool = false,
     pub account_tokens_5h: u64 = 0u64,
     pub account_tokens_7d: u64 = 0u64,
     pub account_headroom_pct: f64 = 100.0,
+    @std.Json(omit_empty)
+    pub account_window_headroom_pct: Option<f64> = .None,
+    pub account_exhausted: bool = false,
+    @std.Json(omit_empty)
+    pub account_resets_at: Option<str> = .None,
     pub cap_5h: f64 = 0.0,
     pub cap_7d: f64 = 0.0,
     pub burn_tokens_per_min: f64 = 0.0,
@@ -362,6 +369,7 @@ pub struct PickCandidate {
     pub score: f64,
     pub win_rate: f64,
     pub quota_headroom_pct: Option<f64> = .None,
+    pub model_specific: bool = false,
     pub recent_429: u64,
     pub cooldown_active: bool = false,
     pub sessions: u64,
@@ -445,6 +453,8 @@ pub struct FileEntry {
     pub provider: Provider,
     pub mtime_ns: i64,
     pub size: u64,
+    pub dev: u64 = 0u64,
+    pub inode: u64 = 0u64,
 }
 
 // Fast FNV-1a 64-bit hash over raw bytes.
@@ -598,6 +608,175 @@ pub fn round2(v: f64) -> f64 {
 pub fn round3(v: f64) -> f64 {
     let scaled: i64 = (v * 1000.0 + if v >= 0.0 { 0.5 } else { -0.5 }).to_i64()
     scaled.to_f64() / 1000.0
+}
+
+pub fn round6(v: f64) -> f64 {
+    let scaled: i64 = (v * 1000000.0 + if v >= 0.0 { 0.5 } else { -0.5 }).to_i64()
+    scaled.to_f64() / 1000000.0
+}
+
+// Preserve positive sub-0.005% headroom without rounding down to 0.0.
+// Only exact used_percent >= 100.0 (or clamped <= 0.0) yields 0.0.
+pub fn round_headroom_pct(pct: f64) -> f64 {
+    let clamped = std.num.clamp(pct, 0.0, 100.0)
+    if clamped <= 0.0 { return 0.0 }
+    let r2 = round2(clamped)
+    if r2 > 0.0 { return r2 }
+    let r6 = round6(clamped)
+    if r6 > 0.0 { return r6 }
+    clamped
+}
+
+pub fn remaining_headroom_pct(used_percent: f64) -> f64 {
+    let u = std.num.clamp(used_percent, 0.0, 100.0)
+    if u >= 100.0 { return 0.0 }
+    round_headroom_pct(100.0 - u)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+// Match HTTP 429 only on clean token boundaries so fractional timestamps like
+// `.429Z`, durations like `429ms`, larger numbers like `1429`, or hex/UUIDs
+// never manufacture a fake rate-limit hit.
+pub fn has_http_429_token(raw: [u8]) -> bool {
+    let n = raw.len()
+    if n < 3u64 { return false }
+    let i = 0u64
+    while i + 3u64 <= n {
+        if raw[i] == 52u8 && raw[i + 1u64] == 50u8 && raw[i + 2u64] == 57u8 {
+            let left_ok = i == 0u64 || {
+                let b = raw[i - 1u64]
+                !is_ascii_digit(b) && !is_ascii_alpha(b) && b != 46u8
+            }
+            let right_ok = i + 3u64 == n || {
+                let b = raw[i + 3u64]
+                !is_ascii_digit(b) && !is_ascii_alpha(b) && b != 46u8
+            }
+            if left_ok && right_ok { return true }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn is_rate_limit_text(raw: [u8]) -> bool {
+    has_http_429_token(raw)
+        || bytes_contains_ci(raw, "rate_limit")
+        || bytes_contains_ci(raw, "rate limit")
+        || bytes_contains_ci(raw, "resource_exhausted")
+        || bytes_contains_ci(raw, "quota")
+        || bytes_contains_ci(raw, "overloaded")
+        || bytes_contains_ci(raw, "too many requests")
+}
+
+pub fn is_context_limit_text(raw: [u8]) -> bool {
+    bytes_contains_ci(raw, "context_length")
+        || bytes_contains_ci(raw, "context_limit")
+        || bytes_contains_ci(raw, "prompt is too long")
+        || bytes_contains_ci(raw, "context window")
+}
+
+priv fn is_error_status_key(k: [u8]) -> bool {
+    bytes_eq(k, "status")
+        || bytes_eq(k, "status_code")
+        || bytes_eq(k, "statusCode")
+        || bytes_eq(k, "code")
+        || bytes_eq(k, "error_code")
+        || bytes_eq(k, "http_status")
+        || bytes_eq(k, "httpStatus")
+}
+
+priv fn is_error_payload_key(k: [u8]) -> bool {
+    bytes_eq(k, "error")
+        || bytes_eq(k, "message")
+        || bytes_eq(k, "detail")
+        || bytes_eq(k, "details")
+        || bytes_eq(k, "reason")
+        || bytes_eq(k, "text")
+        || bytes_eq(k, "body")
+        || bytes_eq(k, "cause")
+        || bytes_eq(k, "error_type")
+        || bytes_eq(k, "errorType")
+        || bytes_eq(k, "error_message")
+        || bytes_eq(k, "errorMessage")
+        || bytes_eq(k, "content")
+        || bytes_eq(k, "data")
+        || bytes_eq(k, "response")
+        || bytes_eq(k, "event")
+        || bytes_eq(k, "payload")
+        || bytes_eq(k, "info")
+}
+
+// Inspect only structured error/status/message fields of a JSON object,
+// explicitly skipping timestamps, UUIDs, request IDs and other metadata.
+pub fn cursor_is_rate_limit_error(obj: std.json.Cursor, depth: u64) -> bool fails { std.json.Bad } {
+    if depth >= 5u64 || !(obj.kind()? is .Object) { return false }
+    let cur = obj
+    while cur.next_field()? is .Some(fld) {
+        let k = fld.key_raw
+        let v = fld.value
+        let vk = v.kind()?
+        if is_error_status_key(k) {
+            if vk is .Number {
+                if v.as_i64()? == 429i64 { return true }
+            } else if vk is .Str {
+                if is_rate_limit_text(v.as_str_raw()?) { return true }
+            }
+        } else if bytes_eq(k, "rate_limited") || bytes_eq(k, "is_rate_limited") {
+            if vk is .Bool && v.as_bool()? { return true }
+        } else if is_error_payload_key(k) {
+            if vk is .Str {
+                if is_rate_limit_text(v.as_str_raw()?) { return true }
+            } else if vk is .Object {
+                if cursor_is_rate_limit_error(v, depth + 1u64)? { return true }
+            } else if vk is .Array {
+                let arr = v
+                while arr.next_elem()? is .Some(el) {
+                    let ek = el.kind()?
+                    if ek is .Str {
+                        if is_rate_limit_text(el.as_str_raw()?) { return true }
+                    } else if ek is .Object {
+                        if cursor_is_rate_limit_error(el, depth + 1u64)? { return true }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn cursor_is_context_limit_error(obj: std.json.Cursor, depth: u64) -> bool fails { std.json.Bad } {
+    if depth >= 5u64 || !(obj.kind()? is .Object) { return false }
+    let cur = obj
+    while cur.next_field()? is .Some(fld) {
+        let k = fld.key_raw
+        let v = fld.value
+        let vk = v.kind()?
+        if is_error_payload_key(k) {
+            if vk is .Str {
+                if is_context_limit_text(v.as_str_raw()?) { return true }
+            } else if vk is .Object {
+                if cursor_is_context_limit_error(v, depth + 1u64)? { return true }
+            } else if vk is .Array {
+                let arr = v
+                while arr.next_elem()? is .Some(el) {
+                    let ek = el.kind()?
+                    if ek is .Str {
+                        if is_context_limit_text(el.as_str_raw()?) { return true }
+                    } else if ek is .Object {
+                        if cursor_is_context_limit_error(el, depth + 1u64)? { return true }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn fmt_fixed1(v: f64) -> str {

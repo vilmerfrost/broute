@@ -251,7 +251,7 @@ A schema 1 collector can include labels, notes, pace and run-out forecasts. The 
 }
 ```
 
-The largest active `used_percent` wins. A `model` window applies only when its model name occurs in the candidate ID, ignoring case. Failed accounts, empty windows and expired readings fall back to local data. A reading stays usable until its reset. A strictly newer provider reading always takes priority. A snapshot wins on equal timestamps.
+The largest active `used_percent` wins. A `model` window applies only when its model name occurs in the candidate ID, ignoring case, and never drags down sibling models on the same account. Exhaustion is checked unrounded (`used_percent >= 100.0`), so sub-0.01% positive remaining headroom (such as `99.996%` used) remains eligible. Account-wide `session`/`week` exhaustion is preserved in exported `--quota-json` reports and honored across all models on replay. Failed accounts, empty windows and expired readings fall back to local data. A reading stays usable until its reset. A strictly newer provider reading always takes priority. A snapshot wins on equal timestamps.
 
 ### Read the numbers
 
@@ -259,11 +259,11 @@ Compact picks, verbose candidates and offline quota rows include `quota_source` 
 
 `accounts[]` holds each pool’s raw `tokens_5h` and `tokens_7d` once. Nested `models[]` holds each contribution. When model windows differ, the pool reports `per_model`. Inspect the individual readings. The `--merge-quota` and `--quota-json` readers also accept older flat reports.
 
-`billed_5h` and `billed_7d` are local weighted estimates. Claude weights cache reads at 5% and cache creation at 25%. Codex counts cached input inside the input total and weights the cached portion at 4%. Both weight output at five times its raw count. `burn_tokens_per_min` uses raw tokens from the last 30 minutes. These figures do not establish a provider limit. Reports omit guessed caps and ETAs.
+`billed_5h` and `billed_7d` are local weighted estimates. Claude weights cache reads at 5% and cache creation at 25%. Codex counts cached input inside the input total and weights the cached portion at 4%. Both weight output at five times its raw count. `burn_tokens_per_min` uses raw tokens from the last 30 minutes. These figures do not establish a provider limit. Reports omit guessed soft caps, while computing burn-rate `eta_minutes` and `risk` when headroom and recent burn are known.
 
 ### Resolve accounts
 
-Quota and pick read `providerInstances` in `~/.t3/userdata/settings.json` without changing it. A known directory uses its T3 ID for `instance_id`, `provider_instance_id` and the verbose `account_instance`. Unmapped directories keep synthetic IDs. Use `--instances` to supply explicit accounts or `--instance-map` to override labels by directory or synthetic ID. Both accept TOML and JSON. Explicit account IDs stay intact. Workers, subworkers and reviewers use enabled fenced launchers where available. Root, master and parent roles exclude them. A launcher without logs inherits the pressure of its pool. Check IDs before sharing a report or combining machines.
+Quota and pick read `providerInstances` in `~/.t3/userdata/settings.json` without changing it. A known directory uses its T3 ID for `instance_id`, `provider_instance_id` and the verbose `account_instance`. Unmapped directories keep synthetic IDs. Use `--instances` to supply explicit accounts or `--instance-map` to override labels by directory or synthetic ID. Both accept TOML and JSON. Explicit account IDs stay intact. Workers, subworkers and reviewers use enabled fenced launchers where available. Root, master and parent roles exclude them. A launcher without logs inherits the pressure of its pool. Launchers sharing the same physical transcript directory (via `shared_with`, duplicate paths, or symlinks) are deduplicated during scanning across `quota`, `learn`, `spin-check`, and `watch` so each file is counted once while propagating the pool's quota and 429 cooldown state to every launcher sharing that directory. Check IDs before sharing a report or combining machines.
 
 Antigravity and Muse each share one pool across all launchers. Factory, Droid and custom sub-droids share the `factory` pool. Other providers drop the `-fenced` suffix and keep distinct accounts separate. To override this, map provider instance IDs to logical pools or snapshot account IDs in your JSON policy.
 
@@ -287,7 +287,7 @@ The first scan builds a private cache in `$XDG_CACHE_HOME/broute/quota-cache.jso
 
 ## Stuck agents
 
-`broute spin-check` (and MCP `broute_spin_check`) looks through the last 48 hours of transcripts by default. Supplying a missing or unreadable `--session` path exits `2` in CLI (JSON error with `--json`) and returns JSON-RPC `-32602` in MCP. Here a test session failed the same way five times (output trimmed):
+`broute spin-check` (and MCP `broute_spin_check`) looks through the last 48 hours of transcripts by default. Supplying a missing or unreadable `--session` path exits `2` in CLI (JSON error with `--json`) and returns JSON-RPC `-32602` in MCP; a non-empty `--session` file with zero valid JSON lines and malformed JSONL exits `1` in CLI and returns JSON-RPC `-32602` in MCP. Fallback recommendations (`escalate_model`) are filtered against enabled fleet instances and live/supplied quota eligibility so disabled or exhausted models are never suggested. Here a test session failed the same way five times (output trimmed):
 
 ```console
 $ broute spin-check --session stuck.jsonl
