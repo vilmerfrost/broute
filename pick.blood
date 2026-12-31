@@ -238,6 +238,7 @@ pub fn lookup_quota_for_instance(
                     r.at = e.reading_ns
                     r.reset = e.account_resets_at.clone()
                 } else if r_known && cand_pct == r.pct && cand_ex && r.exhausted && e.reading_ns == r.at {
+                    r.model_specific = false
                     r.reset = conservative_exhausted_reset(r.reset, e.account_resets_at)
                 }
             }
@@ -353,6 +354,7 @@ priv fn build_effective_instances(
                 account_pool: acc_pool,
                 provider: provider_name(parse_provider(inst.provider)),
                 dir: inst.dir.clone(),
+                physical_dir: inst.physical_dir.clone(),
                 role_tags: inst.role_tags.clone(),
                 enabled: true,
             })

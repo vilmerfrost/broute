@@ -63,6 +63,7 @@ pub struct PoolIdentityMap {
     pub ambiguous_launchers: Set<str> = Set.new<str>(),
     pub ambiguous_pools: Set<str> = Set.new<str>(),
     pub explicit_provider_instances: Set<str> = Set.new<str>(),
+    pub unified_provider_instances: Set<str> = Set.new<str>(),
 }
 
 pub fn normalize_provider_str(provider: str, model: str) -> str {
@@ -171,6 +172,7 @@ priv fn build_all_instance_records(
             account_pool: acc_pool,
             provider: prov_str,
             dir: inst.dir.clone(),
+            physical_dir: inst.physical_dir.clone(),
             role_tags: inst.role_tags.clone(),
             enabled: inst.enabled,
         })
@@ -420,27 +422,38 @@ pub fn build_pool_identity_map(
         }
         i = i + 1u64
     }
-    // Unify launchers pointing to the exact same normalized transcript directory
-    // (for compatible providers) so shared physical dirs share one canonical pool
-    // even when `shared_with` is omitted.
+    // Unify enabled launchers pointing to the exact same physical transcript directory
+    // (preferring resolved `(dev, inode)` `physical_dir`, falling back to normalized `dir`)
+    // so shared physical dirs ALWAYS share one canonical pool regardless of pre-existing
+    // `shared_with`, `account_pool`, symlink aliasing, or declaration order.
     let dir_owner: Map<str, u64> = Map.new<str, u64>()
     for pass in [0u64, 1u64] {
         let j = 0u64
         while j < n {
             let r = records[j]
+            if !r.enabled {
+                j = j + 1u64
+                continue
+            }
             let is_primary = r.shared_with == "" && !r.id.ends_with("-fenced")
             if (pass == 0u64 && !is_primary) || (pass == 1u64 && is_primary) {
                 j = j + 1u64
                 continue
             }
-            let raw_dir = r.dir.trim()
-            if raw_dir != "" {
-                let nd = std.path.normalize(raw_dir)
-                if nd.len() > 1u64 && nd.ends_with("/") {
-                    let nb: [u8] = nd
-                    nd = std.text.from_utf8_lossy(nb[0u64..nb.len() - 1u64])
+            let pkey = r.physical_dir.trim()
+            if pkey == "" {
+                let raw_dir = r.dir.trim()
+                if raw_dir != "" {
+                    let nd = std.path.normalize(raw_dir)
+                    if nd.len() > 1u64 && nd.ends_with("/") {
+                        let nb: [u8] = nd
+                        nd = std.text.from_utf8_lossy(nb[0u64..nb.len() - 1u64])
+                    }
+                    pkey = nd
                 }
-                let dkey = "${r.provider}\t${nd}"
+            }
+            if pkey != "" {
+                let dkey = "${r.provider}\t${pkey}"
                 if dir_owner.lookup(dkey) is .Some(owner_idx) {
                     uf_union_toward(mut uf, j, owner_idx)
                 } else {
@@ -507,13 +520,15 @@ pub fn build_pool_identity_map(
         if needs_scope {
             resolved = provider_scoped_key(cprov, bare)
         }
+        let is_unified = comps[ci_out].len() > 1u64
         if resolved != "" {
             for idx in comps[ci_out] {
                 let r = records[idx]
                 if r.provider != "" && r.id != "" {
                     let pk = provider_scoped_key(r.provider, r.id)
                     out.by_provider_instance.insert(pk.clone(), resolved.clone())
-                    if is_exp { let _ = out.explicit_provider_instances.insert(pk) }
+                    if is_exp { let _ = out.explicit_provider_instances.insert(pk.clone()) }
+                    if is_unified { let _ = out.unified_provider_instances.insert(pk) }
                 }
                 if r.id != "" && !out.ambiguous_instances.contains(r.id) {
                     out.by_instance.insert(r.id.clone(), resolved.clone())
@@ -521,7 +536,8 @@ pub fn build_pool_identity_map(
                 if r.provider != "" && r.provider_instance_id != "" {
                     let lpk = provider_scoped_key(r.provider, r.provider_instance_id)
                     out.by_provider_launcher.insert(lpk.clone(), resolved.clone())
-                    if is_exp { let _ = out.explicit_provider_instances.insert(lpk) }
+                    if is_exp { let _ = out.explicit_provider_instances.insert(lpk.clone()) }
+                    if is_unified { let _ = out.unified_provider_instances.insert(lpk) }
                 }
                 if r.provider_instance_id != "" && !out.ambiguous_launchers.contains(r.provider_instance_id) {
                     out.by_launcher.insert(r.provider_instance_id.clone(), resolved.clone())
@@ -591,8 +607,8 @@ pub fn explicit_instance_pool(
 ) -> str {
     let resolved = resolve_instance_pool(inst, policy, pool_map)
     let prov = normalize_provider_str(inst.provider, "")
-    let map_explicit = (prov != "" && inst.id != "" && pool_map.explicit_provider_instances.contains(provider_scoped_key(prov, inst.id)))
-        || (prov != "" && inst.provider_instance_id != "" && pool_map.explicit_provider_instances.contains(provider_scoped_key(prov, inst.provider_instance_id)))
+    let map_explicit = (prov != "" && inst.id != "" && (pool_map.explicit_provider_instances.contains(provider_scoped_key(prov, inst.id)) || pool_map.unified_provider_instances.contains(provider_scoped_key(prov, inst.id))))
+        || (prov != "" && inst.provider_instance_id != "" && (pool_map.explicit_provider_instances.contains(provider_scoped_key(prov, inst.provider_instance_id)) || pool_map.unified_provider_instances.contains(provider_scoped_key(prov, inst.provider_instance_id))))
     let has_explicit = map_explicit
         || pool_override(policy, inst.provider_instance_id, inst.id) != ""
         || inst.account_pool != ""

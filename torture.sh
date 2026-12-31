@@ -1216,5 +1216,53 @@ sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa12_p3_mcp_p_ra
 check_sql "json_extract(readfile('qa12_p3_mcp_q'),'$.files_scanned')=1 AND json_extract(readfile('qa12_p3_mcp_q'),'$.total_tokens_5h')=110 AND json_extract(readfile('qa12_p3_mcp_q'),'$.total_recent_429')=1 AND json_extract(readfile('qa12_p3_mcp_p'),'$.status')='unavailable'"
 checks=$((checks + 5))
 
-printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3, QA Audit, Stress Test #4, and QA-12 checks passed\n'
+# QA-13. Surgical P1 Fixes: order-independent --merge-quota tied exhausted resets + physical-dir (dev, inode) unification across pre-existing shared_with.
+# QA-13a (P1 #1): --merge-quota week,short AND short,week with identical collected_at retain +1h after +3s expires (CLI & live stdio MCP).
+mkdir -p qa13_p1/a_logs
+ts_now_qa13=$(sqlite3 -init /dev/null :memory: "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now');")
+ts_p3_qa13=$(sqlite3 -init /dev/null :memory: "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '+3 seconds');")
+ts_p1h_qa13=$(sqlite3 -init /dev/null :memory: "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '+1 hour');")
+printf '{"schema":1,"collected_at":"%s","accounts":[{"id":"a","provider":"codex","status":"ok","windows":[{"kind":"week","used_percent":100,"resets_at":"%s"}]}]}\n' "$ts_now_qa13" "$ts_p1h_qa13" >qa13_p1/u_week.json
+printf '{"schema":1,"collected_at":"%s","accounts":[{"id":"a","provider":"codex","status":"ok","windows":[{"kind":"session","used_percent":100,"resets_at":"%s"}]}]}\n' "$ts_now_qa13" "$ts_p3_qa13" >qa13_p1/u_short.json
+"$bin" quota --no-cache --instance "a:codex:$root/qa13_p1/a_logs" --usage-snapshot qa13_p1/u_week.json --out qa13_p1/week.json --json >/dev/null
+"$bin" quota --no-cache --instance "a:codex:$root/qa13_p1/a_logs" --usage-snapshot qa13_p1/u_short.json --out qa13_p1/short.json --json >/dev/null
+"$bin" quota --merge-quota qa13_p1/week.json,qa13_p1/short.json --out qa13_p1/q_ws.json --json >qa13_p1_m_ws
+"$bin" quota --merge-quota qa13_p1/short.json,qa13_p1/week.json --out qa13_p1/q_sw.json --json >qa13_p1_m_sw
+check_sql "json_extract(readfile('qa13_p1_m_ws'),'$.accounts[0].account_resets_at')='$ts_p1h_qa13' AND json_extract(readfile('qa13_p1_m_sw'),'$.accounts[0].account_resets_at')='$ts_p1h_qa13'"
+sleep 4
+for ord in ws sw; do
+    "$bin" pick --task "fix bug" --quota-json "qa13_p1/q_${ord}.json" --json >"qa13_p1_pick_${ord}"
+    "$bin" plan --tasks "fix bug" --quota-json "qa13_p1/q_${ord}.json" --json >"qa13_p1_plan_${ord}"
+    printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":1311,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"fix bug\",\"quota_json\":\"$root/qa13_p1/q_${ord}.json\"}}}" | "$bin" mcp >"qa13_p1_mcp_p_${ord}_raw"
+    sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa13_p1_mcp_p_${ord}_raw'),'$.result.content[0].text');" >"qa13_p1_mcp_p_${ord}"
+    printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":1312,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_plan\",\"arguments\":{\"tasks\":[\"fix bug\"],\"quota_json\":\"$root/qa13_p1/q_${ord}.json\"}}}" | "$bin" mcp >"qa13_p1_mcp_pl_${ord}_raw"
+    sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa13_p1_mcp_pl_${ord}_raw'),'$.result.content[0].text');" >"qa13_p1_mcp_pl_${ord}"
+    check_sql "json_extract(readfile('qa13_p1_pick_${ord}'),'$.status')='unavailable' AND json_extract(readfile('qa13_p1_pick_${ord}'),'$.model')='' AND json_extract(readfile('qa13_p1_plan_${ord}'),'$.assignments[0].builder.model')='' AND json_extract(readfile('qa13_p1_mcp_p_${ord}'),'$.status')='unavailable' AND json_extract(readfile('qa13_p1_mcp_pl_${ord}'),'$.assignments[0].builder.model')=''"
+done
+checks=$((checks + 6))
+
+# QA-13b (P1 #2): physical-dir (dev, inode) unification across pre-existing shared_with + custom account_pool in both orders, symlink & literal, CLI & live stdio MCP.
+mkdir -p qa13_p2/dup qa13_p2/one qa13_p2/two
+ln -s "$root/qa13_p2/dup" qa13_p2/alias
+now_qa13b=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+printf '{"timestamp":"%s","type":"assistant","message":{"id":"m1","model":"claude-opus-5-6","usage":{"input_tokens":100,"output_tokens":10},"content":[]}}\n{"timestamp":"%s","type":"system","subtype":"api_error","error":"HTTP 429 Too Many Requests"}\n' "$now_qa13b" "$now_qa13b" >qa13_p2/dup/test.jsonl
+printf '{"instances":[{"id":"c","provider":"claude","dir":"%s/qa13_p2/dup","shared_with":"one","account_pool":"","enabled":true},{"id":"alias","provider":"claude","dir":"%s/qa13_p2/alias","shared_with":"two","account_pool":"second","enabled":true},{"id":"one","provider":"claude","dir":"%s/qa13_p2/one","enabled":true},{"id":"two","provider":"claude","dir":"%s/qa13_p2/two","enabled":true}]}\n' "$root" "$root" "$root" "$root" >qa13_p2/sym_ca.json
+printf '{"instances":[{"id":"alias","provider":"claude","dir":"%s/qa13_p2/alias","shared_with":"two","account_pool":"second","enabled":true},{"id":"c","provider":"claude","dir":"%s/qa13_p2/dup","shared_with":"one","account_pool":"","enabled":true},{"id":"one","provider":"claude","dir":"%s/qa13_p2/one","enabled":true},{"id":"two","provider":"claude","dir":"%s/qa13_p2/two","enabled":true}]}\n' "$root" "$root" "$root" "$root" >qa13_p2/sym_ac.json
+printf '{"instances":[{"id":"c","provider":"claude","dir":"%s/qa13_p2/dup","shared_with":"one","account_pool":"","enabled":true},{"id":"alias","provider":"claude","dir":"%s/qa13_p2/dup","shared_with":"two","account_pool":"second","enabled":true},{"id":"one","provider":"claude","dir":"%s/qa13_p2/one","enabled":true},{"id":"two","provider":"claude","dir":"%s/qa13_p2/two","enabled":true}]}\n' "$root" "$root" "$root" "$root" >qa13_p2/lit_ca.json
+for tag in sym_ca sym_ac lit_ca; do
+    "$bin" quota --no-cache --instances "qa13_p2/${tag}.json" --json >"qa13_p2_q_${tag}"
+    "$bin" pick --task "fix bug" --live-quota --no-quota-cache --instances "qa13_p2/${tag}.json" --json >"qa13_p2_p_${tag}"
+    "$bin" plan --tasks "fix bug" --live-quota --instances "qa13_p2/${tag}.json" --json >"qa13_p2_pl_${tag}"
+    check_sql "json_extract(readfile('qa13_p2_q_${tag}'),'$.files_scanned')=1 AND json_extract(readfile('qa13_p2_q_${tag}'),'$.total_tokens_5h')=110 AND json_extract(readfile('qa13_p2_q_${tag}'),'$.total_recent_429')=1 AND json_extract(readfile('qa13_p2_p_${tag}'),'$.status')='unavailable' AND json_extract(readfile('qa13_p2_pl_${tag}'),'$.assignments[0].builder.model')=''"
+    printf '%s\n' '{"jsonrpc":"2.0","id":1321,"method":"tools/call","params":{"name":"broute_quota","arguments":{}}}' | "$bin" mcp --instances "qa13_p2/${tag}.json" >"qa13_p2_mq_${tag}_raw"
+    sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa13_p2_mq_${tag}_raw'),'$.result.content[0].text');" >"qa13_p2_mq_${tag}"
+    printf '%s\n' '{"jsonrpc":"2.0","id":1322,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix bug","live_quota":true}}}' | "$bin" mcp --instances "qa13_p2/${tag}.json" >"qa13_p2_mp_${tag}_raw"
+    sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa13_p2_mp_${tag}_raw'),'$.result.content[0].text');" >"qa13_p2_mp_${tag}"
+    printf '%s\n' '{"jsonrpc":"2.0","id":1323,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix bug"],"live_quota":true}}}' | "$bin" mcp --instances "qa13_p2/${tag}.json" >"qa13_p2_mpl_${tag}_raw"
+    sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa13_p2_mpl_${tag}_raw'),'$.result.content[0].text');" >"qa13_p2_mpl_${tag}"
+    check_sql "json_extract(readfile('qa13_p2_mq_${tag}'),'$.files_scanned')=1 AND json_extract(readfile('qa13_p2_mq_${tag}'),'$.total_recent_429')=1 AND json_extract(readfile('qa13_p2_mp_${tag}'),'$.status')='unavailable' AND json_extract(readfile('qa13_p2_mpl_${tag}'),'$.assignments[0].builder.model')=''"
+done
+checks=$((checks + 6))
+
+printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3, QA Audit, Stress Test #4, QA-12, and QA-13 checks passed\n'
 printf 'PASS %s release checks\n' "$checks"

@@ -323,11 +323,41 @@ pub struct AccountPool {
     pub cooldown: bool = false,
 }
 
-priv fn reading_supersedes(cur: Option<PoolReading>, ns: i64, pct: f64, cooldown: bool) -> bool {
-    let .Some(prev) = cur else { return true }
-    if ns > prev.ns { return true }
-    if ns < prev.ns { return false }
-    pct < prev.pct || (pct == prev.pct && cooldown && !prev.cooldown)
+priv fn merge_pool_reading(cur: Option<PoolReading>, move cand: PoolReading, now_ns: i64) -> PoolReading {
+    let .Some(prev) = cur else { return cand }
+    if cand.ns > prev.ns { return cand }
+    if cand.ns < prev.ns { return prev.clone() }
+    if cand.pct < prev.pct { return cand }
+    if cand.pct > prev.pct { return prev.clone() }
+    if cand.exhausted && !prev.exhausted { return cand }
+    if !cand.exhausted && prev.exhausted { return prev.clone() }
+    if cand.exhausted && prev.exhausted {
+        let merged_reset = conservative_exhausted_reset(prev.reset, cand.reset)
+        return PoolReading {
+            pct: prev.pct,
+            exhausted: true,
+            model_specific: prev.model_specific && cand.model_specific,
+            ns: prev.ns,
+            cooldown: prev.cooldown || cand.cooldown,
+            reset: merged_reset.clone(),
+            minutes: reset_minutes(usage_time(merged_reset), now_ns),
+        }
+    }
+    if cand.cooldown && !prev.cooldown { return cand }
+    if !cand.cooldown && prev.cooldown { return prev.clone() }
+    if cand.cooldown && prev.cooldown {
+        let merged_reset = conservative_exhausted_reset(prev.reset, cand.reset)
+        return PoolReading {
+            pct: prev.pct,
+            exhausted: false,
+            model_specific: prev.model_specific && cand.model_specific,
+            ns: prev.ns,
+            cooldown: true,
+            reset: merged_reset.clone(),
+            minutes: reset_minutes(usage_time(merged_reset), now_ns),
+        }
+    }
+    prev.clone()
 }
 
 priv fn pool_key_with_map(e: QuotaEntry, policy: Option<PolicyConfig>, pool_map: PoolIdentityMap) -> str {
@@ -373,15 +403,7 @@ pub fn collect_account_usage_with_pools(
                     reset: e.account_resets_at.clone(),
                     minutes: reset_minutes(usage_time(e.account_resets_at), now_ns),
                 }
-                if reading_supersedes(p.account_snapshot, ard.ns, ard.pct, ard.exhausted) {
-                    p.account_snapshot = .Some(move ard)
-                } else if p.account_snapshot is .Some(prev) && prev.ns == ard.ns && prev.pct == ard.pct && prev.exhausted && ard.exhausted {
-                    let updated = prev.clone()
-                    let merged_reset = conservative_exhausted_reset(updated.reset, ard.reset)
-                    updated.reset = merged_reset.clone()
-                    updated.minutes = reset_minutes(usage_time(merged_reset), now_ns)
-                    p.account_snapshot = .Some(move updated)
-                }
+                p.account_snapshot = .Some(merge_pool_reading(p.account_snapshot, move ard, now_ns))
             }
         }
         // Expired rows (resets_at <= now) must NEVER propagate rate_limited,
@@ -399,12 +421,9 @@ pub fn collect_account_usage_with_pools(
                     ns: e.reading_ns, cooldown: e.cooldown_active,
                     reset: e.resets_at.clone(), minutes: e.resets_in_min,
                 }
-                if reading_supersedes(p.provider_reading, rd.ns, rd.pct, rd.cooldown) {
-                    p.provider_reading = .Some(rd.clone())
-                }
-                if reading_supersedes(p.model_providers.lookup(mkey), rd.ns, rd.pct, rd.cooldown) {
-                    p.model_providers.insert(mkey.clone(), move rd)
-                }
+                p.provider_reading = .Some(merge_pool_reading(p.provider_reading, move rd.clone(), now_ns))
+                let cur_mp = p.model_providers.lookup(mkey)
+                p.model_providers.insert(mkey.clone(), merge_pool_reading(cur_mp, move rd, now_ns))
             } else if e.quota_source == "snapshot" {
                 let rd = PoolReading {
                     pct: e.headroom_pct, exhausted: e.exhausted || e.headroom_pct <= 0.0,
@@ -413,15 +432,7 @@ pub fn collect_account_usage_with_pools(
                     reset: e.resets_at.clone(), minutes: e.resets_in_min,
                 }
                 let cur_ms = p.model_snapshots.lookup(mkey)
-                if reading_supersedes(cur_ms, rd.ns, rd.pct, rd.cooldown) {
-                    p.model_snapshots.insert(move mkey, move rd)
-                } else if cur_ms is .Some(prev) && prev.ns == rd.ns && prev.pct == rd.pct && prev.exhausted && rd.exhausted {
-                    let updated = prev.clone()
-                    let merged_reset = conservative_exhausted_reset(updated.reset, rd.reset)
-                    updated.reset = merged_reset.clone()
-                    updated.minutes = reset_minutes(usage_time(merged_reset), now_ns)
-                    p.model_snapshots.insert(move mkey, move updated)
-                }
+                p.model_snapshots.insert(move mkey, merge_pool_reading(cur_ms, move rd, now_ns))
             }
             p.had_429 = p.had_429 || e.recent_429 > 0u64
             p.cooldown = p.cooldown || e.rate_limited || (e.cooldown_active && e.quota_source != "provider" && e.quota_source != "snapshot")
@@ -504,6 +515,7 @@ pub fn apply_account_usage_with_pools(
                         rows[i].resets_at = asnap.reset.clone()
                         rows[i].resets_in_min = asnap.minutes
                     } else if asnap.pct == hr && asnap.exhausted && ex {
+                        mspec = false
                         let merged_reset = conservative_exhausted_reset(rows[i].resets_at, asnap.reset)
                         rows[i].resets_at = merged_reset.clone()
                         rows[i].resets_in_min = reset_minutes(usage_time(merged_reset), now_ns)
@@ -628,15 +640,30 @@ pub fn merge_quota_reports_with_context(
                 .Some(prev) => {
                     let r = prev
                     let r_expired = quota_entry_expired(r, now_ns)
-                    if !e_expired && e.quota_source == "snapshot" && (r_expired || r.quota_source != "snapshot" || e.reading_ns > r.reading_ns
-                        || (e.reading_ns == r.reading_ns && (e.headroom_pct < r.headroom_pct
-                            || (e.headroom_pct == r.headroom_pct && e.cooldown_active)))) {
-                        r.quota_source = "snapshot"
-                        r.headroom_pct = e.headroom_pct
-                        r.reading_ns = e.reading_ns
-                        r.resets_at = e.resets_at.clone()
-                        r.resets_in_min = e.resets_in_min
-                        r.cooldown_active = e.cooldown_active
+                    let e_ex = e.exhausted || e.headroom_pct <= 0.0
+                    let r_ex = r.exhausted || r.headroom_pct <= 0.0
+                    if !e_expired && e.quota_source == "snapshot" {
+                        if r_expired || r.quota_source != "snapshot" || e.reading_ns > r.reading_ns
+                            || (e.reading_ns == r.reading_ns && (e.headroom_pct < r.headroom_pct
+                                || (e.headroom_pct == r.headroom_pct && ((e_ex && !r_ex)
+                                    || (e_ex == r_ex && e.cooldown_active && !r.cooldown_active))))) {
+                            r.quota_source = "snapshot"
+                            r.headroom_pct = e.headroom_pct
+                            r.exhausted = e_ex
+                            r.model_specific = e.model_specific
+                            r.reading_ns = e.reading_ns
+                            r.resets_at = e.resets_at.clone()
+                            r.resets_in_min = e.resets_in_min
+                            r.cooldown_active = e.cooldown_active
+                        } else if !r_expired && r.quota_source == "snapshot" && e.reading_ns == r.reading_ns
+                            && e.headroom_pct == r.headroom_pct && e_ex && r_ex {
+                            r.exhausted = true
+                            r.model_specific = r.model_specific && e.model_specific
+                            r.cooldown_active = r.cooldown_active || e.cooldown_active
+                            let merged_reset = conservative_exhausted_reset(r.resets_at, e.resets_at)
+                            r.resets_at = merged_reset.clone()
+                            r.resets_in_min = reset_minutes(usage_time(merged_reset), now_ns)
+                        }
                     }
                     r.tokens_5h = r.tokens_5h + e.tokens_5h
                     r.tokens_7d = r.tokens_7d + e.tokens_7d

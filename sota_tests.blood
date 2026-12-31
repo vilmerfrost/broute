@@ -4431,3 +4431,198 @@ test "qa_audit_p1_3_shared_physical_dir_propagates_429_across_custom_account_poo
         assert !sp.alerts[0u64].recovery_detail.contains("alias")
     }
 }
+
+test "qa13_p1_1_merge_quota_tied_exhausted_snapshots_order_independent" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1700000000000000000i64 })
+        std.sys.Env.Test.set("HOME", "/qa13_p1_home")
+        std.sys.Fs.make_dir_all("/qa13_p1/a_logs")?
+
+        let now = std.time.wall_ns()
+        let t_now = format_ns_rfc3339(now)
+        let t_3s = format_ns_rfc3339(now + 3000000000i64)
+        let t_1h = format_ns_rfc3339(now + 3600000000000i64)
+
+        // Identical collected_at: week (+1h) vs session (+3s) vs indefinite (no resets_at), plus model-level tied exhausted windows.
+        let u_week = "{\"schema\":1,\"collected_at\":\"${t_now}\",\"accounts\":[{\"id\":\"a\",\"provider\":\"codex\",\"status\":\"ok\",\"windows\":[{\"kind\":\"week\",\"used_percent\":100,\"resets_at\":\"${t_1h}\"}]}]}"
+        let u_short = "{\"schema\":1,\"collected_at\":\"${t_now}\",\"accounts\":[{\"id\":\"a\",\"provider\":\"codex\",\"status\":\"ok\",\"windows\":[{\"kind\":\"session\",\"used_percent\":100,\"resets_at\":\"${t_3s}\"}]}]}"
+        let u_indef = "{\"schema\":1,\"collected_at\":\"${t_now}\",\"accounts\":[{\"id\":\"a\",\"provider\":\"codex\",\"status\":\"ok\",\"windows\":[{\"kind\":\"week\",\"used_percent\":100}]}]}"
+        let u_m_week = "{\"schema\":1,\"collected_at\":\"${t_now}\",\"accounts\":[{\"id\":\"a\",\"provider\":\"codex\",\"status\":\"ok\",\"windows\":[{\"kind\":\"session\",\"used_percent\":5},{\"kind\":\"model\",\"model\":\"gpt-6.3-astra\",\"used_percent\":100,\"resets_at\":\"${t_1h}\"}]}]}"
+        let u_m_short = "{\"schema\":1,\"collected_at\":\"${t_now}\",\"accounts\":[{\"id\":\"a\",\"provider\":\"codex\",\"status\":\"ok\",\"windows\":[{\"kind\":\"session\",\"used_percent\":5},{\"kind\":\"model\",\"model\":\"gpt-6.3-astra\",\"used_percent\":100,\"resets_at\":\"${t_3s}\"}]}]}"
+        write_fixture("/qa13_p1/u_week.json", u_week)?
+        write_fixture("/qa13_p1/u_short.json", u_short)?
+        write_fixture("/qa13_p1/u_indef.json", u_indef)?
+        write_fixture("/qa13_p1/u_m_week.json", u_m_week)?
+        write_fixture("/qa13_p1/u_m_short.json", u_m_short)?
+
+        for (tag, upath) in [
+            ("week", "/qa13_p1/u_week.json"),
+            ("short", "/qa13_p1/u_short.json"),
+            ("indef", "/qa13_p1/u_indef.json"),
+            ("m_week", "/qa13_p1/u_m_week.json"),
+            ("m_short", "/qa13_p1/u_m_short.json"),
+        ] {
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["quota", "--no-cache", "--instance", "a:codex:/qa13_p1/a_logs", "--usage-snapshot", upath.clone(), "--out", "/qa13_p1/q_${tag}.json", "--json"]) == 0u8
+        }
+
+        // Merge in BOTH orders before t_3s expires: both must retain conservative max reset (+1h), or None for indefinite!
+        for (mtag, spec) in [
+            ("ws", "/qa13_p1/q_week.json,/qa13_p1/q_short.json"),
+            ("sw", "/qa13_p1/q_short.json,/qa13_p1/q_week.json"),
+            ("is", "/qa13_p1/q_indef.json,/qa13_p1/q_short.json"),
+            ("si", "/qa13_p1/q_short.json,/qa13_p1/q_indef.json"),
+            ("m_ws", "/qa13_p1/q_m_week.json,/qa13_p1/q_m_short.json"),
+            ("m_sw", "/qa13_p1/q_m_short.json,/qa13_p1/q_m_week.json"),
+        ] {
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["quota", "--merge-quota", spec.clone(), "--out", "/qa13_p1/m_${mtag}.json", "--json"]) == 0u8
+            let rep = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            if mtag == "ws" || mtag == "sw" {
+                assert rep.accounts[0u64].account_exhausted
+                assert rep.accounts[0u64].account_resets_at == .Some(t_1h.clone())
+                assert rep.accounts[0u64].models[0u64].resets_at == .Some(t_1h.clone())
+            } else if mtag == "is" || mtag == "si" {
+                assert rep.accounts[0u64].account_exhausted
+                assert rep.accounts[0u64].account_resets_at.is_none()
+                assert rep.accounts[0u64].models[0u64].resets_at.is_none()
+            } else {
+                assert !rep.accounts[0u64].account_exhausted
+                let found_astra = false
+                for m in rep.accounts[0u64].models {
+                    if m.model == "gpt-6.3-astra" {
+                        found_astra = true
+                        assert m.exhausted && m.resets_at == .Some(t_1h.clone())
+                    }
+                }
+                assert found_astra
+            }
+        }
+
+        // Advance clock by 5 seconds (past +3s, well before +1h).
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5000000000i64 })
+
+        let mcp_empty = McpConfig { stats_path: "", alerts_dir: "", instances: Vec.new<InstanceConfig>(), has_explicit_instances: false, policy_path: "" }
+        for qpath in ["/qa13_p1/m_ws.json", "/qa13_p1/m_sw.json", "/qa13_p1/m_is.json", "/qa13_p1/m_si.json"] {
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["pick", "--task", "fix bug", "--quota-json", qpath.clone(), "--json"]) == 0u8
+            let pk = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert pk.status == "unavailable" && pk.model == ""
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["plan", "--tasks", "fix bug", "--quota-json", qpath.clone(), "--json"]) == 0u8
+            let pl = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert pl.assignments[0u64].builder.model == ""
+
+            let req_p = "{\"jsonrpc\":\"2.0\",\"id\":1311,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"fix bug\",\"quota_json\":\"${qpath}\"}}}"
+            let .Some(rm_p) = handle_mcp_request(mcp_empty, .None, .None, req_p) else { assert false; return }
+            let mp = std.json.decode<McpPickPayload>(mcp_tool_text(rm_p)?)?
+            assert mp.status == "unavailable" && mp.model == ""
+
+            let req_pl = "{\"jsonrpc\":\"2.0\",\"id\":1312,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_plan\",\"arguments\":{\"tasks\":[\"fix bug\"],\"quota_json\":\"${qpath}\"}}}"
+            let .Some(rm_pl) = handle_mcp_request(mcp_empty, .None, .None, req_pl) else { assert false; return }
+            let mpl = std.json.decode<PlanReport>(mcp_tool_text(rm_pl)?)?
+            assert mpl.assignments[0u64].builder.model == ""
+        }
+
+        // Model-level tied exhausted windows: both merge orders keep Astra blocked after +5s and select Sol at 95%.
+        for qpath in ["/qa13_p1/m_m_ws.json", "/qa13_p1/m_m_sw.json"] {
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["pick", "--task", "fix bug", "--quota-json", qpath.clone(), "--json"]) == 0u8
+            let pk = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert pk.status == "ok" && pk.model == "gpt-6.2-sol" && pk.quota_headroom_pct == .Some(95.0)
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["plan", "--tasks", "fix bug", "--quota-json", qpath.clone(), "--json"]) == 0u8
+            let pl = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert pl.assignments[0u64].builder.model == "gpt-6.2-sol" && pl.assignments[0u64].builder.headroom_pct == .Some(95.0)
+
+            let req_p = "{\"jsonrpc\":\"2.0\",\"id\":1313,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"fix bug\",\"quota_json\":\"${qpath}\"}}}"
+            let .Some(rm_p) = handle_mcp_request(mcp_empty, .None, .None, req_p) else { assert false; return }
+            let mp = std.json.decode<McpPickPayload>(mcp_tool_text(rm_p)?)?
+            assert mp.status == "ok" && mp.model == "gpt-6.2-sol" && mp.quota_headroom_pct == .Some(95.0)
+        }
+    }
+}
+
+test "qa13_p1_2_physical_dir_symlink_unifies_across_shared_with_and_account_pool" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("broute-qa13-p2")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let home_dir = tmp.join("home")?
+        let cache_dir = tmp.join("cache")?
+        let dup_dir = tmp.join("dup")?
+        let alias_link = tmp.join("alias")?
+        let one_dir = tmp.join("one")?
+        let two_dir = tmp.join("two")?
+        std.sys.Fs.make_dir_all(home_dir)?
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.make_dir_all(dup_dir)?
+        std.sys.Fs.make_dir_all(one_dir)?
+        std.sys.Fs.make_dir_all(two_dir)?
+        std.sys.Fs.symlink(dup_dir, alias_link)?
+
+        let ts = ts_ago(std.time.wall_ns(), 15i64)
+        let log = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10},\"content\":[]}}\n"
+        log.push("{\"timestamp\":\"${ts}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"HTTP 429 Too Many Requests\"}\n")
+        write_fixture(std.path.join(dup_dir, "test.jsonl"), log)?
+
+        let j_dup = std.json.encode(dup_dir)
+        let j_alias = std.json.encode(alias_link)
+        let j_one = std.json.encode(one_dir)
+        let j_two = std.json.encode(two_dir)
+
+        // Exact QA repro in both declaration orders (c,alias and alias,c) AND literal-path control.
+        let sym_ca = tmp.join("sym_ca.json")?
+        let sym_ac = tmp.join("sym_ac.json")?
+        let lit_ca = tmp.join("lit_ca.json")?
+        let lit_ac = tmp.join("lit_ac.json")?
+        write_fixture(sym_ca, "{\"instances\":[{\"id\":\"c\",\"provider\":\"claude\",\"dir\":${j_dup},\"shared_with\":\"one\",\"account_pool\":\"\",\"enabled\":true},{\"id\":\"alias\",\"provider\":\"claude\",\"dir\":${j_alias},\"shared_with\":\"two\",\"account_pool\":\"second\",\"enabled\":true},{\"id\":\"one\",\"provider\":\"claude\",\"dir\":${j_one},\"enabled\":true},{\"id\":\"two\",\"provider\":\"claude\",\"dir\":${j_two},\"enabled\":true}]}")?
+        write_fixture(sym_ac, "{\"instances\":[{\"id\":\"alias\",\"provider\":\"claude\",\"dir\":${j_alias},\"shared_with\":\"two\",\"account_pool\":\"second\",\"enabled\":true},{\"id\":\"c\",\"provider\":\"claude\",\"dir\":${j_dup},\"shared_with\":\"one\",\"account_pool\":\"\",\"enabled\":true},{\"id\":\"one\",\"provider\":\"claude\",\"dir\":${j_one},\"enabled\":true},{\"id\":\"two\",\"provider\":\"claude\",\"dir\":${j_two},\"enabled\":true}]}")?
+        write_fixture(lit_ca, "{\"instances\":[{\"id\":\"c\",\"provider\":\"claude\",\"dir\":${j_dup},\"shared_with\":\"one\",\"account_pool\":\"\",\"enabled\":true},{\"id\":\"alias\",\"provider\":\"claude\",\"dir\":${j_dup},\"shared_with\":\"two\",\"account_pool\":\"second\",\"enabled\":true},{\"id\":\"one\",\"provider\":\"claude\",\"dir\":${j_one},\"enabled\":true},{\"id\":\"two\",\"provider\":\"claude\",\"dir\":${j_two},\"enabled\":true}]}")?
+        write_fixture(lit_ac, "{\"instances\":[{\"id\":\"alias\",\"provider\":\"claude\",\"dir\":${j_dup},\"shared_with\":\"two\",\"account_pool\":\"second\",\"enabled\":true},{\"id\":\"c\",\"provider\":\"claude\",\"dir\":${j_dup},\"shared_with\":\"one\",\"account_pool\":\"\",\"enabled\":true},{\"id\":\"one\",\"provider\":\"claude\",\"dir\":${j_one},\"enabled\":true},{\"id\":\"two\",\"provider\":\"claude\",\"dir\":${j_two},\"enabled\":true}]}")?
+
+        provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("HOME", home_dir)
+            std.sys.Env.Test.set("XDG_CACHE_HOME", cache_dir)
+
+            for ipath in [sym_ca.clone(), sym_ac.clone(), lit_ca.clone(), lit_ac.clone()] {
+                std.sys.Stdio.Capture.clear_stdout()
+                assert dispatch_cli(["quota", "--no-cache", "--instances", ipath.clone(), "--json"]) == 0u8
+                let q = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert q.files_scanned == 1u64 && q.total_tokens_5h == 110u64 && q.total_recent_429 == 1u64
+                assert q.accounts.len() == 1u64 && q.accounts[0u64].shared_pool == "second"
+
+                std.sys.Stdio.Capture.clear_stdout()
+                assert dispatch_cli(["pick", "--task", "fix bug", "--live-quota", "--no-quota-cache", "--instances", ipath.clone(), "--json"]) == 0u8
+                let pk = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert pk.status == "unavailable" && pk.model == ""
+
+                std.sys.Stdio.Capture.clear_stdout()
+                assert dispatch_cli(["plan", "--tasks", "fix bug", "--live-quota", "--instances", ipath.clone(), "--json"]) == 0u8
+                let pl = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+                assert pl.assignments[0u64].builder.model == ""
+
+                // MCP parity (raw loaded instances — MCP handlers invoke link_shared_dir_instances).
+                let mcp_cfg = McpConfig {
+                    stats_path: "",
+                    alerts_dir: "",
+                    instances: load_instances_file(ipath)?,
+                    has_explicit_instances: true,
+                    policy_path: "",
+                }
+                let .Some(rm_q) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1321,"method":"tools/call","params":{"name":"broute_quota","arguments":{}}}"#) else { assert false; return }
+                let mq = std.json.decode<QuotaReport>(mcp_tool_text(rm_q)?)?
+                assert mq.files_scanned == 1u64 && mq.total_tokens_5h == 110u64 && mq.total_recent_429 == 1u64
+
+                let .Some(rm_p) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1322,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix bug","live_quota":true}}}"#) else { assert false; return }
+                let mp = std.json.decode<McpPickPayload>(mcp_tool_text(rm_p)?)?
+                assert mp.status == "unavailable" && mp.model == ""
+
+                let .Some(rm_pl) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1323,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix bug"],"live_quota":true}}}"#) else { assert false; return }
+                let mpl = std.json.decode<PlanReport>(mcp_tool_text(rm_pl)?)?
+                assert mpl.assignments[0u64].builder.model == ""
+            }
+        }
+    }
+}

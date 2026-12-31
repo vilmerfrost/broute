@@ -362,11 +362,13 @@ pub fn apply_usage(data: UsageSnapshot, id: str, provider: str, mapped: str,
         reading.account_reset = acct_reset
     }
     if max_used < 0.0 { return }
+    let was_tied_exhausted = (reading.source == "provider" || reading.source == "snapshot")
+        && reading.at == at && reading.exhausted && max_used >= 100.0
     let preserve_cooldown = reading.limited || (reading.cooldown && reading.source != "provider")
     reading.pct = std.num.clamp(100.0 - max_used, 0.0, 100.0)
     reading.exhausted = max_used >= 100.0
-    reading.model_specific = max_used > acct_max_used
-    reading.reset = reset
+    reading.model_specific = if was_tied_exhausted { reading.model_specific && (max_used > acct_max_used) } else { max_used > acct_max_used }
+    reading.reset = if was_tied_exhausted { conservative_exhausted_reset(reading.reset, reset) } else { reset }
     reading.source = "snapshot"
     reading.at = at
     reading.cooldown = preserve_cooldown
@@ -421,8 +423,8 @@ pub fn overlay_usage_for_instances(
         let prov = normalize_provider_str(e.provider, e.model)
         let is_exp = e.account_pool != ""
             || pool_override(policy, e.provider_instance_id, e.instance_id) != ""
-            || (prov != "" && e.instance_id != "" && pool_map.explicit_provider_instances.contains(provider_scoped_key(prov, e.instance_id)))
-            || (prov != "" && e.provider_instance_id != "" && pool_map.explicit_provider_instances.contains(provider_scoped_key(prov, e.provider_instance_id)))
+            || (prov != "" && e.instance_id != "" && (pool_map.explicit_provider_instances.contains(provider_scoped_key(prov, e.instance_id)) || pool_map.unified_provider_instances.contains(provider_scoped_key(prov, e.instance_id))))
+            || (prov != "" && e.provider_instance_id != "" && (pool_map.explicit_provider_instances.contains(provider_scoped_key(prov, e.provider_instance_id)) || pool_map.unified_provider_instances.contains(provider_scoped_key(prov, e.provider_instance_id))))
         let mapped = if eff != "" && is_exp {
             eff
         } else {

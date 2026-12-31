@@ -433,46 +433,17 @@ pub fn physical_dir_key(path: str) -> str needs { std.sys.Fs } {
     }
 }
 
-// Link enabled launchers that resolve to the exact same physical transcript directory
-// (via canonical path or `(dev, inode)`, including through symlinks) onto one canonical
-// owner via `shared_with` — even when a launcher sets a custom `account_pool` — so
-// quota/429 state propagates across EVERY launcher sharing that physical directory
-// while global counts still scan the directory once.
+// Resolve every enabled launcher's physical transcript directory key (`(dev, inode)`
+// via `stat_follow_os`, falling back to canonical path) so `build_pool_identity_map`
+// always unifies launchers pointing to the same physical directory — including across
+// symlinks, pre-existing `shared_with` links, or custom `account_pool`s — in an
+// order-independent union-find component while scanning each directory once.
 pub fn link_shared_dir_instances(instances: Vec<InstanceConfig>) -> Vec<InstanceConfig> needs { std.sys.Fs } {
     let out = clone_instances(instances)
-    let owner_by_dir: Map<str, u64> = Map.new<str, u64>()
-    let dir_keys: Vec<str> = Vec.new<str>()
-    for inst in out {
-        dir_keys.push(if inst.enabled && inst.dir != "" { physical_dir_key(inst.dir) } else { "" })
-    }
-    for pass in [0u64, 1u64] {
-        let i = 0u64
-        while i < out.len() {
-            let inst = out[i]
-            let is_primary = inst.shared_with == "" && !inst.id.ends_with("-fenced")
-            if !inst.enabled || dir_keys[i] == "" || (pass == 0u64 && !is_primary) || (pass == 1u64 && is_primary) {
-                i = i + 1u64
-                continue
-            }
-            let dkey = "${normalize_provider_str(inst.provider, "")}\t${dir_keys[i]}"
-            if !owner_by_dir.contains(dkey) {
-                owner_by_dir.insert(move dkey, i)
-            }
-            i = i + 1u64
-        }
-    }
     let i = 0u64
     while i < out.len() {
-        if out[i].enabled && dir_keys[i] != "" {
-            let dkey = "${normalize_provider_str(out[i].provider, "")}\t${dir_keys[i]}"
-            if owner_by_dir.lookup(dkey) is .Some(owner_idx) && owner_idx != i {
-                let owner_id = out[owner_idx].id.clone()
-                if out[i].shared_with == "" {
-                    out[i].shared_with = owner_id
-                } else if out[owner_idx].shared_with == "" && out[i].shared_with != owner_id {
-                    out[owner_idx].shared_with = out[i].id.clone()
-                }
-            }
+        if out[i].enabled && out[i].dir != "" {
+            out[i].physical_dir = physical_dir_key(out[i].dir)
         }
         i = i + 1u64
     }
@@ -513,6 +484,7 @@ pub fn clone_instances(src: Vec<InstanceConfig>) -> Vec<InstanceConfig> {
             provider_instance_id: inst.provider_instance_id.clone(),
             shared_with: inst.shared_with.clone(),
             account_pool: inst.account_pool.clone(),
+            physical_dir: inst.physical_dir.clone(),
         })
     }
     out
@@ -826,6 +798,13 @@ pub fn annotate_instance_labels(
             provider_instance_id: label,
             shared_with: inst.shared_with.clone(),
             account_pool: inst.account_pool.clone(),
+            physical_dir: if inst.physical_dir != "" {
+                inst.physical_dir.clone()
+            } else if inst.enabled && inst.dir != "" {
+                physical_dir_key(inst.dir)
+            } else {
+                ""
+            },
         })
     }
     out

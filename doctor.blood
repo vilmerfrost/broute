@@ -99,11 +99,11 @@ priv fn check_instances_health(opts: DoctorOptions) -> (DoctorCheck, Vec<Instanc
         }
         map_opt = loaded
     }
-    let raw_fleet = if opts.has_explicit_sources {
+    let raw_fleet = link_shared_dir_instances(if opts.has_explicit_sources {
         clone_instances(opts.instances)
     } else {
         discover_local_instances()
-    }
+    })
     let fleet = annotate_instance_labels(raw_fleet, map_opt, !opts.has_explicit_sources)
     let enabled = 0u64
     let fenced = 0u64
