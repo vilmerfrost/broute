@@ -417,5 +417,68 @@ cmp -s partial_before.db partial.db || exit 1
 [ ! -f partial.db-wal ] && [ ! -f partial.db-shm ] || exit 1
 checks=$((checks + 2))
 
-printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2 and Stress Test #3 checks passed\n'
+# QA-1. Shared-pool mixed headroom (10%+95%, 0%+95%, unknown/missing+10%, --with-qa, healthy control)
+# uses identical effective pool headroom for selection, pool summary, assignment risk, warnings, and text/JSON parity.
+cat >qa_mixed.json <<'EOF'
+{"entries":[
+{"instance_id":"healthy","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70},
+{"instance_id":"low","provider":"codex","model":"gpt-6.1-sol","quota_source":"snapshot","headroom_pct":10},
+{"instance_id":"low","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":95}
+]}
+EOF
+"$bin" plan --tasks 'fix a.py|fix b.py' --quota-json qa_mixed.json --max-per-pool 1 --json >qa_mixed_json
+check_sql "json_extract(readfile('qa_mixed_json'),'$.assignments[0].builder.shared_pool')='healthy' AND json_extract(readfile('qa_mixed_json'),'$.assignments[0].builder.risk')='green' AND json_extract(readfile('qa_mixed_json'),'$.assignments[0].builder.headroom_pct')=70"
+check_sql "json_extract(readfile('qa_mixed_json'),'$.assignments[1].builder.shared_pool')='low' AND json_extract(readfile('qa_mixed_json'),'$.assignments[1].builder.risk')='red' AND json_extract(readfile('qa_mixed_json'),'$.assignments[1].builder.headroom_pct')=10"
+check_sql "(SELECT json_extract(value,'$.risk') FROM json_each(readfile('qa_mixed_json'),'$.pools') WHERE json_extract(value,'$.shared_pool')='low')='red' AND (SELECT json_extract(value,'$.headroom_pct') FROM json_each(readfile('qa_mixed_json'),'$.pools') WHERE json_extract(value,'$.shared_pool')='low')=10 AND (SELECT json_extract(value,'$.projected_headroom_pct') FROM json_each(readfile('qa_mixed_json'),'$.pools') WHERE json_extract(value,'$.shared_pool')='low')=0"
+check_sql "json_array_length(readfile('qa_mixed_json'),'$.warnings')=1 AND instr(json_extract(readfile('qa_mixed_json'),'$.warnings[0]'),'red-risk pool ''low''')>0"
+"$bin" plan --tasks 'fix a.py|fix b.py' --quota-json qa_mixed.json --max-per-pool 1 >qa_mixed_txt
+case "$(cat qa_mixed_txt)" in *"red (10.0%)"*"headroom=10.0% -> ~0.0%"*"risk=red"*"WARNINGS:"*"WARN: task #2 builder assigned to red-risk pool 'low'"*) ;; *) cat qa_mixed_txt >&2; exit 1 ;; esac
+"$bin" plan --tasks 'fix a.py|fix b.py' --quota-json qa_mixed.json --max-per-pool 1 --compact >qa_mixed_compact
+case "$(cat qa_mixed_compact)" in *"WARNINGS:"*"WARN: task #2 builder assigned to red-risk pool 'low'"*) ;; *) cat qa_mixed_compact >&2; exit 1 ;; esac
+checks=$((checks + 2))
+
+# QA-1b. 0% + 95% shared pool reports 0.0% headroom, eta=0, red risk, and overflow warning.
+cat >qa_zero.json <<'EOF'
+{"entries":[
+{"instance_id":"healthy","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70},
+{"instance_id":"low","provider":"codex","model":"gpt-6.1-sol","quota_source":"snapshot","headroom_pct":0},
+{"instance_id":"low","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":95}
+]}
+EOF
+"$bin" plan --tasks 'fix a.py|fix b.py' --quota-json qa_zero.json --max-per-pool 1 --json >qa_zero_json
+check_sql "json_extract(readfile('qa_zero_json'),'$.assignments[1].builder.shared_pool')='low' AND json_extract(readfile('qa_zero_json'),'$.assignments[1].builder.risk')='red' AND json_extract(readfile('qa_zero_json'),'$.assignments[1].builder.headroom_pct')=0 AND (SELECT json_extract(value,'$.eta_minutes') FROM json_each(readfile('qa_zero_json'),'$.pools') WHERE json_extract(value,'$.shared_pool')='low')=0 AND json_array_length(readfile('qa_zero_json'),'$.warnings')=1"
+
+# QA-1c. Unknown/missing headroom + 10% sibling still triggers red-risk overflow (10%).
+cat >qa_unk.json <<'EOF'
+{"entries":[
+{"instance_id":"healthy","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70},
+{"instance_id":"low","provider":"codex","model":"gpt-6.1-sol","quota_source":"snapshot","headroom_pct":10},
+{"instance_id":"low","provider":"codex","model":"gpt-6.3-astra","quota_source":"unknown"}
+]}
+EOF
+"$bin" plan --tasks 'fix a.py|fix b.py' --quota-json qa_unk.json --max-per-pool 1 --json >qa_unk_json
+check_sql "json_extract(readfile('qa_unk_json'),'$.assignments[1].builder.shared_pool')='low' AND json_extract(readfile('qa_unk_json'),'$.assignments[1].builder.risk')='red' AND json_extract(readfile('qa_unk_json'),'$.assignments[1].builder.headroom_pct')=10 AND json_array_length(readfile('qa_unk_json'),'$.warnings')=1"
+
+# QA-1d. Cross-model QA (--with-qa) overflow into mixed-headroom pool reports red risk + 10% in JSON and text.
+"$bin" plan --tasks 'fix a.py' --with-qa --quota-json qa_mixed.json --max-per-pool 1 --json >qa_withqa_json
+check_sql "json_extract(readfile('qa_withqa_json'),'$.assignments[0].qa.shared_pool')='low' AND json_extract(readfile('qa_withqa_json'),'$.assignments[0].qa.risk')='red' AND json_extract(readfile('qa_withqa_json'),'$.assignments[0].qa.headroom_pct')=10 AND json_array_length(readfile('qa_withqa_json'),'$.warnings')=1 AND instr(json_extract(readfile('qa_withqa_json'),'$.warnings[0]'),'QA assigned to red-risk pool ''low''')>0"
+"$bin" plan --tasks 'fix a.py' --with-qa --quota-json qa_mixed.json --max-per-pool 1 >qa_withqa_txt
+case "$(cat qa_withqa_txt)" in *"green (70.0%) | qa:red (10.0%)"*"WARN: task #1 QA assigned to red-risk pool 'low'"*) ;; *) cat qa_withqa_txt >&2; exit 1 ;; esac
+checks=$((checks + 1))
+
+# QA-1e. Healthy control (60% + 95% shared pool) reports green risk, 60% pool headroom, and zero warnings.
+cat >qa_healthy.json <<'EOF'
+{"entries":[
+{"instance_id":"healthy-a","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70},
+{"instance_id":"healthy-b","provider":"codex","model":"gpt-6.1-sol","quota_source":"snapshot","headroom_pct":60},
+{"instance_id":"healthy-b","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":95}
+]}
+EOF
+"$bin" plan --tasks 'fix a.py|fix b.py' --quota-json qa_healthy.json --max-per-pool 1 --json >qa_healthy_json
+check_sql "json_array_length(readfile('qa_healthy_json'),'$.warnings')=0 AND (SELECT json_extract(value,'$.risk') FROM json_each(readfile('qa_healthy_json'),'$.pools') WHERE json_extract(value,'$.shared_pool')='healthy-b')='green' AND (SELECT json_extract(value,'$.headroom_pct') FROM json_each(readfile('qa_healthy_json'),'$.pools') WHERE json_extract(value,'$.shared_pool')='healthy-b')=60"
+"$bin" plan --tasks 'fix a.py|fix b.py' --quota-json qa_healthy.json --max-per-pool 1 >qa_healthy_txt
+case "$(cat qa_healthy_txt)" in *"WARNINGS:"*) cat qa_healthy_txt >&2; exit 1 ;; *"green (60.0%)"*) ;; *) cat qa_healthy_txt >&2; exit 1 ;; esac
+checks=$((checks + 1))
+
+printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3 and QA Audit checks passed\n'
 printf 'PASS %s release checks\n' "$checks"

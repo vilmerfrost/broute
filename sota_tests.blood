@@ -1522,3 +1522,165 @@ test "stress3_q3_plan_never_drains_red_or_low_headroom_ahead_of_healthy" {
         assert saw_red_warn
     }
 }
+
+test "qa_audit_shared_pool_mixed_headroom_overflow_and_text_json_parity" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        let tasks2: Vec<PlanTaskInput> = [
+            PlanTaskInput { task: "fix a.py" },
+            PlanTaskInput { task: "fix b.py" },
+        ]
+        // 1. Exact Astra QA repro: shared pool `low` has gpt-6.1-sol at 10% and gpt-6.3-astra at 95%.
+        // Task 1 uses `healthy` (70%), Task 2 overflows into `low` and MUST report effective pool
+        // headroom 10%, risk="red", projected_headroom_pct=0%, and a red-risk overflow warning in JSON + text.
+        let q_mixed = r#"{"entries":[
+            {"instance_id":"healthy","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70},
+            {"instance_id":"low","provider":"codex","model":"gpt-6.1-sol","quota_source":"snapshot","headroom_pct":10},
+            {"instance_id":"low","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":95}
+        ]}"#
+        write_fixture("/qa_plan/mixed.json", q_mixed)?
+        let snap_mixed = load_mapped_quota("/qa_plan/mixed.json", .None)?
+        let rep_mixed = run_wave_plan(
+            tasks2, false, 1u64, "", "", "", .Some(snap_mixed.clone()), .None, Vec.new<InstanceConfig>(), SkillMatrix {}, UsageSnapshot {},
+        )
+        assert rep_mixed.assignments.len() == 2u64
+        assert rep_mixed.assignments[0u64].builder.shared_pool == "healthy"
+        assert rep_mixed.assignments[0u64].builder.risk == "green"
+        assert rep_mixed.assignments[0u64].builder.headroom_pct == .Some(70.0)
+        assert rep_mixed.assignments[1u64].builder.shared_pool == "low"
+        assert rep_mixed.assignments[1u64].builder.risk == "red"
+        assert rep_mixed.assignments[1u64].builder.headroom_pct == .Some(10.0)
+        let saw_low_pool = false
+        for p in rep_mixed.pools {
+            if p.shared_pool == "low" {
+                saw_low_pool = true
+                assert p.risk == "red"
+                assert p.headroom_pct == .Some(10.0)
+                assert p.projected_headroom_pct == .Some(0.0)
+            }
+        }
+        assert saw_low_pool
+        assert rep_mixed.warnings.len() == 1u64
+        assert rep_mixed.warnings[0u64].contains("task #2 builder assigned to red-risk pool 'low'")
+
+        // Text table, compact text, and CLI --json parity.
+        let txt = format_plan_report(rep_mixed, false)
+        assert txt.contains("green (70.0%)")
+        assert txt.contains("red (10.0%)")
+        assert txt.contains("headroom=10.0% -> ~0.0%")
+        assert txt.contains("risk=red")
+        assert txt.contains("WARNINGS:")
+        assert txt.contains("WARN: task #2 builder assigned to red-risk pool 'low'")
+        let compact_txt = format_plan_report(rep_mixed, true)
+        assert compact_txt.contains("WARNINGS:")
+        assert compact_txt.contains("WARN: task #2 builder assigned to red-risk pool 'low'")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["plan", "--tasks", "fix a.py|fix b.py", "--quota-json", "/qa_plan/mixed.json", "--max-per-pool", "1", "--json"]) == 0u8
+        let cli_json = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert cli_json.assignments[1u64].builder.shared_pool == "low"
+        assert cli_json.assignments[1u64].builder.risk == "red"
+        assert cli_json.assignments[1u64].builder.headroom_pct == .Some(10.0)
+        assert !cli_json.warnings.is_empty() && cli_json.warnings[0u64].contains("red-risk pool 'low'")
+
+        // 2. Shared pool with 0% on one model and 95% on another MUST report 0%, eta=0, red risk + warning.
+        let q_zero = r#"{"entries":[
+            {"instance_id":"healthy","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70},
+            {"instance_id":"low","provider":"codex","model":"gpt-6.1-sol","quota_source":"snapshot","headroom_pct":0},
+            {"instance_id":"low","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":95}
+        ]}"#
+        write_fixture("/qa_plan/zero.json", q_zero)?
+        let snap_zero = load_mapped_quota("/qa_plan/zero.json", .None)?
+        let rep_zero = run_wave_plan(
+            tasks2, false, 1u64, "", "", "", .Some(snap_zero), .None, Vec.new<InstanceConfig>(), SkillMatrix {}, UsageSnapshot {},
+        )
+        assert rep_zero.assignments[0u64].builder.shared_pool == "healthy"
+        assert rep_zero.assignments[1u64].builder.shared_pool == "low"
+        assert rep_zero.assignments[1u64].builder.risk == "red"
+        assert rep_zero.assignments[1u64].builder.headroom_pct == .Some(0.0)
+        assert rep_zero.warnings.len() == 1u64 && rep_zero.warnings[0u64].contains("red-risk pool 'low'")
+        let zero_txt = format_plan_report(rep_zero, false)
+        assert zero_txt.contains("red (0.0%)") && zero_txt.contains("eta=0m") && zero_txt.contains("risk=red")
+        for p in rep_zero.pools {
+            if p.shared_pool == "low" {
+                assert p.headroom_pct == .Some(0.0) && p.eta_minutes == .Some(0.0) && p.risk == "red"
+            }
+        }
+
+        // 3a. Shared pool with explicit unknown (omitted headroom_pct) + known 10% MUST still trigger red-risk overflow.
+        let q_unk = r#"{"entries":[
+            {"instance_id":"healthy","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70},
+            {"instance_id":"low","provider":"codex","model":"gpt-6.1-sol","quota_source":"snapshot","headroom_pct":10},
+            {"instance_id":"low","provider":"codex","model":"gpt-6.3-astra","quota_source":"unknown"}
+        ]}"#
+        write_fixture("/qa_plan/unk.json", q_unk)?
+        let snap_unk = load_mapped_quota("/qa_plan/unk.json", .None)?
+        let rep_unk = run_wave_plan(
+            tasks2, false, 1u64, "", "", "", .Some(snap_unk), .None, Vec.new<InstanceConfig>(), SkillMatrix {}, UsageSnapshot {},
+        )
+        assert rep_unk.assignments[0u64].builder.shared_pool == "healthy"
+        assert rep_unk.assignments[1u64].builder.shared_pool == "low"
+        assert rep_unk.assignments[1u64].builder.risk == "red"
+        assert rep_unk.assignments[1u64].builder.headroom_pct == .Some(10.0)
+        assert rep_unk.warnings.len() == 1u64 && rep_unk.warnings[0u64].contains("red-risk pool 'low'")
+
+        // 3b. Shared pool where selected model has NO entry at all (missing headroom) while sibling has 10%.
+        let q_missing = r#"{"entries":[
+            {"instance_id":"healthy","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70},
+            {"instance_id":"low","provider":"codex","model":"gpt-6.1-sol","quota_source":"snapshot","headroom_pct":10}
+        ]}"#
+        write_fixture("/qa_plan/missing.json", q_missing)?
+        let snap_missing = load_mapped_quota("/qa_plan/missing.json", .None)?
+        let rep_missing = run_wave_plan(
+            tasks2, false, 1u64, "", "", "", .Some(snap_missing), .None, Vec.new<InstanceConfig>(), SkillMatrix {}, UsageSnapshot {},
+        )
+        assert rep_missing.assignments[0u64].builder.shared_pool == "healthy"
+        assert rep_missing.assignments[1u64].builder.shared_pool == "low"
+        assert rep_missing.assignments[1u64].builder.risk == "red"
+        assert rep_missing.assignments[1u64].builder.headroom_pct == .Some(10.0)
+        assert rep_missing.warnings.len() == 1u64 && rep_missing.warnings[0u64].contains("red-risk pool 'low'")
+
+        // 4. Cross-model QA (--with-qa) overflowing into mixed-headroom pool reports red risk + 10% in JSON & text.
+        let tasks1: Vec<PlanTaskInput> = [PlanTaskInput { task: "fix a.py" }]
+        let rep_qa = run_wave_plan(
+            tasks1, true, 1u64, "", "", "", .Some(snap_mixed), .None, Vec.new<InstanceConfig>(), SkillMatrix {}, UsageSnapshot {},
+        )
+        assert rep_qa.assignments[0u64].builder.shared_pool == "healthy"
+        let .Some(qa_slot) = rep_qa.assignments[0u64].qa else { assert false; return }
+        assert qa_slot.shared_pool == "low"
+        assert qa_slot.risk == "red"
+        assert qa_slot.headroom_pct == .Some(10.0)
+        assert rep_qa.warnings.len() == 1u64 && rep_qa.warnings[0u64].contains("task #1 QA assigned to red-risk pool 'low'")
+        let qa_txt = format_plan_report(rep_qa, false)
+        assert qa_txt.contains("green (70.0%) | qa:red (10.0%)")
+        assert qa_txt.contains("WARN: task #1 QA assigned to red-risk pool 'low'")
+
+        // 5. Healthy control: all models in shared pool are healthy (60% + 95%) -> green risk, 60% pool headroom, zero warnings!
+        let q_healthy = r#"{"entries":[
+            {"instance_id":"healthy-a","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70},
+            {"instance_id":"healthy-b","provider":"codex","model":"gpt-6.1-sol","quota_source":"snapshot","headroom_pct":60},
+            {"instance_id":"healthy-b","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":95}
+        ]}"#
+        write_fixture("/qa_plan/healthy.json", q_healthy)?
+        let snap_healthy = load_mapped_quota("/qa_plan/healthy.json", .None)?
+        let rep_healthy = run_wave_plan(
+            tasks2, false, 1u64, "", "", "", .Some(snap_healthy), .None, Vec.new<InstanceConfig>(), SkillMatrix {}, UsageSnapshot {},
+        )
+        assert rep_healthy.warnings.is_empty()
+        for a in rep_healthy.assignments {
+            assert a.builder.risk == "green"
+            if a.builder.shared_pool == "healthy-b" {
+                assert a.builder.headroom_pct == .Some(60.0)
+            }
+        }
+        for p in rep_healthy.pools {
+            assert p.risk == "green"
+            if p.shared_pool == "healthy-b" {
+                assert p.headroom_pct == .Some(60.0)
+                assert p.projected_headroom_pct == .Some(50.0)
+            }
+        }
+        let healthy_txt = format_plan_report(rep_healthy, false)
+        assert !healthy_txt.contains("WARNINGS:")
+        assert healthy_txt.contains("green (60.0%)")
+    }
+}

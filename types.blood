@@ -209,7 +209,7 @@ pub struct QuotaEntry {
     pub model: str,
     pub provider: str = "",
     pub role_tags: Vec<str> = Vec.new<str>(),
-    pub headroom_pct: f64,
+    pub headroom_pct: f64 = 0.0,
     pub account_tokens_5h: u64 = 0u64,
     pub account_tokens_7d: u64 = 0u64,
     pub account_headroom_pct: f64 = 100.0,
