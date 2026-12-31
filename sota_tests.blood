@@ -335,7 +335,7 @@ test "sota_spin_check_five_modes_and_concrete_recovery_actions" {
         let snap = QuotaSnapshot { entries: [
             QuotaEntry { instance_id: "claude-2", provider: "claude", model: "claude-opus-5-6", quota_source: "snapshot", headroom_pct: 84.0 },
         ] }
-        enrich_spin_report_pools(mut r_qb, .Some(snap), UsageSnapshot {})
+        enrich_spin_report_pools(mut r_qb, .Some(snap), UsageSnapshot {}, Vec.new<InstanceConfig>(), .None)
         let has_qb = for a in r_qb.alerts {
             if a.spin_mode == "quota_backoff" { break a.recommended_action == "switch_account" && a.recovery_detail.contains("claude-2") }
         } else { false }
@@ -2065,5 +2065,173 @@ test "qa_recheck2_single_source_of_truth_pool_identity_partial_and_instances" {
             assert e.instance_id == "a" || e.instance_id == "a_launcher"
             assert e.instance_id != "b"
         }
+    }
+}
+
+test "qa_recheck3_unified_pool_map_precedence_rate_limit_and_spin_exclusion" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/qa_recheck3_home")
+
+        // 1. Unified pool_map takes precedence over per-row policy.account_pools fallback (exact Astra Re-Check #3 Finding 1).
+        let pol_json = r#"{"account_pools":{"launcher":"p","a":"q"}}"#
+        let mixed_json = r#"{"version":"0.8.0","window_hours":5,"weekly_days":7,"generated_at":"2026-01-01T00:00:00Z","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1,"entries":[
+            {"instance_id":"a","model":"gpt-6.1-sol","quota_source":"snapshot","headroom_pct":10},
+            {"instance_id":"a","provider_instance_id":"launcher","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":95}
+        ]}"#
+        write_fixture("/qa_recheck3/pol.json", pol_json)?
+        write_fixture("/qa_recheck3/mixed.json", mixed_json)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["plan", "--tasks", "fix", "--quota-json", "/qa_recheck3/mixed.json", "--policy", "/qa_recheck3/pol.json", "--json"]) == 0u8
+        let plan_mixed = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert plan_mixed.pools.len() == 1u64
+        assert plan_mixed.pools[0u64].shared_pool == "p"
+        assert plan_mixed.pools[0u64].risk == "red"
+        assert plan_mixed.pools[0u64].headroom_pct == .Some(10.0)
+        assert plan_mixed.assignments[0u64].builder.shared_pool == "p"
+        assert plan_mixed.assignments[0u64].builder.risk == "red"
+        assert plan_mixed.assignments[0u64].builder.headroom_pct == .Some(10.0)
+        assert plan_mixed.warnings.len() == 1u64
+        assert plan_mixed.warnings[0u64].contains("red-risk pool 'p'")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["quota", "--no-supersede", "--merge-quota", "/qa_recheck3/mixed.json", "--policy", "/qa_recheck3/pol.json", "--json"]) == 0u8
+        let quota_mixed = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert quota_mixed.accounts.len() == 1u64
+        assert quota_mixed.accounts[0u64].shared_pool == "p"
+        assert quota_mixed.accounts[0u64].risk == "red"
+        assert quota_mixed.accounts[0u64].models.len() == 2u64
+
+        // MCP broute_plan parity for Finding 1.
+        let mcp_pol = McpConfig { stats_path: "", alerts_dir: "", instances: Vec.new<InstanceConfig>(), policy_path: "/qa_recheck3/pol.json" }
+        let req_f1 = r#"{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix"],"quota_json":"/qa_recheck3/mixed.json"}}}"#
+        let .Some(resp_f1) = handle_mcp_request(mcp_pol, .None, .None, req_f1) else { assert false; return }
+        let cur_f1 = std.json.Cursor.new(resp_f1)
+        let arr_f1 = cur_f1.field("result")?.field("content")?
+        let .Some(el_f1) = arr_f1.next_elem()? else { assert false; return }
+        let mcp_mixed = std.json.decode<PlanReport>(el_f1.field("text")?.as_str()?)?
+        assert mcp_mixed.pools.len() == 1u64 && mcp_mixed.pools[0u64].shared_pool == "p"
+        assert mcp_mixed.pools[0u64].risk == "red" && mcp_mixed.pools[0u64].headroom_pct == .Some(10.0)
+        assert mcp_mixed.warnings.len() == 1u64 && mcp_mixed.warnings[0u64].contains("red-risk pool 'p'")
+
+        // 2. Pool/account-level rate_limited & cooldown apply across ALL models on that canonical pool (Finding 2).
+        let limited_json = r#"{"entries":[{"instance_id":"a","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":70,"rate_limited":true}]}"#
+        write_fixture("/qa_recheck3/limited.json", limited_json)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "fix", "--quota-json", "/qa_recheck3/limited.json", "--verbose", "--json"]) == 0u8
+        let pick_lim = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pick_lim.status == "unavailable" && pick_lim.model == "" && pick_lim.instance_id == ""
+        assert pick_lim.candidates.len() >= 2u64
+        for c in pick_lim.candidates {
+            assert c.blocked && c.cooldown_active
+        }
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["plan", "--tasks", "fix", "--quota-json", "/qa_recheck3/limited.json", "--compact"]) == 0u8
+        let plan_lim_txt = std.sys.Stdio.Capture.stdout_text()?
+        assert plan_lim_txt.contains("(unassigned)") && !plan_lim_txt.contains("gpt-6.2-sol")
+
+        // MCP broute_pick + broute_plan parity for Finding 2.
+        let mcp_empty = McpConfig { stats_path: "", alerts_dir: "", instances: Vec.new<InstanceConfig>(), policy_path: "" }
+        let req_f2_pick = r#"{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix","quota_json":"/qa_recheck3/limited.json"}}}"#
+        let .Some(resp_f2p) = handle_mcp_request(mcp_empty, .None, .None, req_f2_pick) else { assert false; return }
+        let cur_f2p = std.json.Cursor.new(resp_f2p)
+        let arr_f2p = cur_f2p.field("result")?.field("content")?
+        let .Some(el_f2p) = arr_f2p.next_elem()? else { assert false; return }
+        let mcp_pick_lim = std.json.decode<McpPickPayload>(el_f2p.field("text")?.as_str()?)?
+        assert mcp_pick_lim.status == "unavailable" && mcp_pick_lim.model == "" && mcp_pick_lim.recommended_model == ""
+
+        let req_f2_plan = r#"{"jsonrpc":"2.0","id":103,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix"],"quota_json":"/qa_recheck3/limited.json"}}}"#
+        let .Some(resp_f2pl) = handle_mcp_request(mcp_empty, .None, .None, req_f2_plan) else { assert false; return }
+        let cur_f2pl = std.json.Cursor.new(resp_f2pl)
+        let arr_f2pl = cur_f2pl.field("result")?.field("content")?
+        let .Some(el_f2pl) = arr_f2pl.next_elem()? else { assert false; return }
+        let mcp_plan_lim = std.json.decode<PlanReport>(el_f2pl.field("text")?.as_str()?)?
+        assert mcp_plan_lim.assignments[0u64].builder.model == "" && mcp_plan_lim.assignments[0u64].builder.status == "unassigned"
+
+        // Cross-instance same-pool cooldown_active also blocks sibling instance on the same canonical pool.
+        let sib_cd_json = r#"{"entries":[
+            {"instance_id":"a","account_pool":"p","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":70,"cooldown_active":true},
+            {"instance_id":"b","account_pool":"p","model":"gpt-6.1-sol","quota_source":"snapshot","headroom_pct":90}
+        ]}"#
+        write_fixture("/qa_recheck3/sib_cd.json", sib_cd_json)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "fix", "--quota-json", "/qa_recheck3/sib_cd.json", "--json"]) == 0u8
+        let pick_sib = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pick_sib.status == "unavailable" && pick_sib.model == ""
+
+        // 3. spin-check excludes failing canonical pool (and blocked pools) from switch_account target (Finding 3).
+        let qb = std.bytes.Bytes.with_capacity(1024u64)
+        qb.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Run tests\"}}\n")
+        for idx in 1u64..4u64 {
+            qb.push_str("{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit_error 429\",\"message\":{\"id\":\"q3_${idx}\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":200,\"output_tokens\":20},\"content\":[]}}\n")
+        }
+        write_fixture("/qa_recheck3/logs/s.jsonl", bytes_to_str(qb))?
+
+        // 3a. Single-account snapshot containing only failing pool 'p' (90% headroom): must NOT recommend 'p'.
+        let u_only_p = r#"{"schema":1,"accounts":[{"id":"p","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":10}]}]}"#
+        write_fixture("/qa_recheck3/u_only_p.json", u_only_p)?
+        std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "/qa_recheck3/u_only_p.json")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--instance", "p:claude:/qa_recheck3/logs", "--json"]) == 0u8
+        let spin_only_p = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert spin_only_p.alerts.len() == 1u64
+        assert spin_only_p.alerts[0u64].spin_mode == "quota_backoff"
+        assert spin_only_p.alerts[0u64].recommended_action == "switch_account"
+        assert !spin_only_p.alerts[0u64].recovery_detail.contains("-> p")
+        assert !spin_only_p.alerts[0u64].recovery_detail.contains("90.0% headroom")
+
+        // MCP broute_spin_check parity for single-account self-exclusion.
+        let mcp_spin = McpConfig {
+            stats_path: "",
+            alerts_dir: "",
+            instances: [InstanceConfig { id: "p", provider: "claude", dir: "/qa_recheck3/logs", enabled: true }],
+            policy_path: "",
+        }
+        let req_f3a = r#"{"jsonrpc":"2.0","id":104,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{"hours":24}}}"#
+        let .Some(resp_f3a) = handle_mcp_request(mcp_spin, .None, .None, req_f3a) else { assert false; return }
+        let cur_f3a = std.json.Cursor.new(resp_f3a)
+        let arr_f3a = cur_f3a.field("result")?.field("content")?
+        let .Some(el_f3a) = arr_f3a.next_elem()? else { assert false; return }
+        let mcp_spin_only_p = std.json.decode<SpinReport>(el_f3a.field("text")?.as_str()?)?
+        assert mcp_spin_only_p.alerts.len() == 1u64
+        assert !mcp_spin_only_p.alerts[0u64].recovery_detail.contains("-> p")
+        assert !mcp_spin_only_p.alerts[0u64].recovery_detail.contains("90.0% headroom")
+
+        // 3b. 2-account + blocked control: failing 'p' (90%) and exhausted 'r' (0%) are excluded; healthy 'q' (65%) wins!
+        let u_two = r#"{"schema":1,"accounts":[
+            {"id":"p","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":10}]},
+            {"id":"r","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":100}]},
+            {"id":"q","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":35}]}
+        ]}"#
+        write_fixture("/qa_recheck3/u_two.json", u_two)?
+        std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "/qa_recheck3/u_two.json")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--instance", "p:claude:/qa_recheck3/logs", "--json"]) == 0u8
+        let spin_two = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert spin_two.alerts.len() == 1u64
+        assert spin_two.alerts[0u64].recovery_detail == "switch_account -> q (65.0% headroom)"
+
+        // MCP broute_spin_check parity for 2-account healthy alternative.
+        let req_f3b = r#"{"jsonrpc":"2.0","id":105,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{"hours":24}}}"#
+        let .Some(resp_f3b) = handle_mcp_request(mcp_spin, .None, .None, req_f3b) else { assert false; return }
+        let cur_f3b = std.json.Cursor.new(resp_f3b)
+        let arr_f3b = cur_f3b.field("result")?.field("content")?
+        let .Some(el_f3b) = arr_f3b.next_elem()? else { assert false; return }
+        let mcp_spin_two = std.json.decode<SpinReport>(el_f3b.field("text")?.as_str()?)?
+        assert mcp_spin_two.alerts.len() == 1u64
+        assert mcp_spin_two.alerts[0u64].recovery_detail == "switch_account -> q (65.0% headroom)"
+
+        // 3c. Policy-aliased failing instance ('a' -> canonical pool 'p') also excludes 'p' and picks 'q'.
+        let pol_spin = r#"{"account_pools":{"a":"p"}}"#
+        write_fixture("/qa_recheck3/pol_spin.json", pol_spin)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--instance", "a:claude:/qa_recheck3/logs", "--policy", "/qa_recheck3/pol_spin.json", "--json"]) == 0u8
+        let spin_alias = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert spin_alias.alerts.len() == 1u64
+        assert spin_alias.alerts[0u64].recovery_detail == "switch_account -> q (65.0% headroom)"
     }
 }

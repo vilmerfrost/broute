@@ -578,5 +578,51 @@ EOF
 check_sql "json_array_length(readfile('qa_raw_quota_json'),'$.accounts')=2 AND (SELECT json_extract(value,'$.risk') FROM json_each(readfile('qa_raw_quota_json'),'$.accounts') WHERE json_extract(value,'$.shared_pool')='a')='green' AND (SELECT json_extract(value,'$.headroom_pct') FROM json_each(readfile('qa_raw_quota_json'),'$.accounts') WHERE json_extract(value,'$.shared_pool')='a')=70 AND (SELECT json_extract(value,'$.risk') FROM json_each(readfile('qa_raw_quota_json'),'$.accounts') WHERE json_extract(value,'$.shared_pool')='p')='red' AND (SELECT json_extract(value,'$.headroom_pct') FROM json_each(readfile('qa_raw_quota_json'),'$.accounts') WHERE json_extract(value,'$.shared_pool')='p')=10"
 checks=$((checks + 2))
 
+# QA-4a. Astra Re-Check #3 Finding 1: unified pool_map precedence over per-row policy fallback (CLI plan, CLI quota, MCP).
+printf '%s\n' '{"account_pools":{"launcher":"p","a":"q"}}' >qa4_pol.json
+printf '%s\n' '{"version":"0.8.0","window_hours":5,"weekly_days":7,"generated_at":"2026-01-01T00:00:00Z","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1,"entries":[{"instance_id":"a","model":"gpt-6.1-sol","quota_source":"snapshot","headroom_pct":10},{"instance_id":"a","provider_instance_id":"launcher","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":95}]}' >qa4_mixed.json
+"$bin" plan --tasks fix --quota-json qa4_mixed.json --policy qa4_pol.json --json >qa4_plan_json
+check_sql "json_array_length(readfile('qa4_plan_json'),'$.pools')=1 AND json_extract(readfile('qa4_plan_json'),'$.pools[0].shared_pool')='p' AND json_extract(readfile('qa4_plan_json'),'$.pools[0].risk')='red' AND json_extract(readfile('qa4_plan_json'),'$.pools[0].headroom_pct')=10 AND json_extract(readfile('qa4_plan_json'),'$.assignments[0].builder.shared_pool')='p' AND json_array_length(readfile('qa4_plan_json'),'$.warnings')=1 AND instr(json_extract(readfile('qa4_plan_json'),'$.warnings[0]'),'red-risk pool ''p''')>0"
+"$bin" quota --no-supersede --merge-quota qa4_mixed.json --policy qa4_pol.json --json >qa4_quota_json
+check_sql "json_array_length(readfile('qa4_quota_json'),'$.accounts')=1 AND json_extract(readfile('qa4_quota_json'),'$.accounts[0].shared_pool')='p' AND json_extract(readfile('qa4_quota_json'),'$.accounts[0].risk')='red' AND json_array_length(readfile('qa4_quota_json'),'$.accounts[0].models')=2"
+printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":401,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_plan\",\"arguments\":{\"tasks\":[\"fix\"],\"quota_json\":\"$root/qa4_mixed.json\"}}}" | "$bin" mcp --policy qa4_pol.json >qa4_mcp_plan_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa4_mcp_plan_raw'),'$.result.content[0].text');" >qa4_mcp_plan
+check_sql "json_array_length(readfile('qa4_mcp_plan'),'$.pools')=1 AND json_extract(readfile('qa4_mcp_plan'),'$.pools[0].shared_pool')='p' AND json_extract(readfile('qa4_mcp_plan'),'$.pools[0].risk')='red' AND json_extract(readfile('qa4_mcp_plan'),'$.pools[0].headroom_pct')=10 AND json_array_length(readfile('qa4_mcp_plan'),'$.warnings')=1"
+checks=$((checks + 3))
+
+# QA-4b. Astra Re-Check #3 Finding 2: pool-level rate_limited blocks ALL models on that pool (CLI pick, CLI plan, MCP).
+printf '%s\n' '{"entries":[{"instance_id":"a","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":70,"rate_limited":true}]}' >qa4_limited.json
+"$bin" pick --task fix --quota-json qa4_limited.json --json >qa4_pick_lim
+check_sql "json_extract(readfile('qa4_pick_lim'),'$.status')='unavailable' AND json_extract(readfile('qa4_pick_lim'),'$.model')='' AND json_extract(readfile('qa4_pick_lim'),'$.instance_id')=''"
+"$bin" plan --tasks fix --quota-json qa4_limited.json --compact >qa4_plan_lim
+case "$(cat qa4_plan_lim)" in *"gpt-6.2-sol"*) cat qa4_plan_lim >&2; exit 1 ;; *"(unassigned)"*) ;; *) cat qa4_plan_lim >&2; exit 1 ;; esac
+printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":402,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"fix\",\"quota_json\":\"$root/qa4_limited.json\"}}}" | "$bin" mcp >qa4_mcp_pick_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa4_mcp_pick_raw'),'$.result.content[0].text');" >qa4_mcp_pick
+check_sql "json_extract(readfile('qa4_mcp_pick'),'$.status')='unavailable' AND json_extract(readfile('qa4_mcp_pick'),'$.model')='' AND json_extract(readfile('qa4_mcp_pick'),'$.recommended_model')=''"
+printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":403,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_plan\",\"arguments\":{\"tasks\":[\"fix\"],\"quota_json\":\"$root/qa4_limited.json\"}}}" | "$bin" mcp >qa4_mcp_plan_lim_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa4_mcp_plan_lim_raw'),'$.result.content[0].text');" >qa4_mcp_plan_lim
+check_sql "json_extract(readfile('qa4_mcp_plan_lim'),'$.assignments[0].builder.model')='' AND json_extract(readfile('qa4_mcp_plan_lim'),'$.assignments[0].builder.status')='unassigned'"
+checks=$((checks + 4))
+
+# QA-4c. Astra Re-Check #3 Finding 3: spin-check excludes failing pool 'p' (single-account + 2-account healthy control, CLI + MCP).
+mkdir -p qa4_logs
+printf '{"type":"user","message":{"role":"user","content":"Run suite"}}\n' >qa4_logs/s.jsonl
+for idx in 1 2 3; do
+    printf '{"type":"assistant","isApiErrorMessage":true,"error":"rate_limit_error 429","message":{"id":"qa4_%s","model":"claude-opus-5-6","usage":{"input_tokens":200,"output_tokens":20},"content":[]}}\n' "$idx" >>qa4_logs/s.jsonl
+done
+printf '%s\n' '{"schema":1,"accounts":[{"id":"p","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":10}]}]}' >qa4_u_only_p.json
+BROUTE_USAGE_SNAPSHOT="$root/qa4_u_only_p.json" "$bin" spin-check --instance "p:claude:$root/qa4_logs" --json >qa4_spin_only_p
+check_sql "json_array_length(readfile('qa4_spin_only_p'),'$.alerts')=1 AND json_extract(readfile('qa4_spin_only_p'),'$.alerts[0].recommended_action')='switch_account' AND instr(json_extract(readfile('qa4_spin_only_p'),'$.alerts[0].recovery_detail'),'-> p')=0 AND instr(json_extract(readfile('qa4_spin_only_p'),'$.alerts[0].recovery_detail'),'90.0% headroom')=0"
+printf '%s\n' '{"jsonrpc":"2.0","id":404,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{"hours":24}}}' | BROUTE_USAGE_SNAPSHOT="$root/qa4_u_only_p.json" "$bin" mcp --instance "p:claude:$root/qa4_logs" >qa4_mcp_spin_p_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa4_mcp_spin_p_raw'),'$.result.content[0].text');" >qa4_mcp_spin_p
+check_sql "json_array_length(readfile('qa4_mcp_spin_p'),'$.alerts')=1 AND instr(json_extract(readfile('qa4_mcp_spin_p'),'$.alerts[0].recovery_detail'),'-> p')=0 AND instr(json_extract(readfile('qa4_mcp_spin_p'),'$.alerts[0].recovery_detail'),'90.0% headroom')=0"
+printf '%s\n' '{"schema":1,"accounts":[{"id":"p","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":10}]},{"id":"r","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":100}]},{"id":"q","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":35}]}]}' >qa4_u_two.json
+BROUTE_USAGE_SNAPSHOT="$root/qa4_u_two.json" "$bin" spin-check --instance "p:claude:$root/qa4_logs" --json >qa4_spin_two
+check_sql "json_array_length(readfile('qa4_spin_two'),'$.alerts')=1 AND json_extract(readfile('qa4_spin_two'),'$.alerts[0].recovery_detail')='switch_account -> q (65.0% headroom)'"
+printf '%s\n' '{"jsonrpc":"2.0","id":405,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{"hours":24}}}' | BROUTE_USAGE_SNAPSHOT="$root/qa4_u_two.json" "$bin" mcp --instance "p:claude:$root/qa4_logs" >qa4_mcp_spin_two_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa4_mcp_spin_two_raw'),'$.result.content[0].text');" >qa4_mcp_spin_two
+check_sql "json_array_length(readfile('qa4_mcp_spin_two'),'$.alerts')=1 AND json_extract(readfile('qa4_mcp_spin_two'),'$.alerts[0].recovery_detail')='switch_account -> q (65.0% headroom)'"
+checks=$((checks + 4))
+
 printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3 and QA Audit checks passed\n'
 printf 'PASS %s release checks\n' "$checks"

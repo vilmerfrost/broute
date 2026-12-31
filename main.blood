@@ -474,7 +474,7 @@ priv fn cmd_spin_check(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
     if has_qb {
         let q = cached_quota_for_policy(insts, default_quota_cache_path(), policy_opt)
         let u = load_usage_snapshot("", policy_opt)
-        enrich_spin_report_pools(mut rep, q, u)
+        enrich_spin_report_pools(mut rep, q, u, insts, policy_opt)
     }
     if as_json {
         let pretty: str = pretty_json(std.json.encode(rep))
@@ -1193,6 +1193,7 @@ priv fn cmd_mcp(args: Vec<str>, serve: McpConfig -> u8) -> u8 needs { std.sys.En
         stats_path: stats_path,
         alerts_dir: alerts_dir,
         instances: insts,
+        has_explicit_instances: has_explicit_sources,
         policy_path: policy_path,
     }
     serve(cfg)

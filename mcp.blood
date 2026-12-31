@@ -9,6 +9,7 @@ pub struct McpConfig {
     pub stats_path: str,
     pub alerts_dir: str,
     pub instances: Vec<InstanceConfig>,
+    pub has_explicit_instances: bool = true,
     pub policy_path: str,
 }
 
@@ -227,20 +228,25 @@ priv fn handle_tool_pick(
         return mcp_jsonrpc_err(id_raw, -32602i64, "broute_pick requires task, role, lang or cross_audit_of")
     }
 
+    let eff_insts: Vec<InstanceConfig> = if cfg.has_explicit_instances || quota_json_path == "" || tag != "" {
+        clone_instances(cfg.instances)
+    } else {
+        Vec.new<InstanceConfig>()
+    }
     let quota_opt: Option<QuotaSnapshot> = if quota_json_path.len() > 0u64 {
         try {
-            if cfg.instances.is_empty() && policy_opt.is_none() { .Some(load_quota_snapshot(quota_json_path)?) }
-            else { .Some(load_mapped_quota_for_instances(quota_json_path, policy_opt, cfg.instances)?) }
+            if eff_insts.is_empty() && policy_opt.is_none() { .Some(load_quota_snapshot(quota_json_path)?) }
+            else { .Some(load_mapped_quota_for_instances(quota_json_path, policy_opt, eff_insts)?) }
         } catch {
             std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } =>
                 return mcp_jsonrpc_err(id_raw, -32602i64, "Cannot load quota_json")
         }
     } else if live_quota {
-        .Some(quota_snapshot_from_report(mcp_scan(cfg.instances, 5u64, 7u64, policy_opt)))
+        .Some(quota_snapshot_from_report(mcp_scan(eff_insts, 5u64, 7u64, policy_opt)))
     } else {
-        cached_quota_for_policy(cfg.instances, default_quota_cache_path(), policy_opt)
+        cached_quota_for_policy(eff_insts, default_quota_cache_path(), policy_opt)
     }
-    share_pool_quota(mut quota_opt, cfg.instances, policy_opt)
+    share_pool_quota(mut quota_opt, eff_insts, policy_opt)
 
     let matrix = try {
         let m = read_matrix(cfg.matrix_path)?
@@ -258,7 +264,7 @@ priv fn handle_tool_pick(
         files,
         quota_opt,
         policy_opt,
-        clone_instances(cfg.instances),
+        eff_insts,
         tag, matrix, req,
     )
     if picked.quota_cache_age_s.is_none() && quota_json_path == "" {
@@ -419,18 +425,23 @@ priv fn handle_tool_plan(
         return mcp_jsonrpc_err(id_raw, -32602i64, "broute_plan requires non-empty tasks array")
     }
 
+    let eff_insts: Vec<InstanceConfig> = if cfg.has_explicit_instances || quota_json_path == "" || tag != "" {
+        clone_instances(cfg.instances)
+    } else {
+        Vec.new<InstanceConfig>()
+    }
     let quota_opt: Option<QuotaSnapshot> = if quota_json_path != "" {
         try {
-            if cfg.instances.is_empty() && policy_opt.is_none() { .Some(load_quota_snapshot(quota_json_path)?) }
-            else { .Some(load_mapped_quota_for_instances(quota_json_path, policy_opt, cfg.instances)?) }
+            if eff_insts.is_empty() && policy_opt.is_none() { .Some(load_quota_snapshot(quota_json_path)?) }
+            else { .Some(load_mapped_quota_for_instances(quota_json_path, policy_opt, eff_insts)?) }
         } catch {
             std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } =>
                 return mcp_jsonrpc_err(id_raw, -32602i64, "Cannot load quota_json")
         }
     } else {
-        plan_quota_snapshot(cfg.instances, policy_opt, default_quota_cache_path(), true, live_quota, local_hostname_label())
+        plan_quota_snapshot(eff_insts, policy_opt, default_quota_cache_path(), true, live_quota, local_hostname_label())
     }
-    share_pool_quota(mut quota_opt, cfg.instances, policy_opt)
+    share_pool_quota(mut quota_opt, eff_insts, policy_opt)
 
     let matrix = try {
         let m = read_matrix(cfg.matrix_path)?
@@ -443,7 +454,7 @@ priv fn handle_tool_plan(
     let usage = load_usage_snapshot("", policy_opt)
     let rep = run_wave_plan(
         tasks, with_qa, max_per_pool, role, lang, tag,
-        quota_opt, policy_opt, clone_instances(cfg.instances), matrix, usage,
+        quota_opt, policy_opt, eff_insts, matrix, usage,
     )
     info.code = 0
     mcp_tool_result(id_raw, std.json.encode(rep), false)
@@ -518,7 +529,7 @@ priv fn handle_tool_spin_check(
     let has_qb = for a in rep.alerts { if a.spin_mode == "quota_backoff" { break true } } else { false }
     if has_qb {
         let q = cached_quota_for_policy(cfg.instances, default_quota_cache_path(), policy_opt)
-        enrich_spin_report_pools(mut rep, q, load_usage_snapshot("", policy_opt))
+        enrich_spin_report_pools(mut rep, q, load_usage_snapshot("", policy_opt), cfg.instances, policy_opt)
     }
     info.code = 0
     mcp_tool_result(id_raw, std.json.encode(rep), false)

@@ -141,41 +141,131 @@ priv fn append_session_alerts(
     }
 }
 
-// Upgrade quota_backoff alerts with the healthiest known sibling pool from local quota/usage cache.
-pub fn enrich_spin_report_pools(mut rep: SpinReport, quota: Option<QuotaSnapshot>, usage: UsageSnapshot) {
-    let best_pool = ""
-    let best_pct = -1.0
+priv fn alert_canonical_pool(
+    a: SpinAlert,
+    instances: Vec<InstanceConfig>,
+    policy: Option<PolicyConfig>,
+    pool_map: PoolIdentityMap,
+) -> str {
+    if a.instance_id != "" {
+        if pool_map.by_instance.lookup(a.instance_id) is .Some(p) {
+            if p != "" { return p }
+        }
+        if pool_map.by_provider_instance.lookup(a.instance_id) is .Some(p) {
+            if p != "" { return p }
+        }
+        for inst in instances {
+            if inst.id == a.instance_id {
+                return resolve_instance_pool(inst, policy, pool_map)
+            }
+        }
+        let mapped = pool_override(policy, a.instance_id, a.instance_id)
+        if mapped != "" { return mapped }
+        return default_pool(a.instance_id, a.provider)
+    }
+    default_pool("", a.provider)
+}
+
+priv fn usage_account_canonical_pool(
+    a: UsageAccount,
+    policy: Option<PolicyConfig>,
+    pool_map: PoolIdentityMap,
+) -> str {
+    if a.id != "" {
+        if pool_map.by_instance.lookup(a.id) is .Some(p) {
+            if p != "" { return p }
+        }
+        if pool_map.by_provider_instance.lookup(a.id) is .Some(p) {
+            if p != "" { return p }
+        }
+        let mapped = pool_override(policy, a.id, a.id)
+        if mapped != "" { return mapped }
+    }
+    default_pool(a.id, a.provider)
+}
+
+// Upgrade quota_backoff alerts with the healthiest known sibling pool from local quota/usage cache,
+// always excluding the failing alert's own canonical pool and any rate-limited/blocked pools.
+pub fn enrich_spin_report_pools(
+    mut rep: SpinReport,
+    quota: Option<QuotaSnapshot>,
+    usage: UsageSnapshot,
+    instances: Vec<InstanceConfig>,
+    policy: Option<PolicyConfig>,
+) {
+    let pool_map = build_pool_identity_map(instances, quota, policy)
+    let blocked_pools = Set.new<str>()
+    let pool_headroom = Map.new<str, f64>()
+
+    for a in rep.alerts {
+        if a.spin_mode == "quota_backoff" {
+            let fp = alert_canonical_pool(a, instances, policy, pool_map)
+            if fp != "" { blocked_pools.insert(fp) }
+        }
+    }
+
     if quota is .Some(snap) {
-        let pool_map = build_pool_identity_map(Vec.new<InstanceConfig>(), .Some(snap.clone()), .None)
         for e in snap.entries {
-            if e.cooldown_active || e.rate_limited { continue }
+            let pool = effective_entry_pool(e, policy, pool_map)
+            if pool == "" { continue }
             let st = quota_status(e.quota_source, e.headroom_pct, e.cooldown_active)
-            if st == "ok" && e.headroom_pct > best_pct {
-                best_pct = e.headroom_pct
-                best_pool = effective_entry_pool(e, .None, pool_map)
+            if e.cooldown_active || e.rate_limited || st == "blocked" {
+                blocked_pools.insert(pool)
+            } else if st == "ok" && e.headroom_pct > 0.0 {
+                if pool_headroom.lookup(pool) is .Some(cur) {
+                    if e.headroom_pct < cur { pool_headroom.insert(pool, e.headroom_pct) }
+                } else {
+                    pool_headroom.insert(pool, e.headroom_pct)
+                }
             }
         }
     }
-    if best_pool == "" && usage.schema == 1u64 {
+
+    if usage.schema == 1u64 {
+        let usage_headroom = Map.new<str, f64>()
         for a in usage.accounts {
-            if a.status != "ok" || a.windows.is_empty() { continue }
-            let max_used = 0.0
+            let pool = usage_account_canonical_pool(a, policy, pool_map)
+            if pool == "" { continue }
+            if a.status != "ok" {
+                blocked_pools.insert(pool)
+                continue
+            }
+            if a.windows.is_empty() { continue }
+            let max_used = -1.0
             for w in a.windows {
                 if w.used_percent is .Some(u) && u > max_used { max_used = u }
             }
-            let h = 100.0 - max_used
-            if h > best_pct {
-                best_pct = h
-                best_pool = a.id.clone()
+            if max_used < 0.0 { continue }
+            let h = std.num.clamp(100.0 - max_used, 0.0, 100.0)
+            if h <= 0.0 {
+                blocked_pools.insert(pool)
+            } else if usage_headroom.lookup(pool) is .Some(cur) {
+                if h < cur { usage_headroom.insert(pool, h) }
+            } else {
+                usage_headroom.insert(pool, h)
             }
         }
-    }
-    if best_pool != "" {
-        let pool_desc = "${best_pool} (${fmt_fixed1(best_pct)}% headroom)"
-        for i in 0u64..rep.alerts.len() {
-            if rep.alerts[i].spin_mode == "quota_backoff" {
-                rep.alerts[i].recovery_detail = "switch_account -> ${pool_desc}"
+        usage_headroom.for_each(|pool: str, h: f64| {
+            if !blocked_pools.contains(pool) {
+                pool_headroom.insert(pool.clone(), h)
             }
+        })
+    }
+
+    for i in 0u64..rep.alerts.len() {
+        if rep.alerts[i].spin_mode != "quota_backoff" { continue }
+        let failing_pool = alert_canonical_pool(rep.alerts[i], instances, policy, pool_map)
+        let best_pool = ""
+        let best_pct = -1.0
+        pool_headroom.for_each(|pool: str, h: f64| {
+            if pool == "" || pool == failing_pool || blocked_pools.contains(pool) || h <= 0.0 { return }
+            if h > best_pct || (h == best_pct && (best_pool == "" || std.bytes.cmp(pool, best_pool) is .Less)) {
+                best_pct = h
+                best_pool = pool.clone()
+            }
+        })
+        if best_pool != "" {
+            rep.alerts[i].recovery_detail = "switch_account -> ${best_pool} (${fmt_fixed1(best_pct)}% headroom)"
         }
     }
 }
