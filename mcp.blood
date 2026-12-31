@@ -227,6 +227,9 @@ priv fn handle_tool_pick(
     if task == "" && req.role == "" && req.language == "" && req.cross_audit_of == "" {
         return mcp_jsonrpc_err(id_raw, -32602i64, "broute_pick requires task, role, lang or cross_audit_of")
     }
+    if live_quota && quota_json_path.len() > 0u64 {
+        return mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: conflicting live_quota and quota_json (choose one)")
+    }
 
     let eff_insts: Vec<InstanceConfig> = if cfg.has_explicit_instances || quota_json_path == "" || tag != "" {
         clone_instances(cfg.instances)
@@ -257,6 +260,7 @@ priv fn handle_tool_pick(
             return mcp_jsonrpc_err(id_raw, -32602i64, "Cannot load skill matrix")
     }
     req.usage = load_usage_snapshot("", policy_opt)
+    if req.session != "" { req.session = expand_tilde(req.session) }
     if !load_active_streak(mut req) { return mcp_jsonrpc_err(id_raw, -32602i64, "Cannot read session") }
     let picked = route_fleet(
         report_opt,
@@ -423,6 +427,9 @@ priv fn handle_tool_plan(
 
     if tasks.is_empty() {
         return mcp_jsonrpc_err(id_raw, -32602i64, "broute_plan requires non-empty tasks array")
+    }
+    if live_quota && quota_json_path.len() > 0u64 {
+        return mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: conflicting live_quota and quota_json (choose one)")
     }
 
     let eff_insts: Vec<InstanceConfig> = if cfg.has_explicit_instances || quota_json_path == "" || tag != "" {

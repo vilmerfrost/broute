@@ -102,6 +102,55 @@ pub fn load_usage_snapshot(flag: str, policy: Option<PolicyConfig>) -> UsageSnap
     } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => UsageSnapshot {} }
 }
 
+// Strict loader for explicit --usage-snapshot flags: fails with an error message
+// when the supplied file cannot be read, is malformed JSON, or lacks schema 1.
+pub fn load_usage_snapshot_strict(flag: str, policy: Option<PolicyConfig>) -> Result<UsageSnapshot, str>
+    needs { std.sys.Env, std.sys.Fs } {
+    if flag.trim() == "" {
+        return .Ok(load_usage_snapshot("", policy))
+    }
+    let path = expand_tilde(flag)
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            return .Err("failed to read --usage-snapshot from ${flag}")
+        }
+    }
+    let trimmed = text.trim()
+    try {
+        let chk = std.json.Cursor.new(trimmed)
+        if !(chk.kind()? is .Object) {
+            return .Err("invalid --usage-snapshot '${flag}': expected JSON object")
+        }
+        if chk.raw()?.len() != trimmed.len() {
+            return .Err("malformed JSON in --usage-snapshot '${flag}'")
+        }
+        let root = std.json.Cursor.new(trimmed)
+        if root.field("schema")?.as_u64()? != 1u64 {
+            return .Err("unsupported --usage-snapshot '${flag}': expected schema 1")
+        }
+        let data = UsageSnapshot { schema: 1u64 }
+        if root.opt_field("collected_at")? is .Some(t) && t.kind()? is .Str {
+            data.collected_at = .Some(t.as_str()?)
+        }
+        collect_model_lists(root, mut data.available_models)?
+        if root.opt_field("accounts")? is .Some(accounts) {
+            if !(accounts.kind()? is .Array) {
+                return .Err("invalid --usage-snapshot '${flag}': accounts must be an array")
+            }
+            let accs = accounts
+            while accs.next_elem()? is .Some(item) {
+                let a = try { snapshot_account(item)? } catch { std.json.Bad { .. } => continue }
+                data.accounts.push(move a)
+            }
+        }
+        .Ok(data)
+    } catch {
+        std.json.Bad { .. } => .Err("malformed JSON in --usage-snapshot '${flag}'")
+    }
+}
+
 pub fn default_pool(id: str, provider: str) -> str {
     let kind = parse_provider(provider)
     if kind is Provider.Unknown { kind = parse_provider(id) }

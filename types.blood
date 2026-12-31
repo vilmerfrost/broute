@@ -435,6 +435,8 @@ pub struct SessionSummary {
     pub spins: Vec<SpinHit>,
     pub has_unresolved_final_error: bool,
     pub bytes_scanned: u64,
+    pub valid_lines: u64 = 0u64,
+    pub malformed_lines: u64 = 0u64,
 }
 
 pub struct FileEntry {

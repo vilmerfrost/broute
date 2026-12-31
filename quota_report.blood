@@ -595,9 +595,14 @@ pub fn pool_label(e: QuotaEntry) -> str {
     default_pool(id, e.provider)
 }
 
+pub fn quota_source_has_headroom(source: str) -> bool {
+    source != "unknown" && source != "default" && source != "estimate"
+}
+
 pub fn quota_status(source: str, pct: f64, cooldown: bool) -> str {
-    if source == "unknown" || source == "default" || source == "estimate" { return "unknown" }
-    if cooldown || pct <= 0.0 { "blocked" } else { "ok" }
+    if cooldown { return "blocked" }
+    if !quota_source_has_headroom(source) { return "unknown" }
+    if pct <= 0.0 { "blocked" } else { "ok" }
 }
 
 pub fn round1(v: f64) -> f64 {
@@ -681,13 +686,15 @@ pub fn grouped_quota_for_instances(
         let eff_rate_limited = !expired && e.rate_limited
         let eff_source = if expired && (e.quota_source == "snapshot" || e.quota_source == "provider" || e.quota_source == "supplied") {
             "unknown"
+        } else if !quota_source_has_headroom(e.quota_source) {
+            "unknown"
         } else {
             e.quota_source.clone()
         }
         let eff_429 = if expired { 0u64 } else { e.recent_429 }
         let eff_resets_in: Option<i64> = if expired { .None } else { e.resets_in_min }
         let status = quota_status(eff_source, e.headroom_pct, eff_cooldown || eff_rate_limited)
-        let pct: Option<f64> = if status == "unknown" { .None } else { .Some(e.headroom_pct) }
+        let pct: Option<f64> = if !quota_source_has_headroom(eff_source) { .None } else { .Some(e.headroom_pct) }
         let idx = by_pool.lookup(pool) ?? rep.accounts.len()
         let eff_cap = if e.cap_5h > 0.0 { e.cap_5h } else { model_soft_caps(e.model).0 }
         if idx == rep.accounts.len() {
@@ -955,8 +962,25 @@ pub fn apply_report_usage_for_instances(
         policy,
     )
 
-    // Ensure configured instances with 0 local transcripts but active usage readings
-    // still appear in `broute quota` with their provider-qualified canonical pool.
+    let existing_by_inst = Map.new<str, Vec<str>>()
+    let active_rl_pools = Set.new<str>()
+    for row in report.entries {
+        let rprov = normalize_provider_str(row.provider, row.model)
+        if row.instance_id != "" {
+            let ikey = "${rprov}:${row.instance_id}"
+            let list = existing_by_inst.lookup(ikey) ?? Vec.new<str>()
+            list.push(row.model.clone())
+            existing_by_inst.insert(move ikey, move list)
+        }
+        if !quota_entry_expired(row, now_ns) && (row.rate_limited || (row.cooldown_active && row.quota_source != "snapshot" && row.quota_source != "provider")) {
+            let rpool = effective_entry_pool(row, policy, pool_map)
+            if rpool != "" { let _ = active_rl_pools.insert(rpool) }
+        }
+    }
+
+    // Ensure configured instances with 0 local transcripts still appear in `broute quota`,
+    // and ALWAYS synthesize missing `kind == "model"` snapshot rows even when another model
+    // on the same instance already had local transcript activity.
     if usage.schema == 1u64 && !instances.is_empty() {
         let synth_seen = Set.new<str>()
         for inst in instances {
@@ -964,11 +988,13 @@ pub fn apply_report_usage_for_instances(
             let prov = normalize_provider_str(inst.provider, "")
             if prov == "" { continue }
             let ikey = "${prov}:${inst.id}"
-            if had_activity.contains(ikey) || !synth_seen.insert(ikey) { continue }
+            if !synth_seen.insert(ikey.clone()) { continue }
             let key = if inst.provider_instance_id != "" { inst.provider_instance_id.clone() } else { inst.id.clone() }
             let mapped = explicit_instance_pool(inst, policy, pool_map)
             let .Some(uidx) = usage_index(usage, key, prov, mapped) else { continue }
             let ua = usage.accounts[uidx]
+            let existing = existing_by_inst.lookup(ikey) ?? Vec.new<str>()
+            let has_rows = !existing.is_empty() || had_activity.contains(ikey)
             let has_account_window = false
             let synth_models = Vec.new<str>()
             if ua.status == "ok" {
@@ -981,13 +1007,24 @@ pub fn apply_report_usage_for_instances(
                             let resolved_m = resolve_model(idx, wm)
                             let candidate_m = if resolved_m != "" { resolved_m } else { wm.clone() }
                             if candidate_m != "" && !is_model_superseded(idx, candidate_m) && !synth_models.contains(candidate_m) {
-                                synth_models.push(candidate_m)
+                                let cand_base = base_model_name(candidate_m)
+                                let is_ver = parse_model_family_version(candidate_m).valid
+                                // When an instance already has local activity, synthesize only
+                                // concrete versioned model rows (never bare tier labels like "SONNET").
+                                if has_rows && !is_ver { continue }
+                                let already_covered = for em in existing {
+                                    if base_model_name(em) == cand_base { break true }
+                                    if !is_ver && window_applies(wm, em) { break true }
+                                } else { false }
+                                if !already_covered {
+                                    synth_models.push(candidate_m)
+                                }
                             }
                         }
                     }
                 }
             }
-            if has_account_window || (ua.status != "ok" && synth_models.is_empty()) {
+            if !has_rows && (has_account_window || (ua.status != "ok" && synth_models.is_empty())) {
                 let def_m = default_provider_quota_model(prov, idx)
                 if def_m != "" && !is_model_superseded(idx, def_m) && !synth_models.contains(def_m) {
                     synth_models.push(def_m)
@@ -995,6 +1032,7 @@ pub fn apply_report_usage_for_instances(
             }
             if synth_models.is_empty() { continue }
             let pool = resolve_instance_pool(inst, policy, pool_map)
+            let pool_rl = pool != "" && active_rl_pools.contains(pool)
             let hosts_vec: Vec<str> = if report.host != "" { [report.host.clone()] } else { Vec.new<str>() }
             for m in synth_models {
                 report.entries.push(QuotaEntry {
@@ -1009,6 +1047,8 @@ pub fn apply_report_usage_for_instances(
                     quota_source: "unknown",
                     headroom_pct: 100.0,
                     account_headroom_pct: 100.0,
+                    rate_limited: pool_rl,
+                    cooldown_active: pool_rl,
                 })
             }
         }

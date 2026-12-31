@@ -939,5 +939,83 @@ sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa8_f4_mcp_raw')
 check_sql "json_array_length(readfile('qa8_f4_mcp'),'$.alerts')=1 AND json_extract(readfile('qa8_f4_mcp'),'$.alerts[0].recovery_detail')='switch_account -> r (54.0% headroom)'"
 checks=$((checks + 2))
 
+# QA-9. Cold Astra 6.3 Stress Test #3: all 5 routing/spin fixes + all 6 CLI exit-code/validation alignments.
+now_qa9=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+# QA-9a. Fix 1: shared launcher per-model exhaustion (account_pool, shared_with, policy account_pools) in pick/plan/MCP.
+printf '%s\n' '{"entries":[{"instance_id":"a","account_pool":"p","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":0,"cooldown_active":false,"resets_at":"2099-01-01T00:00:00Z"},{"instance_id":"b","account_pool":"p","provider":"codex","model":"gpt-6.2-sol","quota_source":"snapshot","headroom_pct":95,"resets_at":"2099-01-01T00:00:00Z"}]}' >qa9_p.json
+"$bin" pick --task fix --quota-json qa9_p.json --json >qa9_f1_pick
+check_sql "json_extract(readfile('qa9_f1_pick'),'$.status')='ok' AND json_extract(readfile('qa9_f1_pick'),'$.model')='gpt-6.2-sol' AND json_extract(readfile('qa9_f1_pick'),'$.shared_pool')='p' AND json_extract(readfile('qa9_f1_pick'),'$.quota_headroom_pct')=95"
+"$bin" plan --tasks fix --quota-json qa9_p.json --json >qa9_f1_plan
+check_sql "json_extract(readfile('qa9_f1_plan'),'$.assignments[0].builder.model')='gpt-6.2-sol' AND json_extract(readfile('qa9_f1_plan'),'$.assignments[0].builder.headroom_pct')=95"
+printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":901,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":\"fix\",\"quota_json\":\"$root/qa9_p.json\"}}}" | "$bin" mcp >qa9_f1_mcp_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa9_f1_mcp_raw'),'$.result.content[0].text');" >qa9_f1_mcp
+check_sql "json_extract(readfile('qa9_f1_mcp'),'$.status')='ok' AND json_extract(readfile('qa9_f1_mcp'),'$.model')='gpt-6.2-sol' AND json_extract(readfile('qa9_f1_mcp'),'$.quota_headroom_pct')=95"
+printf '%s\n' '{"entries":[{"instance_id":"a","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":0,"cooldown_active":false,"resets_at":"2099-01-01T00:00:00Z"},{"instance_id":"b","provider":"codex","model":"gpt-6.2-sol","quota_source":"snapshot","headroom_pct":95,"resets_at":"2099-01-01T00:00:00Z"}]}' >qa9_p_bare.json
+printf '%s\n' "{\"instances\":[{\"id\":\"a\",\"provider\":\"codex\",\"dir\":\"$root/qa9_a_dir\"},{\"id\":\"b\",\"provider\":\"codex\",\"dir\":\"\",\"shared_with\":\"a\"}]}" >qa9_sw_insts.json
+printf '%s\n' '{"account_pools":{"a":"p","b":"p"}}' >qa9_pol_pool.json
+"$bin" pick --task fix --instances qa9_sw_insts.json --quota-json qa9_p_bare.json --json >qa9_f1_sw
+check_sql "json_extract(readfile('qa9_f1_sw'),'$.status')='ok' AND json_extract(readfile('qa9_f1_sw'),'$.model')='gpt-6.2-sol' AND json_extract(readfile('qa9_f1_sw'),'$.quota_headroom_pct')=95"
+"$bin" pick --task fix --policy qa9_pol_pool.json --quota-json qa9_p_bare.json --json >qa9_f1_pol
+check_sql "json_extract(readfile('qa9_f1_pol'),'$.status')='ok' AND json_extract(readfile('qa9_f1_pol'),'$.model')='gpt-6.2-sol' AND json_extract(readfile('qa9_f1_pol'),'$.quota_headroom_pct')=95"
+checks=$((checks + 5))
+
+# QA-9b. Fix 2: quota export preserves exhausted Astra model window when transcript only has Sol, and replay picks Sol at 95%.
+mkdir -p qa9_f2/a
+printf '{"timestamp":"%s","type":"token_usage_record","payload":{"model":"gpt-6.2-sol","usage":{"input_tokens":400}}}\n' "$now_qa9" >qa9_f2/a/s.jsonl
+printf '%s\n' '{"schema":1,"collected_at":"2026-12-31T00:00:00Z","accounts":[{"id":"a","provider":"codex","status":"ok","windows":[{"kind":"model","model":"gpt-6.3-astra","used_percent":100,"resets_at":"2099-01-01T00:00:00Z"},{"kind":"model","model":"gpt-6.2-sol","used_percent":5,"resets_at":"2099-01-01T00:00:00Z"}]}]}' >qa9_f2_m.json
+"$bin" quota --no-cache --instance "a:codex:$root/qa9_f2/a" --usage-snapshot qa9_f2_m.json --json >qa9_f2_exp.json
+check_sql "json_array_length(readfile('qa9_f2_exp.json'),'$.accounts')=1 AND json_array_length(readfile('qa9_f2_exp.json'),'$.accounts[0].models')=2 AND (SELECT json_extract(value,'$.headroom_pct') FROM json_each(readfile('qa9_f2_exp.json'),'$.accounts[0].models') WHERE json_extract(value,'$.model')='gpt-6.3-astra')=0 AND (SELECT json_extract(value,'$.headroom_pct') FROM json_each(readfile('qa9_f2_exp.json'),'$.accounts[0].models') WHERE json_extract(value,'$.model')='gpt-6.2-sol')=95"
+"$bin" pick --task fix --quota-json qa9_f2_exp.json --json >qa9_f2_replay_pick
+check_sql "json_extract(readfile('qa9_f2_replay_pick'),'$.status')='ok' AND json_extract(readfile('qa9_f2_replay_pick'),'$.model')='gpt-6.2-sol' AND json_extract(readfile('qa9_f2_replay_pick'),'$.quota_headroom_pct')=95"
+checks=$((checks + 2))
+
+# QA-9c. Fix 3: model-less 429 updates total_recent_429 and blocks q in quota, pick --live-quota, and plan --live-quota.
+mkdir -p qa9_f3/q qa9_f3/r
+printf '{"timestamp":"%s","type":"system","subtype":"api_error","error":"429 rate_limit_error"}\n' "$now_qa9" >qa9_f3/q/x.jsonl
+printf '{"timestamp":"%s","type":"assistant","message":{"id":"qa9r1","model":"claude-opus-5-6","usage":{"input_tokens":100,"output_tokens":20},"content":[]}}\n' "$now_qa9" >qa9_f3/r/y.jsonl
+printf '%s\n' '{"schema":1,"collected_at":"2026-12-31T00:00:00Z","accounts":[{"id":"q","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":8,"resets_at":"2099-01-01T00:00:00Z"}]},{"id":"r","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":46,"resets_at":"2099-01-01T00:00:00Z"}]}]}' >qa9_f3_u.json
+"$bin" quota --no-cache --instance "q:claude:$root/qa9_f3/q" --instance "r:claude:$root/qa9_f3/r" --usage-snapshot qa9_f3_u.json --json >qa9_f3_q
+check_sql "json_extract(readfile('qa9_f3_q'),'$.total_recent_429')=1 AND (SELECT json_extract(value,'$.status') FROM json_each(readfile('qa9_f3_q'),'$.accounts') WHERE json_extract(value,'$.shared_pool')='q')='blocked'"
+"$bin" pick --task 'build multi-file auth architecture' --live-quota --instance "q:claude:$root/qa9_f3/q" --instance "r:claude:$root/qa9_f3/r" --usage-snapshot qa9_f3_u.json --json >qa9_f3_pick
+check_sql "json_extract(readfile('qa9_f3_pick'),'$.status')='ok' AND json_extract(readfile('qa9_f3_pick'),'$.instance_id')='r' AND json_extract(readfile('qa9_f3_pick'),'$.quota_headroom_pct')=54"
+"$bin" plan --tasks 'build multi-file auth architecture' --live-quota --instance "q:claude:$root/qa9_f3/q" --instance "r:claude:$root/qa9_f3/r" --usage-snapshot qa9_f3_u.json --json >qa9_f3_plan
+check_sql "json_extract(readfile('qa9_f3_plan'),'$.assignments[0].builder.instance_id')='r' AND json_extract(readfile('qa9_f3_plan'),'$.assignments[0].builder.headroom_pct')=54"
+checks=$((checks + 3))
+
+# QA-9d. Fix 4 & Fix 5: disabled launcher excluded from spin-check (CLI+MCP), and 2x vs 3x 429 counted exactly once per event.
+mkdir -p qa9_f45/p qa9_f45/q qa9_f45/r
+printf '{"timestamp":"%s","type":"system","subtype":"api_error","error":"429 rate_limit_error"}\n' "$now_qa9" >qa9_f45/two.jsonl
+printf '{"timestamp":"%s","type":"system","subtype":"api_error","error":"429 rate_limit_error"}\n' "$now_qa9" >>qa9_f45/two.jsonl
+cp qa9_f45/two.jsonl qa9_f45/p/s.jsonl
+printf '{"timestamp":"%s","type":"system","subtype":"api_error","error":"429 rate_limit_error"}\n' "$now_qa9" >>qa9_f45/p/s.jsonl
+printf '%s\n' "{\"instances\":[{\"id\":\"p\",\"provider\":\"claude\",\"dir\":\"$root/qa9_f45/p\",\"enabled\":true},{\"id\":\"q\",\"provider\":\"claude\",\"dir\":\"$root/qa9_f45/q\",\"enabled\":false},{\"id\":\"r\",\"provider\":\"claude\",\"dir\":\"$root/qa9_f45/r\",\"enabled\":true}]}" >qa9_f45_i.json
+printf '%s\n' '{"schema":1,"accounts":[{"id":"p","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":1}]},{"id":"q","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":8}]},{"id":"ghost","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":2}]},{"id":"r","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":46}]}]}' >qa9_f45_u.json
+"$bin" spin-check --session qa9_f45/two.jsonl --json >qa9_f5_two
+check_sql "json_array_length(readfile('qa9_f5_two'),'$.alerts')=0"
+BROUTE_USAGE_SNAPSHOT="$root/qa9_f45_u.json" "$bin" spin-check --instances qa9_f45_i.json --session qa9_f45/p/s.jsonl --json >qa9_f4_cli
+check_sql "json_array_length(readfile('qa9_f4_cli'),'$.alerts')=1 AND json_extract(readfile('qa9_f4_cli'),'$.alerts[0].metric')=3 AND json_extract(readfile('qa9_f4_cli'),'$.alerts[0].signature')='quota:3x_429' AND json_extract(readfile('qa9_f4_cli'),'$.alerts[0].recovery_detail')='switch_account -> r (54.0% headroom)'"
+printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":904,\"method\":\"tools/call\",\"params\":{\"name\":\"broute_spin_check\",\"arguments\":{\"session\":\"$root/qa9_f45/p/s.jsonl\"}}}" | BROUTE_USAGE_SNAPSHOT="$root/qa9_f45_u.json" "$bin" mcp --instances qa9_f45_i.json >qa9_f4_mcp_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('qa9_f4_mcp_raw'),'$.result.content[0].text');" >qa9_f4_mcp
+check_sql "json_array_length(readfile('qa9_f4_mcp'),'$.alerts')=1 AND json_extract(readfile('qa9_f4_mcp'),'$.alerts[0].metric')=3 AND json_extract(readfile('qa9_f4_mcp'),'$.alerts[0].recovery_detail')='switch_account -> r (54.0% headroom)'"
+checks=$((checks + 3))
+
+# QA-9e. Fix 6: all 6 CLI exit-code/validation alignments.
+printf '%s\n' '{not valid json' >qa9_bad.json
+assert_exit() {
+    want="$1"; shift
+    got=0; "$@" >qa9_cmd_out 2>qa9_cmd_err || got=$?
+    [ "$got" -eq "$want" ] || { printf 'FAIL: expected exit %s, got %s for: %s\n' "$want" "$got" "$*" >&2; cat qa9_cmd_err >&2; exit 1; }
+}
+assert_exit 1 "$bin" plan --file qa9_bad.json --json
+assert_exit 1 "$bin" pick --task fix --session qa9_bad.json --json
+assert_exit 2 "$bin" quota --instance z --json
+assert_exit 2 "$bin" pick --task fix --live-quota --quota-json qa9_p.json --json
+assert_exit 2 "$bin" plan --tasks fix --live-quota --quota-json qa9_p.json --json
+assert_exit 1 "$bin" pick --task fix --usage-snapshot qa9_bad.json --json
+assert_exit 1 "$bin" plan --tasks fix --usage-snapshot qa9_bad.json --json
+assert_exit 1 "$bin" quota --no-cache --usage-snapshot qa9_bad.json --json
+checks=$((checks + 8))
+
 printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3 and QA Audit checks passed\n'
 printf 'PASS %s release checks\n' "$checks"

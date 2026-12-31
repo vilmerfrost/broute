@@ -592,7 +592,7 @@ test "audit_4_5_6_7_redaction_plan_json_mcp_errors_explain_quota_matrix" {
         assert err1.contains("[HOME]/missing.json") && !err1.contains(fake_home)
 
         std.sys.Stdio.Capture.clear_stderr()
-        assert dispatch_cli(["doctor", "--instance", "bad:${fake_home}"]) == 1u8
+        assert dispatch_cli(["doctor", "--instance", "bad:${fake_home}"]) == 2u8
         let err2 = std.sys.Stdio.Capture.stderr_text()?
         assert err2.contains("bad:[HOME]") && !err2.contains(fake_home)
 
@@ -606,7 +606,7 @@ test "audit_4_5_6_7_redaction_plan_json_mcp_errors_explain_quota_matrix" {
             assert dispatch_cli(["plan", "--stdin", "--json"]) == 2u8
         }
         write_fixture("/bad_tasks.json", "not json")?
-        assert dispatch_cli(["plan", "--file", "/bad_tasks.json", "--json"]) == 2u8
+        assert dispatch_cli(["plan", "--file", "/bad_tasks.json", "--json"]) == 1u8
 
         // Item 6: MCP preserves JSON-RPC id & returns -32602 on invalid broute_plan params.
         let cfg = McpConfig {
@@ -3421,5 +3421,225 @@ test "astra_qa63_schema4_upgrade_and_missing_last_any_429_rescan" {
         }
         assert saw_q_429
         std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "")
+    }
+}
+
+test "stress3_fix1_shared_launcher_per_model_exhaustion_and_fix2_export_replay" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/s3_f12_home")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/s3_f12_cache")
+        let now_ts = format_ns_rfc3339(std.time.wall_ns())
+
+        // Fix 1a: Explicit account_pool "p": a has Astra 0% (no cooldown), b has Sol 95%.
+        // pick, plan, and MCP must ALL select Sol at 95% (never unknown Astra on b!).
+        let p_json = r#"{"entries":[
+            {"instance_id":"a","account_pool":"p","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":0,"cooldown_active":false,"resets_at":"2099-01-01T00:00:00Z"},
+            {"instance_id":"b","account_pool":"p","provider":"codex","model":"gpt-6.2-sol","quota_source":"snapshot","headroom_pct":95,"resets_at":"2099-01-01T00:00:00Z"}
+        ]}"#
+        write_fixture("/s3/p.json", p_json)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "fix", "--quota-json", "/s3/p.json", "--json"]) == 0u8
+        let pk1 = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pk1.status == "ok" && pk1.model == "gpt-6.2-sol" && pk1.shared_pool == "p" && pk1.quota_headroom_pct == .Some(95.0)
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["plan", "--tasks", "fix", "--quota-json", "/s3/p.json", "--json"]) == 0u8
+        let pl1 = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pl1.assignments[0u64].builder.model == "gpt-6.2-sol" && pl1.assignments[0u64].builder.headroom_pct == .Some(95.0)
+
+        let mcp_empty = McpConfig { stats_path: "", alerts_dir: "", instances: Vec.new<InstanceConfig>(), has_explicit_instances: false, policy_path: "" }
+        let .Some(rm1) = handle_mcp_request(mcp_empty, .None, .None, r#"{"jsonrpc":"2.0","id":901,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix","quota_json":"/s3/p.json"}}}"#) else { assert false; return }
+        let mp1 = std.json.decode<McpPickPayload>(mcp_tool_text(rm1)?)?
+        assert mp1.status == "ok" && mp1.model == "gpt-6.2-sol" && mp1.quota_headroom_pct == .Some(95.0)
+
+        // Fix 1b & 1c: shared_with pooling and policy account_pools pooling also block exhausted Astra on sibling b.
+        let p_bare = r#"{"entries":[
+            {"instance_id":"a","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":0,"cooldown_active":false,"resets_at":"2099-01-01T00:00:00Z"},
+            {"instance_id":"b","provider":"codex","model":"gpt-6.2-sol","quota_source":"snapshot","headroom_pct":95,"resets_at":"2099-01-01T00:00:00Z"}
+        ]}"#
+        write_fixture("/s3/p_bare.json", p_bare)?
+        write_fixture("/s3/sw_insts.json", r#"{"instances":[{"id":"a","provider":"codex","dir":"/s3/a"},{"id":"b","provider":"codex","dir":"","shared_with":"a"}]}"#)?
+        write_fixture("/s3/pol_pool.json", r#"{"account_pools":{"a":"p","b":"p"}}"#)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "fix", "--instances", "/s3/sw_insts.json", "--quota-json", "/s3/p_bare.json", "--json"]) == 0u8
+        let pk_sw = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pk_sw.status == "ok" && pk_sw.model == "gpt-6.2-sol" && pk_sw.quota_headroom_pct == .Some(95.0)
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "fix", "--policy", "/s3/pol_pool.json", "--quota-json", "/s3/p_bare.json", "--json"]) == 0u8
+        let pk_pol = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pk_pol.status == "ok" && pk_pol.model == "gpt-6.2-sol" && pk_pol.quota_headroom_pct == .Some(95.0)
+
+        // Fix 2: Quota export synthesizes missing exhausted model window (Astra 100%) when transcript only has Sol.
+        write_fixture("/s3/a_logs/s.jsonl", "{\"timestamp\":\"${now_ts}\",\"type\":\"token_usage_record\",\"payload\":{\"model\":\"gpt-6.2-sol\",\"usage\":{\"input_tokens\":400}}}\n")?
+        let m_snap = r#"{"schema":1,"collected_at":"2026-12-31T00:00:00Z","accounts":[
+            {"id":"a","provider":"codex","status":"ok","windows":[
+                {"kind":"model","model":"gpt-6.3-astra","used_percent":100,"resets_at":"2099-01-01T00:00:00Z"},
+                {"kind":"model","model":"gpt-6.2-sol","used_percent":5,"resets_at":"2099-01-01T00:00:00Z"}
+            ]}
+        ]}"#
+        write_fixture("/s3/m.json", m_snap)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["quota", "--no-cache", "--instance", "a:codex:/s3/a_logs", "--usage-snapshot", "/s3/m.json", "--json"]) == 0u8
+        let exp_raw = std.sys.Stdio.Capture.stdout_text()?
+        let exp_rep = std.json.decode<QuotaReport>(exp_raw)?
+        assert exp_rep.accounts.len() == 1u64 && exp_rep.accounts[0u64].models.len() == 2u64
+        let saw_astra_0 = false
+        let saw_sol_95 = false
+        for m in exp_rep.accounts[0u64].models {
+            if m.model == "gpt-6.3-astra" {
+                assert m.headroom_pct == .Some(0.0) && m.status == "blocked" && !m.cooldown_active
+                saw_astra_0 = true
+            } else if m.model == "gpt-6.2-sol" {
+                assert m.headroom_pct == .Some(95.0) && m.status == "ok" && !m.cooldown_active
+                saw_sol_95 = true
+            }
+        }
+        assert saw_astra_0 && saw_sol_95
+
+        // Replaying exported quota JSON WITHOUT --usage-snapshot MUST select Sol at 95%, never exhausted Astra!
+        write_fixture("/s3/exported.json", exp_raw)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "fix", "--quota-json", "/s3/exported.json", "--json"]) == 0u8
+        let pk_rep = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pk_rep.status == "ok" && pk_rep.model == "gpt-6.2-sol" && pk_rep.quota_headroom_pct == .Some(95.0)
+
+        let .Some(rm2) = handle_mcp_request(mcp_empty, .None, .None, r#"{"jsonrpc":"2.0","id":902,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix","quota_json":"/s3/exported.json"}}}"#) else { assert false; return }
+        let mp2 = std.json.decode<McpPickPayload>(mcp_tool_text(rm2)?)?
+        assert mp2.status == "ok" && mp2.model == "gpt-6.2-sol" && mp2.quota_headroom_pct == .Some(95.0)
+    }
+}
+
+test "stress3_fix3_modelless_429_fix4_disabled_spin_and_fix5_exact_429_count" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/s3_f345_home")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/s3_f345_cache")
+        let now_ts = format_ns_rfc3339(std.time.wall_ns())
+
+        // Fix 3: Model-less 429 line in q/x.jsonl updates total_recent_429 and blocks q across quota, pick, plan, and MCP.
+        write_fixture("/s3_m429/q/x.jsonl", "{\"timestamp\":\"${now_ts}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"429 rate_limit_error\"}\n")?
+        write_fixture("/s3_m429/r/y.jsonl", "{\"timestamp\":\"${now_ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"r1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":100,\"output_tokens\":20},\"content\":[]}}\n")?
+        let u_qr = r#"{"schema":1,"collected_at":"2026-12-31T00:00:00Z","accounts":[
+            {"id":"q","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":8,"resets_at":"2099-01-01T00:00:00Z"}]},
+            {"id":"r","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":46,"resets_at":"2099-01-01T00:00:00Z"}]}
+        ]}"#
+        write_fixture("/s3_m429/u.json", u_qr)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["quota", "--no-cache", "--instance", "q:claude:/s3_m429/q", "--instance", "r:claude:/s3_m429/r", "--usage-snapshot", "/s3_m429/u.json", "--json"]) == 0u8
+        let qrep = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert qrep.total_recent_429 == 1u64
+        let saw_q_blocked = false
+        for acc in qrep.accounts {
+            if acc.shared_pool == "q" {
+                assert acc.status == "blocked" && acc.risk == "red"
+                saw_q_blocked = true
+            }
+        }
+        assert saw_q_blocked
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "build multi-file auth architecture", "--live-quota", "--instance", "q:claude:/s3_m429/q", "--instance", "r:claude:/s3_m429/r", "--usage-snapshot", "/s3_m429/u.json", "--json"]) == 0u8
+        let pk_ml = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pk_ml.status == "ok" && pk_ml.instance_id == "r" && pk_ml.quota_headroom_pct == .Some(54.0)
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["plan", "--tasks", "build multi-file auth architecture", "--live-quota", "--instance", "q:claude:/s3_m429/q", "--instance", "r:claude:/s3_m429/r", "--usage-snapshot", "/s3_m429/u.json", "--json"]) == 0u8
+        let pl_ml = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pl_ml.assignments[0u64].builder.instance_id == "r" && pl_ml.assignments[0u64].builder.headroom_pct == .Some(54.0)
+
+        // Fix 4: Disabled launcher (enabled:false) and unconfigured snapshot accounts excluded from spin-check CLI & MCP.
+        let s3_spin = std.bytes.Bytes.with_capacity(512u64)
+        for idx in 1u64..4u64 {
+            s3_spin.push_str("{\"timestamp\":\"${now_ts}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"429 rate_limit_error\"}\n")
+        }
+        write_fixture("/s3_spin/p/s.jsonl", bytes_to_str(s3_spin))?
+        write_fixture("/s3_spin/i.json", r#"{"instances":[
+            {"id":"p","provider":"claude","dir":"/s3_spin/p","enabled":true},
+            {"id":"q","provider":"claude","dir":"/s3_spin/q","enabled":false},
+            {"id":"r","provider":"claude","dir":"/s3_spin/r","enabled":true}
+        ]}"#)?
+        write_fixture("/s3_spin/u.json", r#"{"schema":1,"accounts":[
+            {"id":"p","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":1}]},
+            {"id":"q","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":8}]},
+            {"id":"ghost","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":2}]},
+            {"id":"r","provider":"claude","status":"ok","windows":[{"kind":"session","used_percent":46}]}
+        ]}"#)?
+        std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "/s3_spin/u.json")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--instances", "/s3_spin/i.json", "--session", "/s3_spin/p/s.jsonl", "--json"]) == 0u8
+        let sp_dis = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert sp_dis.alerts.len() == 1u64
+        assert sp_dis.alerts[0u64].metric == 3u64 && sp_dis.alerts[0u64].signature == "quota:3x_429"
+        assert sp_dis.alerts[0u64].recovery_detail == "switch_account -> r (54.0% headroom)"
+
+        let mcp_dis = McpConfig { stats_path: "", alerts_dir: "", instances: load_instances_file("/s3_spin/i.json")?, policy_path: "" }
+        let .Some(r_dis) = handle_mcp_request(mcp_dis, .None, .None, r#"{"jsonrpc":"2.0","id":904,"method":"tools/call","params":{"name":"broute_spin_check","arguments":{"session":"/s3_spin/p/s.jsonl"}}}"#) else { assert false; return }
+        let msp_dis = std.json.decode<SpinReport>(mcp_tool_text(r_dis)?)?
+        assert msp_dis.alerts.len() == 1u64 && msp_dis.alerts[0u64].metric == 3u64
+        assert msp_dis.alerts[0u64].recovery_detail == "switch_account -> r (54.0% headroom)"
+
+        // Fix 5: Exactly 2 429 lines produce 0 alerts (no double-counting); 3 lines produce metric=3, quota:3x_429.
+        let two_429 = "{\"timestamp\":\"${now_ts}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"429 rate_limit_error\"}\n{\"timestamp\":\"${now_ts}\",\"type\":\"system\",\"subtype\":\"api_error\",\"error\":\"429 rate_limit_error\"}\n"
+        write_fixture("/s3_spin/two.jsonl", two_429)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--session", "/s3_spin/two.jsonl", "--json"]) == 0u8
+        let sp_two = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert sp_two.alerts.len() == 0u64
+
+        let two_err = "{\"type\":\"error\",\"error\":\"429 rate_limit_error\"}\n{\"type\":\"error\",\"error\":\"429 rate_limit_error\"}\n"
+        write_fixture("/s3_spin/two_err.jsonl", two_err)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["spin-check", "--session", "/s3_spin/two_err.jsonl", "--json"]) == 0u8
+        let sp_two_err = std.json.decode<SpinReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert sp_two_err.alerts.len() == 0u64
+
+        std.sys.Env.Test.set("BROUTE_USAGE_SNAPSHOT", "")
+    }
+}
+
+test "stress3_fix6_cli_exit_codes_and_validation_alignment" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/s3_f6_home")
+        write_fixture("/s3_f6/bad.json", "{not valid json")?
+        write_fixture("/s3_f6/arr.json", "[]")?
+        write_fixture("/s3_f6/p.json", r#"{"entries":[{"instance_id":"a","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":80}]}"#)?
+
+        // 1. plan --file bad.json -> exit 1
+        assert dispatch_cli(["plan", "--file", "/s3_f6/bad.json", "--json"]) == 1u8
+
+        // 2. pick --task fix --session bad.json -> exit 1 (malformed JSON, non-object JSON, missing)
+        assert dispatch_cli(["pick", "--task", "fix", "--session", "/s3_f6/bad.json", "--json"]) == 1u8
+        assert dispatch_cli(["pick", "--task", "fix", "--session", "/s3_f6/arr.json", "--json"]) == 1u8
+        assert dispatch_cli(["pick", "--task", "fix", "--session", "/s3_f6/missing.jsonl", "--json"]) == 1u8
+
+        // 3. quota --instance z (malformed flag syntax) -> exit 2
+        assert dispatch_cli(["quota", "--instance", "z", "--json"]) == 2u8
+
+        // 4. pick & plan conflicting --live-quota + --quota-json -> exit 2
+        assert dispatch_cli(["pick", "--task", "fix", "--live-quota", "--quota-json", "/s3_f6/p.json", "--json"]) == 2u8
+        assert dispatch_cli(["plan", "--tasks", "fix", "--live-quota", "--quota-json", "/s3_f6/p.json", "--json"]) == 2u8
+
+        // 5. explicit malformed --usage-snapshot bad.json -> exit 1 across pick, plan, quota, models list, doctor
+        assert dispatch_cli(["pick", "--task", "fix", "--usage-snapshot", "/s3_f6/bad.json", "--json"]) == 1u8
+        assert dispatch_cli(["plan", "--tasks", "fix", "--usage-snapshot", "/s3_f6/bad.json", "--json"]) == 1u8
+        assert dispatch_cli(["quota", "--no-cache", "--usage-snapshot", "/s3_f6/bad.json", "--json"]) == 1u8
+        assert dispatch_cli(["models", "list", "--usage-snapshot", "/s3_f6/bad.json", "--json"]) == 1u8
+        assert dispatch_cli(["doctor", "--usage-snapshot", "/s3_f6/bad.json", "--json"]) == 1u8
+
+        // 6. MCP parity: conflicting live_quota + quota_json and malformed session return -32602
+        let mcp_empty = McpConfig { stats_path: "", alerts_dir: "", instances: Vec.new<InstanceConfig>(), has_explicit_instances: false, policy_path: "" }
+        let .Some(r_cp) = handle_mcp_request(mcp_empty, .None, .None, r#"{"jsonrpc":"2.0","id":961,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix","live_quota":true,"quota_json":"/s3_f6/p.json"}}}"#) else { assert false; return }
+        assert std.json.Cursor.new(r_cp).field("error")?.field("code")?.as_i64()? == -32602i64
+
+        let .Some(r_cpl) = handle_mcp_request(mcp_empty, .None, .None, r#"{"jsonrpc":"2.0","id":962,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix"],"live_quota":true,"quota_json":"/s3_f6/p.json"}}}"#) else { assert false; return }
+        assert std.json.Cursor.new(r_cpl).field("error")?.field("code")?.as_i64()? == -32602i64
+
+        let .Some(r_bs) = handle_mcp_request(mcp_empty, .None, .None, r#"{"jsonrpc":"2.0","id":963,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"fix","session":"/s3_f6/bad.json"}}}"#) else { assert false; return }
+        assert std.json.Cursor.new(r_bs).field("error")?.field("code")?.as_i64()? == -32602i64
     }
 }

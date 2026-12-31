@@ -226,15 +226,24 @@ priv fn lookup_quota_for_instance(
         } else if same_pool && e.recent_429 > pool_hits {
             pool_hits = e.recent_429
         }
-        if instance_id != "" && !same_instance { continue }
-        if e.quota_source == "snapshot" && base_model_name(e.model) != target { continue }
+        let same_model = e.model == model || base_model_name(e.model) == target
+        if instance_id != "" && !same_instance {
+            if !same_pool { continue }
+            if !same_model && e.quota_source != "provider" { continue }
+        }
+        if e.quota_source == "snapshot" && !same_model { continue }
         if e.cooldown_active {
             r.cooldown = true
             if e.quota_source == "snapshot" || e.quota_source == "provider" {
                 r.limited = true
             }
         }
-        if r.source == "default" || e.headroom_pct < r.pct {
+        let e_known = quota_source_has_headroom(e.quota_source)
+        let r_known = quota_source_has_headroom(r.source)
+        let take = r.source == "default"
+            || (e_known && !r_known)
+            || (e_known == r_known && (e.headroom_pct < r.pct || (e.headroom_pct == r.pct && e.reading_ns > r.at)))
+        if take {
             r.pct = std.num.clamp(e.headroom_pct, 0.0, 100.0)
             r.source = e.quota_source.clone()
             r.at = e.reading_ns
@@ -552,7 +561,7 @@ pub fn route_fleet(
                 instance_id: id, provider: provider, model: model.clone(), tier: tier_idx,
                 score: round3(est.score), win_rate: round3(est.done_rate), blocked: blocked || unavailable,
                 shared_pool: pool, status: status.clone(),
-                quota_headroom_pct: if status == "unknown" { .None } else { .Some(round2(reading.pct)) }, recent_429: reading.hits, cooldown_active: reading.cooldown, sessions: est.n,
+                quota_headroom_pct: if !quota_source_has_headroom(reading.source) { .None } else { .Some(round2(reading.pct)) }, recent_429: reading.hits, cooldown_active: reading.cooldown, sessions: est.n,
                 quota_source: reading.source, resets_in_min: reset_minutes(usage_time(reading.reset), now),
                 resets_at: reading.reset,
                 quota_age_s: reading_age(reading.at, now),

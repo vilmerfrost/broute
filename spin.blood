@@ -306,6 +306,8 @@ priv fn best_spin_pool_for_alert(
     alert: SpinAlert,
     failing_pool: str,
     pool_blocked: Set<str>,
+    restrict_to_fleet: bool,
+    enabled_pools: Set<str>,
     quota: Option<QuotaSnapshot>,
     usage: UsageSnapshot,
     policy: Option<PolicyConfig>,
@@ -328,6 +330,7 @@ priv fn best_spin_pool_for_alert(
             if quota_entry_expired(e, now_ns) { continue }
             let pool = effective_entry_pool(e, policy, pool_map)
             if pool == "" || alert_blocked.contains(pool) { continue }
+            if restrict_to_fleet && !enabled_pools.contains(pool) { continue }
             let st = quota_status(e.quota_source, e.headroom_pct, e.cooldown_active)
             let is_exact = target_base != "" && base_model_name(e.model) == target_base
             let is_wide = e.quota_source == "provider" || e.quota_source == "supplied"
@@ -374,6 +377,7 @@ priv fn best_spin_pool_for_alert(
         for a in usage.accounts {
             let pool = usage_account_canonical_pool(a, policy, pool_map)
             if pool == "" || alert_blocked.contains(pool) { continue }
+            if restrict_to_fleet && !enabled_pools.contains(pool) { continue }
             if a.status != "ok" {
                 let _ = alert_blocked.insert(pool)
                 continue
@@ -448,6 +452,25 @@ pub fn enrich_spin_report_pools_at(
     }
     let pool_map = build_pool_identity_map(map_insts, quota, policy)
     let pool_blocked = Set.new<str>()
+    let enabled_pools = Set.new<str>()
+    let has_disabled = false
+    for inst in instances {
+        let ip = resolve_instance_pool(inst, policy, pool_map)
+        if inst.enabled {
+            if ip != "" { let _ = enabled_pools.insert(ip) }
+        } else {
+            has_disabled = true
+        }
+    }
+    for inst in instances {
+        if !inst.enabled {
+            let dp = resolve_instance_pool(inst, policy, pool_map)
+            if dp != "" && !enabled_pools.contains(dp) {
+                let _ = pool_blocked.insert(dp)
+            }
+        }
+    }
+    let restrict_to_fleet = instances.len() > 1u64 || has_disabled
 
     for a in rep.alerts {
         if a.spin_mode == "quota_backoff" {
@@ -494,6 +517,8 @@ pub fn enrich_spin_report_pools_at(
             rep.alerts[i],
             failing_pool,
             pool_blocked,
+            restrict_to_fleet,
+            enabled_pools,
             quota,
             usage,
             policy,

@@ -241,19 +241,24 @@ priv fn add_429_to_agg(
     if ts_ns > fs.last_any_429_ns {
         fs.last_any_429_ns = ts_ns
     }
-    if model.len() == 0u64 || model == "<synthetic>" { return }
     let in_7d: bool = cutoff_7d_ns <= 0i64 || ts_ns >= cutoff_7d_ns
     let in_5h: bool = cutoff_5h_ns <= 0i64 || ts_ns >= cutoff_5h_ns
     let in_cd: bool = ts_ns >= cooldown_cutoff_ns
-    if !in_7d && !in_5h { return }
+    if !in_7d && !in_5h && !in_cd { return }
+    let eff_model = if model.len() == 0u64 || model == "<synthetic>" {
+        if !in_5h && !in_cd { return }
+        "_rate_limit"
+    } else {
+        model.clone()
+    }
 
-    let row = ensure_model_agg(mut agg, fs.instance_id, model, fs.provider, fs.role_tags)
-    if in_5h {
+    let row = ensure_model_agg(mut agg, fs.instance_id, eff_model, fs.provider, fs.role_tags)
+    if in_5h || in_cd {
         row.recent_429_5h = row.recent_429_5h + 1u64
-        fs.models_seen_5h.insert(model.clone())
+        fs.models_seen_5h.insert(eff_model.clone())
     }
     if in_7d {
-        fs.models_seen_7d.insert(model.clone())
+        fs.models_seen_7d.insert(eff_model.clone())
     }
     if in_cd {
         row.recent_429_cooldown = row.recent_429_cooldown + 1u64
@@ -261,7 +266,7 @@ priv fn add_429_to_agg(
     if ts_ns > row.last_429_ns {
         row.last_429_ns = ts_ns
     }
-    let k = quota_agg_key(fs.instance_id, model)
+    let k = quota_agg_key(fs.instance_id, eff_model)
     agg.insert(move k, move row)
 }
 
@@ -844,7 +849,7 @@ priv fn process_codex_quota(
                         if rl_cur.bool_or("spend_control_reached", false)? {
                             hit_rl = true
                         }
-                        if hit_rl && target_model.len() > 0u64 {
+                        if hit_rl {
                             add_429_to_agg(mut agg, mut fs, target_model, ts_ns, cutoff_5h_ns, cutoff_7d_ns, cooldown_cutoff_ns)
                         }
                     }
@@ -1532,7 +1537,8 @@ pub fn scan_quota(
         let resume_entry: Option<CachedQuotaFile> = .None
         if cached_opt is .Some(prev) {
             let stale_5h = cutoff_5h_ns > 0i64 && fe.mtime_ns > 0i64 && fe.mtime_ns < cutoff_5h_ns && cached_file_has_5h_activity(prev)
-            let has_429_ts = prev.last_any_429_ns >= 0i64
+            let missing_ml_429 = prev.last_any_429_ns > 0i64 && (prev.last_any_429_ns >= cutoff_5h_ns || prev.last_any_429_ns >= cooldown_cutoff_ns) && prev.models.is_empty()
+            let has_429_ts = prev.last_any_429_ns >= 0i64 && !missing_ml_429
             if has_429_ts && !stale_5h && prev.mtime_sec == cur_mtime_sec && prev.size_bytes == fe.size {
                 reuse_exact = true
                 merge_cached_file_into_agg(prev, fe.instance_id, fe.provider, rtags, cooldown_cutoff_ns, now_ns, mut agg)
@@ -1719,8 +1725,9 @@ pub fn scan_quota_readonly_for_spin(
         let resume_entry: Option<CachedQuotaFile> = .None
         if cached_opt is .Some(prev) {
             let stale_5h = cutoff_5h_ns > 0i64 && fe.mtime_ns > 0i64 && fe.mtime_ns < cutoff_5h_ns && cached_file_has_5h_activity(prev)
-            // Treat entries missing last_any_429_ns (< 0) as uncached so upgrades always rescan raw 429s.
-            let has_429_ts = prev.last_any_429_ns >= 0i64
+            // Treat entries missing last_any_429_ns (< 0) or pre-fix model-less 429 rows as uncached so upgrades always rescan raw 429s.
+            let missing_ml_429 = prev.last_any_429_ns > 0i64 && (prev.last_any_429_ns >= cutoff_5h_ns || prev.last_any_429_ns >= cooldown_cutoff_ns) && prev.models.is_empty()
+            let has_429_ts = prev.last_any_429_ns >= 0i64 && !missing_ml_429
             if has_429_ts && !stale_5h && prev.mtime_sec == cur_mtime_sec && prev.size_bytes == fe.size {
                 reuse_exact = true
                 if prev.last_any_429_ns >= cooldown_cutoff_ns {
@@ -1932,8 +1939,7 @@ pub fn format_quota_table_for_instances(
         }
         out.push_str(pad_right(e.provider, 14u64))
         out.push_str(pad_right(e.model, model_w))
-        let status = quota_status(e.quota_source, e.headroom_pct, e.cooldown_active)
-        out.push_str(pad_left(if status == "unknown" { "unknown" } else { "${fmt_fixed1(e.headroom_pct)}%" }, 9u64))
+        out.push_str(pad_left(if !quota_source_has_headroom(e.quota_source) { "unknown" } else { "${fmt_fixed1(e.headroom_pct)}%" }, 9u64))
         out.push_str(pad_left(if e.cooldown_active { "ACTIVE" } else { "ok" }, 9u64))
         out.push_str(pad_left(fmt_compact_tokens(e.tokens_5h), 9u64))
         out.push_str(pad_left(fmt_compact_tokens(e.tokens_7d), 9u64))

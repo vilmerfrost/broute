@@ -88,6 +88,7 @@ pub struct SessionState {
     pub spin_count: u64,
     pub spins: Vec<SpinHit>,
     pub bytes_scanned: u64,
+    pub valid_lines: u64 = 0u64,
     pub malformed_lines: u64,
 }
 
@@ -1629,15 +1630,35 @@ priv fn parse_generic_provider_line(mut st: SessionState, top_type: [u8], cur: s
 }
 
 pub fn process_jsonl_line(mut st: SessionState, line: [u8]) {
-    if should_skip_line_fast(line) { return }
+    let trimmed = std.text.from_utf8_lossy(line).trim()
+    if trimmed.len() == 0u64 { return }
+    if line.len() >= 10u64 && should_skip_line_fast(line) {
+        st.valid_lines = st.valid_lines + 1u64
+        return
+    }
+    let rl_before: u64 = st.rate_limit_hits
     try {
         let cur = std.json.Cursor.new(line)
-        if !(cur.kind()? is .Object) { return }
+        if !(cur.kind()? is .Object) {
+            st.malformed_lines = st.malformed_lines + 1u64
+            return
+        }
+        if line.len() < 10u64 {
+            let chk = std.json.Cursor.new(trimmed)
+            if chk.raw()?.len() != trimmed.len() {
+                st.malformed_lines = st.malformed_lines + 1u64
+                return
+            }
+            st.valid_lines = st.valid_lines + 1u64
+            return
+        }
 
         // Check Muse envelope format first (`payload_type`).
         if cur.opt_str_raw("payload_type")? is .Some(ptype) {
             if ptype.len() > 0u64 {
                 parse_muse_record_line(mut st, ptype, cur, line)?
+                if st.rate_limit_hits > rl_before + 1u64 { st.rate_limit_hits = rl_before + 1u64 }
+                st.valid_lines = st.valid_lines + 1u64
                 return
             }
         }
@@ -1689,10 +1710,13 @@ pub fn process_jsonl_line(mut st: SessionState, line: [u8]) {
             || bytes_eq(top_type, "ERROR_MESSAGE")
         {
             parse_antigravity_line(mut st, top_type, cur, line)?
+            if st.rate_limit_hits > rl_before + 1u64 { st.rate_limit_hits = rl_before + 1u64 }
+            st.valid_lines = st.valid_lines + 1u64
             return
         }
 
         // Rate-limit / compaction signals on Claude / generic records.
+        let counted_rl: bool = false
         let is_api_err: bool = cur.bool_or("isApiErrorMessage", false)?
         let err_field: [u8] = if cur.opt_field("error")? is .Some(ef) {
             if ef.kind()? is .Str { ef.as_str_raw()? } else { ef.raw()? }
@@ -1706,6 +1730,7 @@ pub fn process_jsonl_line(mut st: SessionState, line: [u8]) {
                 || bytes_contains_ci(err_field, "overloaded")
             {
                 st.rate_limit_hits = st.rate_limit_hits + 1u64
+                counted_rl = true
             }
             if bytes_contains_ci(err_field, "context_length")
                 || bytes_contains_ci(err_field, "prompt is too long")
@@ -1730,7 +1755,7 @@ pub fn process_jsonl_line(mut st: SessionState, line: [u8]) {
             if bytes_eq(subtype, "compact_boundary") || bytes_eq(subtype, "microcompact_boundary") {
                 record_compaction(mut st)
             } else if bytes_eq(subtype, "api_error") {
-                if bytes_contains_ci(line, "429") || bytes_contains_ci(line, "rate_limit") || bytes_contains_ci(line, "overloaded") {
+                if !counted_rl && (bytes_contains_ci(line, "429") || bytes_contains_ci(line, "rate_limit") || bytes_contains_ci(line, "rate limit") || bytes_contains_ci(line, "overloaded")) {
                     st.rate_limit_hits = st.rate_limit_hits + 1u64
                 }
             }
@@ -1751,8 +1776,11 @@ pub fn process_jsonl_line(mut st: SessionState, line: [u8]) {
         } else if cur.opt_field("payload")? is .Some(payload_cur) {
             parse_codex_payload(mut st, top_type, payload_cur)?
         }
+        if st.rate_limit_hits > rl_before + 1u64 { st.rate_limit_hits = rl_before + 1u64 }
+        st.valid_lines = st.valid_lines + 1u64
     } catch {
         std.json.Bad { .. } => {
+            st.rate_limit_hits = rl_before
             st.malformed_lines = st.malformed_lines + 1u64
         }
     }
@@ -1944,6 +1972,8 @@ priv fn finalize_session(move st: SessionState) -> SessionSummary {
         spins: st.spins,
         has_unresolved_final_error: st.last_tool_errored,
         bytes_scanned: st.bytes_scanned,
+        valid_lines: st.valid_lines,
+        malformed_lines: st.malformed_lines,
     }
 }
 

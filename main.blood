@@ -136,24 +136,34 @@ priv fn resolve_cli_instances(
     claude_dir: str,
     codex_dir: str,
     has_explicit_sources: bool,
-) -> Option<Vec<InstanceConfig>> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+) -> Result<Vec<InstanceConfig>, u8> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if !has_explicit_sources {
-        return .Some(discover_local_instances())
+        return .Ok(discover_local_instances())
     }
 
     let out: Vec<InstanceConfig> = Vec.new<InstanceConfig>()
+    for spec in explicit_specs {
+        if parse_instance_flag(spec) is .Some(inst) {
+            out.push(move inst)
+        } else {
+            write_stderr("broute ${cmd_name}: invalid --instance '${spec}' (expected id:provider:path[:tag1,tag2])")
+            return .Err(2u8)
+        }
+    }
+
     if instances_file.len() > 0u64 {
         let loaded_opt: Option<Vec<InstanceConfig>> = try {
             .Some(load_instances_file(instances_file)?)
         } catch {
             std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
                 write_stderr("broute ${cmd_name}: failed to load --instances from ${instances_file}")
-                return .None
+                return .Err(1u8)
             }
         }
         if loaded_opt is .Some(loaded) {
+            let merged = Vec.new<InstanceConfig>()
             for inst in loaded {
-                out.push(InstanceConfig {
+                merged.push(InstanceConfig {
                     id: inst.id.clone(),
                     provider: inst.provider.clone(),
                     dir: inst.dir.clone(),
@@ -164,15 +174,10 @@ priv fn resolve_cli_instances(
                     account_pool: inst.account_pool.clone(),
                 })
             }
-        }
-    }
-
-    for spec in explicit_specs {
-        if parse_instance_flag(spec) is .Some(inst) {
-            out.push(move inst)
-        } else {
-            write_stderr("broute ${cmd_name}: invalid --instance '${spec}' (expected id:provider:path[:tag1,tag2])")
-            return .None
+            for inst in move out {
+                merged.push(move inst)
+            }
+            out = merged
         }
     }
 
@@ -189,7 +194,21 @@ priv fn resolve_cli_instances(
         })
     }
 
-    .Some(out)
+    .Ok(out)
+}
+
+priv fn load_opt_usage_snapshot(
+    cmd_name: str,
+    usage_path: str,
+    policy: Option<PolicyConfig>,
+) -> Option<UsageSnapshot> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    match load_usage_snapshot_strict(usage_path, policy) {
+        .Ok(snap) => .Some(snap),
+        .Err(detail) => {
+            write_stderr("broute ${cmd_name}: ${detail}")
+            .None
+        },
+    }
 }
 
 priv fn load_opt_policy(cmd_name: str, policy_path: str) -> Option<Option<PolicyConfig>> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -358,8 +377,8 @@ priv fn cmd_learn(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         codex_dir,
         has_explicit_sources,
     ) {
-        .Some(v) => v,
-        .None => return 1u8,
+        .Ok(v) => v,
+        .Err(code) => return code,
     }
     let rep = run_learn_instances(insts, days, limit, policy_opt)
     let pretty: str = pretty_json(std.json.encode(rep))
@@ -474,8 +493,8 @@ priv fn cmd_spin_check(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
             codex_dir,
             has_explicit_sources,
         ) {
-            .Some(v) => v,
-            .None => return 1u8,
+            .Ok(v) => v,
+            .Err(code) => return code,
         }
     }
     let policy_opt: Option<PolicyConfig> = match load_opt_policy("spin-check", policy_path) {
@@ -629,6 +648,12 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         return 2u8
     }
 
+    if live_quota && quota_path.len() > 0u64 {
+        let msg = "broute pick: conflicting flags --live-quota and --quota-json (choose one)"
+        write_stderr(msg)
+        return 2u8
+    }
+
     let fu_ctx = PickFollowUpContext {
         task: task.clone(),
         cross_audit_of: req.cross_audit_of.clone(),
@@ -708,8 +733,8 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             codex_dir,
             has_explicit_sources,
         ) {
-            .Some(v) => annotate_instance_labels(v, inst_map_opt, !has_explicit_sources),
-            .None => return 1u8,
+            .Ok(v) => annotate_instance_labels(v, inst_map_opt, !has_explicit_sources),
+            .Err(code) => return code,
         }
     } else {
         Vec.new<InstanceConfig>()
@@ -749,7 +774,9 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
 
     if policy_opt.is_none() { share_launcher_quota(mut quota_opt, insts) }
     else { share_pool_quota(mut quota_opt, insts, policy_opt) }
-    req.usage = load_usage_snapshot(usage_path, policy_opt)
+    let .Some(usage_snap) = load_opt_usage_snapshot("pick", usage_path, policy_opt) else { return 1u8 }
+    req.usage = usage_snap
+    if req.session != "" { req.session = expand_tilde(req.session) }
     let files: Vec<str> = if files_csv.len() > 0u64 {
         files_csv.split(",")
     } else {
@@ -914,8 +941,8 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, st
                 codex_dir,
                 has_explicit_sources,
             ) {
-                .Some(v) => annotate_instance_labels(v, inst_map_opt, false),
-                .None => return 1u8,
+                .Ok(v) => annotate_instance_labels(v, inst_map_opt, false),
+                .Err(code) => return code,
             }
         } else {
             Vec.new<InstanceConfig>()
@@ -950,8 +977,8 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, st
             codex_dir,
             has_explicit_sources,
         ) {
-            .Some(v) => annotate_instance_labels(v, inst_map_opt, !has_explicit_sources),
-            .None => return 1u8,
+            .Ok(v) => annotate_instance_labels(v, inst_map_opt, !has_explicit_sources),
+            .Err(code) => return code,
         }
         quota_insts = clone_instances(insts)
         if live {
@@ -994,10 +1021,11 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, st
             }
         }
     }
+    let .Some(usage_snap) = load_opt_usage_snapshot("quota", usage_path, policy_opt) else { return 1u8 }
     if quota_insts.is_empty() {
-        apply_report_usage(mut rep, load_usage_snapshot(usage_path, policy_opt), policy_opt, include_excluded)
+        apply_report_usage(mut rep, usage_snap, policy_opt, include_excluded)
     } else {
-        apply_report_usage_for_instances(mut rep, quota_insts, load_usage_snapshot(usage_path, policy_opt), policy_opt, include_excluded)
+        apply_report_usage_for_instances(mut rep, quota_insts, usage_snap, policy_opt, include_excluded)
     }
     rep.elapsed_ms = round2(timer.elapsed_ns().to_f64() / 1000000.0)
     if !as_json {
@@ -1135,8 +1163,8 @@ priv fn cmd_watch(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Process, st
         codex_dir,
         has_explicit_sources,
     ) {
-        .Some(v) => v,
-        .None => return 1u8,
+        .Ok(v) => v,
+        .Err(code) => return code,
     }
     if !live && out_path != "" {
         write_stderr("broute watch: --out requires --live")
@@ -1215,8 +1243,8 @@ priv fn cmd_mcp(args: Vec<str>, serve: McpConfig -> u8) -> u8 needs { std.sys.En
         codex_dir,
         has_explicit_sources,
     ) {
-        .Some(v) => annotate_instance_labels(v, .None, !has_explicit_sources),
-        .None => return 1u8,
+        .Ok(v) => annotate_instance_labels(v, .None, !has_explicit_sources),
+        .Err(code) => return code,
     }
 
     let cfg = McpConfig {
@@ -1277,10 +1305,11 @@ priv fn cmd_doctor(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
     }
 
     if opts.has_explicit_sources {
-        let .Some(v) = resolve_cli_instances("doctor", instances_file, explicit_specs, claude_dir, codex_dir, true) else {
-            return 1u8
+        let insts = match resolve_cli_instances("doctor", instances_file, explicit_specs, claude_dir, codex_dir, true) {
+            .Ok(v) => v,
+            .Err(code) => return code,
         }
-        opts.instances = v
+        opts.instances = insts
     }
 
     let rep = run_doctor(opts)
@@ -1409,6 +1438,11 @@ priv fn cmd_plan(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Env, std
         i = i + 1u64
     }
 
+    if live_quota && quota_path.len() > 0u64 {
+        write_stderr("broute plan: conflicting flags --live-quota and --quota-json (choose one)")
+        return 2u8
+    }
+
     if file_path != "" {
         let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(file_path)?) } catch {
             std.sys.IoError { .. } | std.Malformed { .. } => .None
@@ -1424,7 +1458,7 @@ priv fn cmd_plan(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Env, std
         }
         let .Some(items) = parsed else {
             write_stderr("broute plan: invalid task input in --file ${file_path} (expected non-empty JSON task array or plain lines)")
-            return 2u8
+            return 1u8
         }
         for item in items { tasks.push(item.clone()) }
     }
@@ -1460,8 +1494,8 @@ priv fn cmd_plan(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Env, std
     }
     let insts: Vec<InstanceConfig> = if has_explicit_sources || quota_path == "" || tag != "" {
         match resolve_cli_instances("plan", instances_file, explicit_specs, claude_dir, codex_dir, has_explicit_sources) {
-            .Some(v) => annotate_instance_labels(v, inst_map_opt, !has_explicit_sources),
-            .None => return 1u8,
+            .Ok(v) => annotate_instance_labels(v, inst_map_opt, !has_explicit_sources),
+            .Err(code) => return code,
         }
     } else { Vec.new<InstanceConfig>() }
 
@@ -1482,7 +1516,7 @@ priv fn cmd_plan(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Env, std
     if policy_opt.is_none() { share_launcher_quota(mut quota_opt, insts) }
     else { share_pool_quota(mut quota_opt, insts, policy_opt) }
 
-    let usage = load_usage_snapshot(usage_path, policy_opt)
+    let .Some(usage) = load_opt_usage_snapshot("plan", usage_path, policy_opt) else { return 1u8 }
     let first_use = auto_learn && matrix_path == "" && !(std.sys.Fs.exists(matrix_file("")) ?? false)
     let matrix = try { routing_matrix(matrix_path, first_use, outcomes, policy_opt)? } catch {
         std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {

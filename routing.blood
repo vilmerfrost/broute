@@ -211,7 +211,11 @@ pub fn load_active_streak(mut req: RouteRequest) -> bool needs { std.sys.Fs } {
     if req.session == "" { return true }
     let buf = std.bytes.Bytes.with_capacity(STREAM_BUF_CAP)
     try {
-        let s = analyze_transcript_file_instance(req.session, "", Provider.Unknown, mut buf)?
+        let target = std.sys.Fs.resolve(req.session)?
+        let st = std.sys.Fs.stat(target)?
+        if st.kind is std.sys.FileKind.Dir { return false }
+        let s = analyze_transcript_file_instance(target, "", Provider.Unknown, mut buf)?
+        if s.malformed_lines > 0u64 && s.valid_lines == 0u64 { return false }
         req.active_model = if s.active_model != "" { s.active_model } else { s.model }
         req.failures = s.active_failures
         true

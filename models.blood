@@ -212,7 +212,8 @@ priv fn cmd_models(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
     }
     if action == "list" {
         let .Some(policy) = load_opt_policy("models", path) else { return 1u8 }
-        return write_stdout(list_models(policy, load_usage_snapshot(snapshot, policy), json))
+        let .Some(usage) = load_opt_usage_snapshot("models", snapshot, policy) else { return 1u8 }
+        return write_stdout(list_models(policy, usage, json))
     }
     let use_default = path == ""
     path = resolve_policy_path(path)

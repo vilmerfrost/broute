@@ -280,6 +280,7 @@ priv fn effective_candidate_headroom(
     if quota is .Some(snap) {
         for e in snap.entries {
             if quota_entry_expired(e, now_ns) { continue }
+            if !quota_source_has_headroom(e.quota_source) { continue }
             let st = quota_status(e.quota_source, e.headroom_pct, e.cooldown_active)
             if st == "unknown" { continue }
             let epk = effective_entry_pool(e, policy, pool_map)
