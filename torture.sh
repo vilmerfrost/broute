@@ -480,5 +480,53 @@ check_sql "json_array_length(readfile('qa_healthy_json'),'$.warnings')=0 AND (SE
 case "$(cat qa_healthy_txt)" in *"WARNINGS:"*) cat qa_healthy_txt >&2; exit 1 ;; *"green (60.0%)"*) ;; *) cat qa_healthy_txt >&2; exit 1 ;; esac
 checks=$((checks + 1))
 
+# QA-2a. Synthesizing instances from --quota-json preserves account_pool (Astra Re-Check #1 share.json repro).
+cat >qa_share.json <<'EOF'
+{"entries":[
+{"instance_id":"a","provider":"codex","model":"gpt-6.1-sol","account_pool":"p","quota_source":"snapshot","headroom_pct":10},
+{"instance_id":"b","provider":"codex","model":"gpt-6.3-astra","account_pool":"p","quota_source":"snapshot","headroom_pct":95}
+]}
+EOF
+"$bin" plan --tasks 'fix a.py|fix b.py' --max-per-pool 1 --quota-json qa_share.json --json >qa_share_json
+check_sql "json_array_length(readfile('qa_share_json'),'$.pools')=1 AND json_extract(readfile('qa_share_json'),'$.pools[0].shared_pool')='p' AND json_extract(readfile('qa_share_json'),'$.pools[0].risk')='red' AND json_extract(readfile('qa_share_json'),'$.pools[0].headroom_pct')=10 AND json_extract(readfile('qa_share_json'),'$.pools[0].projected_headroom_pct')=0"
+check_sql "json_extract(readfile('qa_share_json'),'$.assignments[0].builder.shared_pool')='p' AND json_extract(readfile('qa_share_json'),'$.assignments[0].builder.risk')='red' AND json_extract(readfile('qa_share_json'),'$.assignments[0].builder.headroom_pct')=10 AND json_extract(readfile('qa_share_json'),'$.assignments[1].builder.status')='capacity_exceeded' AND json_array_length(readfile('qa_share_json'),'$.warnings')=2"
+"$bin" plan --tasks 'fix a.py|fix b.py' --max-per-pool 1 --quota-json qa_share.json >qa_share_txt
+case "$(cat qa_share_txt)" in *"across 1 pool(s)"*"red (10.0%)"*"(capacity_exceeded)"*"WARN: task #1 builder assigned to red-risk pool 'p'"*"WARN: task #2 builder unassigned (capacity_exceeded)"*) ;; *) cat qa_share_txt >&2; exit 1 ;; esac
+"$bin" plan --tasks 'fix a.py|fix b.py' --max-per-pool 1 --quota-json qa_share.json --compact >qa_share_compact
+case "$(cat qa_share_compact)" in *"@p "*"(capacity_exceeded)"*"WARN: task #1 builder assigned to red-risk pool 'p'"*"WARN: task #2 builder unassigned (capacity_exceeded)"*) ;; *) cat qa_share_compact >&2; exit 1 ;; esac
+checks=$((checks + 2))
+
+# QA-2b. Canonical pool-key namespace is isolated from raw instance_ids (Astra Re-Check #1 alias.json repro).
+cat >qa_alias.json <<'EOF'
+{"entries":[
+{"instance_id":"bad","provider_instance_id":"good","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70},
+{"instance_id":"other","provider_instance_id":"bad","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":10}
+]}
+EOF
+"$bin" plan --tasks 'fix a.py|fix b.py' --max-per-pool 1 --quota-json qa_alias.json --json >qa_alias_json
+check_sql "json_extract(readfile('qa_alias_json'),'$.assignments[0].builder.shared_pool')='good' AND json_extract(readfile('qa_alias_json'),'$.assignments[0].builder.risk')='green' AND json_extract(readfile('qa_alias_json'),'$.assignments[0].builder.headroom_pct')=70"
+check_sql "json_extract(readfile('qa_alias_json'),'$.assignments[1].builder.shared_pool')='bad' AND json_extract(readfile('qa_alias_json'),'$.assignments[1].builder.risk')='red' AND json_extract(readfile('qa_alias_json'),'$.assignments[1].builder.headroom_pct')=10 AND json_array_length(readfile('qa_alias_json'),'$.warnings')=1 AND instr(json_extract(readfile('qa_alias_json'),'$.warnings[0]'),'red-risk pool ''bad''')>0"
+"$bin" plan --tasks 'fix a.py|fix b.py' --max-per-pool 1 --quota-json qa_alias.json >qa_alias_txt
+case "$(cat qa_alias_txt)" in *"task #1 builder assigned to red-risk pool"*) cat qa_alias_txt >&2; exit 1 ;; *"green (70.0%)"*"red (10.0%)"*"WARN: task #2 builder assigned to red-risk pool 'bad'"*) ;; *) cat qa_alias_txt >&2; exit 1 ;; esac
+"$bin" plan --tasks 'fix a.py|fix b.py' --max-per-pool 1 --quota-json qa_alias.json --compact >qa_alias_compact
+case "$(cat qa_alias_compact)" in *"task #1 builder assigned to red-risk pool"*) cat qa_alias_compact >&2; exit 1 ;; *"@good "*"@bad "*"WARN: task #2 builder assigned to red-risk pool 'bad'"*) ;; *) cat qa_alias_compact >&2; exit 1 ;; esac
+checks=$((checks + 2))
+
+# QA-2c. Reverse collision control: account_pool="foo" vs instance_id="foo" with account_pool="bar" (zero cross-contamination).
+cat >qa_rev_collision.json <<'EOF'
+{"entries":[
+{"instance_id":"foo","account_pool":"bar","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70},
+{"instance_id":"other","account_pool":"foo","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":10}
+]}
+EOF
+"$bin" plan --tasks 'fix a.py|fix b.py' --max-per-pool 1 --quota-json qa_rev_collision.json --json >qa_rev_json
+check_sql "json_extract(readfile('qa_rev_json'),'$.assignments[0].builder.shared_pool')='bar' AND json_extract(readfile('qa_rev_json'),'$.assignments[0].builder.risk')='green' AND json_extract(readfile('qa_rev_json'),'$.assignments[0].builder.headroom_pct')=70"
+check_sql "json_extract(readfile('qa_rev_json'),'$.assignments[1].builder.shared_pool')='foo' AND json_extract(readfile('qa_rev_json'),'$.assignments[1].builder.risk')='red' AND json_extract(readfile('qa_rev_json'),'$.assignments[1].builder.headroom_pct')=10 AND json_array_length(readfile('qa_rev_json'),'$.warnings')=1 AND instr(json_extract(readfile('qa_rev_json'),'$.warnings[0]'),'red-risk pool ''foo''')>0"
+"$bin" plan --tasks 'fix a.py|fix b.py' --max-per-pool 1 --quota-json qa_rev_collision.json >qa_rev_txt
+case "$(cat qa_rev_txt)" in *"task #1 builder assigned to red-risk pool"*) cat qa_rev_txt >&2; exit 1 ;; *"green (70.0%)"*"red (10.0%)"*"WARN: task #2 builder assigned to red-risk pool 'foo'"*) ;; *) cat qa_rev_txt >&2; exit 1 ;; esac
+"$bin" plan --tasks 'fix a.py|fix b.py' --max-per-pool 1 --quota-json qa_rev_collision.json --compact >qa_rev_compact
+case "$(cat qa_rev_compact)" in *"task #1 builder assigned to red-risk pool"*) cat qa_rev_compact >&2; exit 1 ;; *"@bar "*"@foo "*"WARN: task #2 builder assigned to red-risk pool 'foo'"*) ;; *) cat qa_rev_compact >&2; exit 1 ;; esac
+checks=$((checks + 2))
+
 printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3 and QA Audit checks passed\n'
 printf 'PASS %s release checks\n' "$checks"

@@ -119,6 +119,8 @@ pub struct InstanceConfig {
     pub provider_instance_id: str = "",
     @std.Json(omit_empty)
     pub shared_with: str = "",
+    @std.Json(omit_empty)
+    pub account_pool: str = "",
 }
 
 @derive(std.Eq, std.Json)

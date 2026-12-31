@@ -1684,3 +1684,145 @@ test "qa_audit_shared_pool_mixed_headroom_overflow_and_text_json_parity" {
         assert healthy_txt.contains("green (60.0%)")
     }
 }
+
+test "qa_recheck1_pool_identity_account_pool_synth_and_alias_isolation" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        let tasks2: Vec<PlanTaskInput> = [
+            PlanTaskInput { task: "fix a.py" },
+            PlanTaskInput { task: "fix b.py" },
+        ]
+
+        // 1. Exact Astra Re-Check #1 repro (share.json):
+        // Synthesized instances from --quota-json MUST preserve account_pool="p" so a and b share ONE pool at 10% (red),
+        // Task #1 gets pool "p" with red-risk overflow warning, and Task #2 hits capacity_exceeded.
+        let q_share = r#"{"entries":[
+            {"instance_id":"a","provider":"codex","model":"gpt-6.1-sol","account_pool":"p","quota_source":"snapshot","headroom_pct":10},
+            {"instance_id":"b","provider":"codex","model":"gpt-6.3-astra","account_pool":"p","quota_source":"snapshot","headroom_pct":95}
+        ]}"#
+        write_fixture("/qa_recheck1/share.json", q_share)?
+        let snap_share = load_mapped_quota("/qa_recheck1/share.json", .None)?
+        let rep_share = run_wave_plan(
+            tasks2, false, 1u64, "", "", "", .Some(snap_share.clone()), .None, Vec.new<InstanceConfig>(), SkillMatrix {}, UsageSnapshot {},
+        )
+        assert rep_share.pools.len() == 1u64
+        assert rep_share.pools[0u64].shared_pool == "p"
+        assert rep_share.pools[0u64].headroom_pct == .Some(10.0)
+        assert rep_share.pools[0u64].projected_headroom_pct == .Some(0.0)
+        assert rep_share.pools[0u64].risk == "red"
+        assert rep_share.pools[0u64].assigned_builders == 1u64
+        assert rep_share.assignments.len() == 2u64
+        assert rep_share.assignments[0u64].builder.shared_pool == "p"
+        assert rep_share.assignments[0u64].builder.headroom_pct == .Some(10.0)
+        assert rep_share.assignments[0u64].builder.risk == "red"
+        assert rep_share.assignments[1u64].builder.model == ""
+        assert rep_share.assignments[1u64].builder.status == "capacity_exceeded"
+        assert rep_share.warnings.len() == 2u64
+        assert rep_share.warnings[0u64].contains("task #1 builder assigned to red-risk pool 'p'")
+        assert rep_share.warnings[1u64].contains("task #2 builder unassigned (capacity_exceeded)")
+
+        // JSON, text, and compact parity for share.json via CLI dispatch.
+        let share_txt = format_plan_report(rep_share, false)
+        assert share_txt.contains("across 1 pool(s)")
+        assert share_txt.contains("red (10.0%)")
+        assert share_txt.contains("(capacity_exceeded)")
+        assert share_txt.contains("WARN: task #1 builder assigned to red-risk pool 'p'")
+        assert share_txt.contains("WARN: task #2 builder unassigned (capacity_exceeded)")
+        let share_compact = format_plan_report(rep_share, true)
+        assert share_compact.contains("@p ")
+        assert share_compact.contains("(capacity_exceeded)")
+        assert share_compact.contains("WARN: task #1 builder assigned to red-risk pool 'p'")
+        assert share_compact.contains("WARN: task #2 builder unassigned (capacity_exceeded)")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["plan", "--tasks", "fix a.py|fix b.py", "--max-per-pool", "1", "--quota-json", "/qa_recheck1/share.json", "--json"]) == 0u8
+        let cli_share = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert cli_share.pools.len() == 1u64 && cli_share.pools[0u64].shared_pool == "p"
+        assert cli_share.pools[0u64].risk == "red" && cli_share.pools[0u64].headroom_pct == .Some(10.0)
+        assert cli_share.assignments[0u64].builder.shared_pool == "p" && cli_share.assignments[0u64].builder.risk == "red"
+        assert cli_share.assignments[1u64].builder.status == "capacity_exceeded"
+
+        // Explicit policy account_pools override still beats entry.account_pool.
+        let pol = PolicyConfig {}
+        pol.account_pools.insert("b", "p2")
+        let rep_override = run_wave_plan(
+            tasks2, false, 1u64, "", "", "", .Some(snap_share), .Some(pol), Vec.new<InstanceConfig>(), SkillMatrix {}, UsageSnapshot {},
+        )
+        assert rep_override.pools.len() == 2u64
+        assert rep_override.assignments[0u64].builder.shared_pool == "p2"
+        assert rep_override.assignments[0u64].builder.risk == "green"
+        assert rep_override.assignments[0u64].builder.headroom_pct == .Some(95.0)
+        assert rep_override.assignments[1u64].builder.shared_pool == "p"
+        assert rep_override.assignments[1u64].builder.risk == "red"
+        assert rep_override.assignments[1u64].builder.headroom_pct == .Some(10.0)
+        assert rep_override.warnings.len() == 1u64
+
+        // 2. Exact Astra Re-Check #1 repro (alias.json):
+        // instance_id="bad" with provider_instance_id="good" (70%) MUST NOT inherit pool "bad" (10%) from instance_id="other"!
+        let q_alias = r#"{"entries":[
+            {"instance_id":"bad","provider_instance_id":"good","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70},
+            {"instance_id":"other","provider_instance_id":"bad","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":10}
+        ]}"#
+        write_fixture("/qa_recheck1/alias.json", q_alias)?
+        let snap_alias = load_mapped_quota("/qa_recheck1/alias.json", .None)?
+        let rep_alias = run_wave_plan(
+            tasks2, false, 1u64, "", "", "", .Some(snap_alias), .None, Vec.new<InstanceConfig>(), SkillMatrix {}, UsageSnapshot {},
+        )
+        assert rep_alias.pools.len() == 2u64
+        assert rep_alias.assignments[0u64].builder.shared_pool == "good"
+        assert rep_alias.assignments[0u64].builder.risk == "green"
+        assert rep_alias.assignments[0u64].builder.headroom_pct == .Some(70.0)
+        assert rep_alias.assignments[1u64].builder.shared_pool == "bad"
+        assert rep_alias.assignments[1u64].builder.risk == "red"
+        assert rep_alias.assignments[1u64].builder.headroom_pct == .Some(10.0)
+        assert rep_alias.warnings.len() == 1u64
+        assert rep_alias.warnings[0u64].contains("task #2 builder assigned to red-risk pool 'bad'")
+        for p in rep_alias.pools {
+            if p.shared_pool == "good" {
+                assert p.risk == "green" && p.headroom_pct == .Some(70.0) && p.projected_headroom_pct == .Some(60.0)
+            } else if p.shared_pool == "bad" {
+                assert p.risk == "red" && p.headroom_pct == .Some(10.0) && p.projected_headroom_pct == .Some(0.0)
+            } else {
+                assert false
+            }
+        }
+        let alias_txt = format_plan_report(rep_alias, false)
+        assert alias_txt.contains("green (70.0%)")
+        assert alias_txt.contains("red (10.0%)")
+        assert alias_txt.contains("WARN: task #2 builder assigned to red-risk pool 'bad'")
+        assert !alias_txt.contains("task #1 builder assigned to red-risk pool")
+        let alias_compact = format_plan_report(rep_alias, true)
+        assert alias_compact.contains("@good ") && alias_compact.contains("@bad ")
+        assert alias_compact.contains("WARN: task #2 builder assigned to red-risk pool 'bad'")
+        assert !alias_compact.contains("task #1 builder assigned to red-risk pool")
+
+        // 3. Reverse collision control: account_pool="foo" vs another entry's instance_id="foo" with account_pool="bar"
+        // plus heavy burn/429s on pool "foo" -> ZERO cross-contamination onto pool "bar"!
+        let q_rev = r#"{"entries":[
+            {"instance_id":"foo","account_pool":"bar","provider":"claude","model":"claude-opus-5-6","quota_source":"snapshot","headroom_pct":70},
+            {"instance_id":"other","account_pool":"foo","provider":"codex","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":10,"burn_tokens_per_min":250000,"recent_429":3}
+        ]}"#
+        write_fixture("/qa_recheck1/rev_collision.json", q_rev)?
+        let snap_rev = load_mapped_quota("/qa_recheck1/rev_collision.json", .None)?
+        let rep_rev = run_wave_plan(
+            tasks2, false, 1u64, "", "", "", .Some(snap_rev), .None, Vec.new<InstanceConfig>(), SkillMatrix {}, UsageSnapshot {},
+        )
+        assert rep_rev.pools.len() == 2u64
+        assert rep_rev.assignments[0u64].builder.shared_pool == "bar"
+        assert rep_rev.assignments[0u64].builder.risk == "green"
+        assert rep_rev.assignments[0u64].builder.headroom_pct == .Some(70.0)
+        assert rep_rev.assignments[1u64].builder.shared_pool == "foo"
+        assert rep_rev.assignments[1u64].builder.risk == "red"
+        assert rep_rev.assignments[1u64].builder.headroom_pct == .Some(10.0)
+        assert rep_rev.warnings.len() == 1u64
+        assert rep_rev.warnings[0u64].contains("task #2 builder assigned to red-risk pool 'foo'")
+        for p in rep_rev.pools {
+            if p.shared_pool == "bar" {
+                assert p.risk == "green" && p.headroom_pct == .Some(70.0) && p.burn_tokens_per_min == 0.0
+            } else if p.shared_pool == "foo" {
+                assert p.risk == "red" && p.headroom_pct == .Some(10.0) && p.burn_tokens_per_min >= 250000.0
+            } else {
+                assert false
+            }
+        }
+    }
+}

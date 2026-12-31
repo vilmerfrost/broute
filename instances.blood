@@ -101,6 +101,7 @@ pub fn parse_instances_toml(text: str) -> Vec<InstanceConfig> needs { std.sys.En
     let cur_tags: Vec<str> = Vec.new<str>()
     let cur_enabled: bool = true
     let cur_prov_inst: str = ""
+    let cur_account_pool: str = ""
 
     for raw_line in text.lines() {
         let line = strip_toml_comment(raw_line)
@@ -116,6 +117,7 @@ pub fn parse_instances_toml(text: str) -> Vec<InstanceConfig> needs { std.sys.En
                     role_tags: cur_tags,
                     enabled: cur_enabled,
                     provider_instance_id: cur_prov_inst.clone(),
+                    account_pool: cur_account_pool.clone(),
                 })
                 cur_id = ""
                 cur_prov = ""
@@ -123,6 +125,7 @@ pub fn parse_instances_toml(text: str) -> Vec<InstanceConfig> needs { std.sys.En
                 cur_tags = Vec.new<str>()
                 cur_enabled = true
                 cur_prov_inst = ""
+                cur_account_pool = ""
             }
             let raw: [u8] = line
             let hdr = std.text.from_utf8_lossy(raw[2..raw.len() - 2u64]).trim()
@@ -142,6 +145,8 @@ pub fn parse_instances_toml(text: str) -> Vec<InstanceConfig> needs { std.sys.En
                     cur_tags = parse_toml_string_array(v)
                 } else if k == "provider_instance_id" || k == "t3_instance" || k == "label" {
                     cur_prov_inst = unquote_toml_str(v)
+                } else if k == "account_pool" || k == "shared_pool" {
+                    cur_account_pool = unquote_toml_str(v)
                 } else if k == "enabled" {
                     let lv = unquote_toml_str(v)
                     cur_enabled = !(lv == "false" || lv == "FALSE" || lv == "0")
@@ -159,6 +164,7 @@ pub fn parse_instances_toml(text: str) -> Vec<InstanceConfig> needs { std.sys.En
             role_tags: cur_tags,
             enabled: cur_enabled,
             provider_instance_id: cur_prov_inst,
+            account_pool: cur_account_pool,
         })
     }
 
@@ -179,6 +185,8 @@ pub fn load_instances_file(path: str) -> Vec<InstanceConfig> needs { std.sys.Env
                 role_tags: inst.role_tags.clone(),
                 enabled: inst.enabled,
                 provider_instance_id: inst.provider_instance_id.clone(),
+                shared_with: inst.shared_with.clone(),
+                account_pool: inst.account_pool.clone(),
             })
         }
         return out
@@ -405,6 +413,7 @@ pub fn clone_instances(src: Vec<InstanceConfig>) -> Vec<InstanceConfig> {
             enabled: inst.enabled,
             provider_instance_id: inst.provider_instance_id.clone(),
             shared_with: inst.shared_with.clone(),
+            account_pool: inst.account_pool.clone(),
         })
     }
     out
@@ -717,6 +726,7 @@ pub fn annotate_instance_labels(
             enabled: inst.enabled,
             provider_instance_id: label,
             shared_with: inst.shared_with.clone(),
+            account_pool: inst.account_pool.clone(),
         })
     }
     out
@@ -724,7 +734,9 @@ pub fn annotate_instance_labels(
 
 priv fn launcher_pool(inst: InstanceConfig, policy: Option<PolicyConfig>) -> str {
     let mapped = pool_override(policy, inst.provider_instance_id, inst.id)
-    if mapped != "" || inst.shared_with == "" { return mapped }
+    if mapped != "" { return mapped }
+    if inst.account_pool != "" { return inst.account_pool.clone() }
+    if inst.shared_with == "" { return "" }
     let owner = pool_override(policy, inst.shared_with, inst.shared_with)
     if owner != "" { owner } else { default_pool(inst.shared_with, inst.provider) }
 }
@@ -744,8 +756,7 @@ pub fn share_pool_quota(mut quota: Option<QuotaSnapshot>, instances: Vec<Instanc
         let source = ""
         for e in snapshot.entries {
             if e.instance_id == inst.id { source = ""; break }
-            let other = if e.provider_instance_id != "" { e.provider_instance_id.clone() } else { e.instance_id.clone() }
-            let key = if e.account_pool != "" { e.account_pool.clone() } else { default_pool(other, e.provider) }
+            let key = effective_entry_pool(e, policy)
             if source == "" && pool == key { source = e.instance_id.clone() }
         }
         if source == "" { continue }
@@ -755,6 +766,7 @@ pub fn share_pool_quota(mut quota: Option<QuotaSnapshot>, instances: Vec<Instanc
             let row = e.clone()
             row.instance_id = inst.id.clone()
             row.provider_instance_id = inst.provider_instance_id.clone()
+            if row.account_pool == "" { row.account_pool = pool.clone() }
             rows.push(move row)
         }
         for row in move rows { snapshot.entries.push(move row) }

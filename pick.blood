@@ -238,10 +238,24 @@ priv fn build_effective_instances(
         if !inst.enabled { continue }
         if !instance_has_tag(inst, required_tag) { continue }
         if seen_ids.insert(inst.id.clone()) {
+            let prov_inst = inst.provider_instance_id.clone()
+            let acc_pool = inst.account_pool.clone()
+            if quota is .Some(snap) {
+                for e in snap.entries {
+                    if e.instance_id != inst.id { continue }
+                    if prov_inst == "" && e.provider_instance_id != "" {
+                        prov_inst = e.provider_instance_id.clone()
+                    }
+                    if acc_pool == "" && inst.shared_with == "" && e.account_pool != "" {
+                        acc_pool = e.account_pool.clone()
+                    }
+                }
+            }
             out.push(InstanceConfig {
                 id: inst.id.clone(),
-                provider_instance_id: inst.provider_instance_id.clone(),
+                provider_instance_id: prov_inst,
                 shared_with: inst.shared_with.clone(),
+                account_pool: acc_pool,
                 provider: provider_name(parse_provider(inst.provider)),
                 dir: inst.dir.clone(),
                 role_tags: inst.role_tags.clone(),
@@ -263,6 +277,7 @@ priv fn build_effective_instances(
                 let synth = InstanceConfig {
                     id: e.instance_id.clone(),
                     provider_instance_id: e.provider_instance_id.clone(),
+                    account_pool: e.account_pool.clone(),
                     provider: prov_str,
                     dir: "",
                     role_tags: e.role_tags.clone(),
@@ -271,6 +286,20 @@ priv fn build_effective_instances(
                 if !instance_has_tag(synth, required_tag) { continue }
                 if seen_ids.insert(e.instance_id.clone()) {
                     out.push(synth)
+                } else {
+                    let k = 0u64
+                    while k < out.len() {
+                        if out[k].id == e.instance_id {
+                            if out[k].provider_instance_id == "" && e.provider_instance_id != "" {
+                                out[k].provider_instance_id = e.provider_instance_id.clone()
+                            }
+                            if out[k].account_pool == "" && e.account_pool != "" {
+                                out[k].account_pool = e.account_pool.clone()
+                            }
+                            break
+                        }
+                        k = k + 1u64
+                    }
                 }
             }
         }

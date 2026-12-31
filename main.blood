@@ -160,6 +160,8 @@ priv fn resolve_cli_instances(
                     role_tags: inst.role_tags.clone(),
                     enabled: inst.enabled,
                     provider_instance_id: inst.provider_instance_id.clone(),
+                    shared_with: inst.shared_with.clone(),
+                    account_pool: inst.account_pool.clone(),
                 })
             }
         }
