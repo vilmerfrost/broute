@@ -528,5 +528,55 @@ case "$(cat qa_rev_txt)" in *"task #1 builder assigned to red-risk pool"*) cat q
 case "$(cat qa_rev_compact)" in *"task #1 builder assigned to red-risk pool"*) cat qa_rev_compact >&2; exit 1 ;; *"@bar "*"@foo "*"WARN: task #2 builder assigned to red-risk pool 'foo'"*) ;; *) cat qa_rev_compact >&2; exit 1 ;; esac
 checks=$((checks + 2))
 
+# QA-3a. Astra Re-Check #2 Repro A (partial metadata on synthesized instances + burn/429 isolation).
+cat >qa_partial.json <<'EOF'
+{"entries":[
+{"instance_id":"a","model":"gpt-6.1-sol","quota_source":"snapshot","headroom_pct":10,"burn_tokens_per_min":250000,"recent_429":3},
+{"instance_id":"a","model":"gpt-6.3-astra","account_pool":"p","quota_source":"snapshot","headroom_pct":95},
+{"instance_id":"b","model":"gpt-6.3-astra","account_pool":"a","quota_source":"snapshot","headroom_pct":70}
+]}
+EOF
+"$bin" plan --tasks 'fix a.py|fix b.py' --max-per-pool 1 --quota-json qa_partial.json --json >qa_partial_json
+check_sql "json_array_length(readfile('qa_partial_json'),'$.pools')=2 AND json_extract(readfile('qa_partial_json'),'$.assignments[0].builder.shared_pool')='a' AND json_extract(readfile('qa_partial_json'),'$.assignments[0].builder.risk')='green' AND json_extract(readfile('qa_partial_json'),'$.assignments[0].builder.headroom_pct')=70"
+check_sql "json_extract(readfile('qa_partial_json'),'$.assignments[1].builder.shared_pool')='p' AND json_extract(readfile('qa_partial_json'),'$.assignments[1].builder.risk')='red' AND json_extract(readfile('qa_partial_json'),'$.assignments[1].builder.headroom_pct')=10 AND json_array_length(readfile('qa_partial_json'),'$.warnings')=1 AND instr(json_extract(readfile('qa_partial_json'),'$.warnings[0]'),'task #2 builder assigned to red-risk pool ''p''')>0"
+check_sql "(SELECT json_extract(value,'$.burn_tokens_per_min') FROM json_each(readfile('qa_partial_json'),'$.pools') WHERE json_extract(value,'$.shared_pool')='a')=0 AND (SELECT json_extract(value,'$.burn_tokens_per_min') FROM json_each(readfile('qa_partial_json'),'$.pools') WHERE json_extract(value,'$.shared_pool')='p')>=250000"
+"$bin" plan --tasks 'fix a.py|fix b.py' --max-per-pool 1 --quota-json qa_partial.json >qa_partial_txt
+case "$(cat qa_partial_txt)" in *"task #1 builder assigned to red-risk pool"*) cat qa_partial_txt >&2; exit 1 ;; *"green (70.0%)"*"red (10.0%)"*"WARN: task #2 builder assigned to red-risk pool 'p'"*) ;; *) cat qa_partial_txt >&2; exit 1 ;; esac
+"$bin" plan --tasks 'fix a.py|fix b.py' --max-per-pool 1 --quota-json qa_partial.json --compact >qa_partial_compact
+case "$(cat qa_partial_compact)" in *"task #1 builder assigned to red-risk pool"*) cat qa_partial_compact >&2; exit 1 ;; *"@a "*"@p "*"WARN: task #2 builder assigned to red-risk pool 'p'"*) ;; *) cat qa_partial_compact >&2; exit 1 ;; esac
+cat >qa_partial_report.json <<'EOF'
+{"version":"0.8.0","window_hours":5,"weekly_days":7,"generated_at":"2026-01-01T00:00:00Z","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1.0,"entries":[
+{"instance_id":"a","model":"gpt-6.1-sol","quota_source":"snapshot","headroom_pct":10,"burn_tokens_per_min":250000,"recent_429":3},
+{"instance_id":"a","model":"gpt-6.3-astra","account_pool":"p","quota_source":"snapshot","headroom_pct":95},
+{"instance_id":"b","model":"gpt-6.3-astra","account_pool":"a","quota_source":"snapshot","headroom_pct":70}
+]}
+EOF
+"$bin" quota --no-supersede --merge-quota qa_partial_report.json --json >qa_partial_quota_json
+check_sql "json_array_length(readfile('qa_partial_quota_json'),'$.accounts')=2 AND (SELECT json_extract(value,'$.risk') FROM json_each(readfile('qa_partial_quota_json'),'$.accounts') WHERE json_extract(value,'$.shared_pool')='a')='green' AND (SELECT json_extract(value,'$.burn_tokens_per_min') FROM json_each(readfile('qa_partial_quota_json'),'$.accounts') WHERE json_extract(value,'$.shared_pool')='a')=0 AND (SELECT json_extract(value,'$.risk') FROM json_each(readfile('qa_partial_quota_json'),'$.accounts') WHERE json_extract(value,'$.shared_pool')='p')='red'"
+checks=$((checks + 2))
+
+# QA-3b. Astra Re-Check #2 Repro B (explicit --instances mapping + raw --quota-json).
+cat >qa_instances.json <<'EOF'
+{"instances":[{"id":"a","provider":"codex","dir":"a","account_pool":"p"},{"id":"b","provider":"codex","dir":"b","account_pool":"a"}]}
+EOF
+cat >qa_raw.json <<'EOF'
+{"entries":[{"instance_id":"a","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":10},{"instance_id":"b","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":70}]}
+EOF
+"$bin" plan --instances qa_instances.json --quota-json qa_raw.json --tasks 'fix a.py|fix b.py' --max-per-pool 1 --json >qa_raw_json
+check_sql "json_array_length(readfile('qa_raw_json'),'$.pools')=2 AND json_extract(readfile('qa_raw_json'),'$.assignments[0].builder.shared_pool')='a' AND json_extract(readfile('qa_raw_json'),'$.assignments[0].builder.risk')='green' AND json_extract(readfile('qa_raw_json'),'$.assignments[0].builder.headroom_pct')=70"
+check_sql "json_extract(readfile('qa_raw_json'),'$.assignments[1].builder.shared_pool')='p' AND json_extract(readfile('qa_raw_json'),'$.assignments[1].builder.risk')='red' AND json_extract(readfile('qa_raw_json'),'$.assignments[1].builder.headroom_pct')=10 AND json_array_length(readfile('qa_raw_json'),'$.warnings')=1 AND instr(json_extract(readfile('qa_raw_json'),'$.warnings[0]'),'task #2 builder assigned to red-risk pool ''p''')>0"
+"$bin" plan --instances qa_instances.json --quota-json qa_raw.json --tasks 'fix a.py|fix b.py' --max-per-pool 1 >qa_raw_txt
+case "$(cat qa_raw_txt)" in *"task #1 builder assigned to red-risk pool"*) cat qa_raw_txt >&2; exit 1 ;; *"green (70.0%)"*"red (10.0%)"*"WARN: task #2 builder assigned to red-risk pool 'p'"*) ;; *) cat qa_raw_txt >&2; exit 1 ;; esac
+"$bin" plan --instances qa_instances.json --quota-json qa_raw.json --tasks 'fix a.py|fix b.py' --max-per-pool 1 --compact >qa_raw_compact
+case "$(cat qa_raw_compact)" in *"task #1 builder assigned to red-risk pool"*) cat qa_raw_compact >&2; exit 1 ;; *"@a "*"@p "*"WARN: task #2 builder assigned to red-risk pool 'p'"*) ;; *) cat qa_raw_compact >&2; exit 1 ;; esac
+"$bin" pick --instances qa_instances.json --quota-json qa_raw.json --task 'fix a.py' --json >qa_raw_pick_json
+check_sql "json_extract(readfile('qa_raw_pick_json'),'$.instance_id')='b' AND json_extract(readfile('qa_raw_pick_json'),'$.shared_pool')='a' AND json_extract(readfile('qa_raw_pick_json'),'$.quota_headroom_pct')=70"
+cat >qa_raw_report.json <<'EOF'
+{"version":"0.8.0","window_hours":5,"weekly_days":7,"generated_at":"2026-01-01T00:00:00Z","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1.0,"entries":[{"instance_id":"a","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":10},{"instance_id":"b","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":70}]}
+EOF
+"$bin" quota --instances qa_instances.json --merge-quota qa_raw_report.json --json >qa_raw_quota_json
+check_sql "json_array_length(readfile('qa_raw_quota_json'),'$.accounts')=2 AND (SELECT json_extract(value,'$.risk') FROM json_each(readfile('qa_raw_quota_json'),'$.accounts') WHERE json_extract(value,'$.shared_pool')='a')='green' AND (SELECT json_extract(value,'$.headroom_pct') FROM json_each(readfile('qa_raw_quota_json'),'$.accounts') WHERE json_extract(value,'$.shared_pool')='a')=70 AND (SELECT json_extract(value,'$.risk') FROM json_each(readfile('qa_raw_quota_json'),'$.accounts') WHERE json_extract(value,'$.shared_pool')='p')='red' AND (SELECT json_extract(value,'$.headroom_pct') FROM json_each(readfile('qa_raw_quota_json'),'$.accounts') WHERE json_extract(value,'$.shared_pool')='p')=10"
+checks=$((checks + 2))
+
 printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3 and QA Audit checks passed\n'
 printf 'PASS %s release checks\n' "$checks"

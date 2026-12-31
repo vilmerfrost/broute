@@ -160,6 +160,7 @@ priv fn entry_expired(e: QuotaEntry, now_ns: i64) -> bool {
 priv fn candidate_pool_signals(
     quota: Option<QuotaSnapshot>,
     policy: Option<PolicyConfig>,
+    pool_map: PoolIdentityMap,
     c: PickCandidate,
     now_ns: i64,
 ) -> (f64, u64, f64, bool, u64) {
@@ -172,7 +173,7 @@ priv fn candidate_pool_signals(
     let pool_429 = 0u64
     let found = false
     for e in snap.entries {
-        let epk = effective_entry_pool(e, policy)
+        let epk = effective_entry_pool(e, policy, pool_map)
         let pool_match = pk != "" && epk == pk
         let fallback_match = c.instance_id == "" && c.shared_pool == ""
             && e.instance_id == "" && e.account_pool == ""
@@ -254,6 +255,7 @@ priv fn pool_known_headroom(
     candidates: Vec<PickCandidate>,
     quota: Option<QuotaSnapshot>,
     policy: Option<PolicyConfig>,
+    pool_map: PoolIdentityMap,
     now_ns: i64,
 ) -> Map<str, f64> {
     let mins = Map.new<str, f64>()
@@ -274,7 +276,7 @@ priv fn pool_known_headroom(
             let st = quota_status(e.quota_source, e.headroom_pct, e.cooldown_active)
             if st == "unknown" { continue }
             let h = round2(std.num.clamp(e.headroom_pct, 0.0, 100.0))
-            let pk = effective_entry_pool(e, policy)
+            let pk = effective_entry_pool(e, policy, pool_map)
             if pk == "" { continue }
             if mins.lookup(pk) is .Some(cur) {
                 if h < cur { mins.insert(pk, h) }
@@ -303,10 +305,11 @@ priv fn candidate_pool_metrics(
     pool_mins: Map<str, f64>,
     quota: Option<QuotaSnapshot>,
     policy: Option<PolicyConfig>,
+    pool_map: PoolIdentityMap,
     now_ns: i64,
 ) -> EffectivePoolHealth {
     let eff_h = effective_pool_headroom(c, pool_mins)
-    let (burn, tok5, entry_cap5, pool_cooldown, pool_429) = candidate_pool_signals(quota, policy, c, now_ns)
+    let (burn, tok5, entry_cap5, pool_cooldown, pool_429) = candidate_pool_signals(quota, policy, pool_map, c, now_ns)
     let cap5 = if entry_cap5 > 0.0 { entry_cap5 } else { model_soft_caps(c.model).0 }
     let eff_cooldown = c.cooldown_active || pool_cooldown
     let eff_429 = std.num.max(c.recent_429, pool_429)
@@ -367,6 +370,7 @@ priv fn pick_wave_slot(
     pool_loads: Map<str, u64>,
     quota: Option<QuotaSnapshot>,
     policy: Option<PolicyConfig>,
+    pool_map: PoolIdentityMap,
     max_per_pool: u64,
     exclude_family_of: str,
     now_ns: i64,
@@ -393,7 +397,7 @@ priv fn pick_wave_slot(
         eligible
     }
 
-    let pool_mins = pool_known_headroom(candidates, quota, policy, now_ns)
+    let pool_mins = pool_known_headroom(candidates, quota, policy, pool_map, now_ns)
     let best_idx = 0u64
     let best_health = EffectivePoolHealth {}
     let best_critical = true
@@ -405,7 +409,7 @@ priv fn pick_wave_slot(
         let c = pool_set[i]
         let pk = effective_pool_key(c)
         let load = pool_loads.lookup(pk) ?? 0u64
-        let health = candidate_pool_metrics(c, pool_mins, quota, policy, now_ns)
+        let health = candidate_pool_metrics(c, pool_mins, quota, policy, pool_map, now_ns)
         let critical = pool_is_critical(health.headroom_pct, load, health.risk)
         let val = wave_candidate_score(c, health.headroom_pct, load, health.burn_tokens_per_min, health.risk)
         let hr = health.headroom_pct ?? 50.0
@@ -508,6 +512,7 @@ pub fn run_wave_plan(
 ) -> PlanReport needs { std.sys.Env, std.sys.Clock } {
     let timer = std.time.Timer.start()
     let now_ns = std.time.wall_ns()
+    let pool_map = build_pool_identity_map(instances, quota, policy)
     let pool_loads = Map.new<str, u64>()
     let pool_idx = Map.new<str, u64>()
     let pools = Vec.new<PlanPoolSummary>()
@@ -532,7 +537,7 @@ pub fn run_wave_plan(
             matrix,
             req,
         )
-        let (chosen_opt, chosen_health, note) = pick_wave_slot(picked.candidates, pool_loads, quota, policy, max_per_pool, "", now_ns)
+        let (chosen_opt, chosen_health, note) = pick_wave_slot(picked.candidates, pool_loads, quota, policy, pool_map, max_per_pool, "", now_ns)
         let builder = match chosen_opt {
             .Some(c) => {
                 let (eff_headroom, risk) = record_pool_use(mut pools, mut pool_idx, mut pool_loads, c, chosen_health, false)
@@ -588,7 +593,7 @@ pub fn run_wave_plan(
                 matrix,
                 qa_req,
             )
-            let (qa_opt, qa_health, qa_note) = pick_wave_slot(qa_pick.candidates, pool_loads, quota, policy, max_per_pool, builder.model, now_ns)
+            let (qa_opt, qa_health, qa_note) = pick_wave_slot(qa_pick.candidates, pool_loads, quota, policy, pool_map, max_per_pool, builder.model, now_ns)
             match qa_opt {
                 .Some(qc) => {
                     let (qheadroom, qrisk) = record_pool_use(mut pools, mut pool_idx, mut pool_loads, qc, qa_health, true)

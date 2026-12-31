@@ -1826,3 +1826,244 @@ test "qa_recheck1_pool_identity_account_pool_synth_and_alias_isolation" {
         }
     }
 }
+
+test "qa_recheck2_single_source_of_truth_pool_identity_partial_and_instances" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        let tasks2: Vec<PlanTaskInput> = [
+            PlanTaskInput { task: "fix a.py" },
+            PlanTaskInput { task: "fix b.py" },
+        ]
+
+        // 1. Exact Astra Re-Check #2 Repro A (partial metadata on synthesized instances):
+        // Row 0 omits account_pool for instance "a", Row 1 sets account_pool="p" for "a",
+        // Row 2 sets account_pool="a" for "b".
+        // Expected: Task 1 -> pool "a" (green, 70%), Task 2 -> pool "p" (red, 10%, 1 warning).
+        let q_partial = r#"{"entries":[
+            {"instance_id":"a","model":"gpt-6.1-sol","quota_source":"snapshot","headroom_pct":10},
+            {"instance_id":"a","model":"gpt-6.3-astra","account_pool":"p","quota_source":"snapshot","headroom_pct":95},
+            {"instance_id":"b","model":"gpt-6.3-astra","account_pool":"a","quota_source":"snapshot","headroom_pct":70}
+        ]}"#
+        write_fixture("/qa_recheck2/partial.json", q_partial)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["plan", "--tasks", "fix a.py|fix b.py", "--max-per-pool", "1", "--quota-json", "/qa_recheck2/partial.json", "--json"]) == 0u8
+        let cli_partial = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert cli_partial.pools.len() == 2u64
+        assert cli_partial.assignments[0u64].builder.shared_pool == "a"
+        assert cli_partial.assignments[0u64].builder.risk == "green"
+        assert cli_partial.assignments[0u64].builder.headroom_pct == .Some(70.0)
+        assert cli_partial.assignments[1u64].builder.shared_pool == "p"
+        assert cli_partial.assignments[1u64].builder.risk == "red"
+        assert cli_partial.assignments[1u64].builder.headroom_pct == .Some(10.0)
+        assert cli_partial.warnings.len() == 1u64
+        assert cli_partial.warnings[0u64].contains("task #2 builder assigned to red-risk pool 'p'")
+
+        let partial_txt = format_plan_report(cli_partial, false)
+        assert partial_txt.contains("green (70.0%)")
+        assert partial_txt.contains("red (10.0%)")
+        assert partial_txt.contains("WARN: task #2 builder assigned to red-risk pool 'p'")
+        assert !partial_txt.contains("task #1 builder assigned to red-risk pool")
+        let partial_compact = format_plan_report(cli_partial, true)
+        assert partial_compact.contains("@a ") && partial_compact.contains("@p ")
+        assert partial_compact.contains("WARN: task #2 builder assigned to red-risk pool 'p'")
+        assert !partial_compact.contains("task #1 builder assigned to red-risk pool")
+
+        // 1b. Repro A with heavy burn, 429s, and rate_limited on omitted-pool row 0:
+        // ZERO cross-pool leakage onto pool "a" across plan, pick, quota, and MCP!
+        let q_partial_burn = r#"{"entries":[
+            {"instance_id":"a","model":"gpt-6.1-sol","quota_source":"snapshot","headroom_pct":10,"burn_tokens_per_min":250000,"recent_429":3},
+            {"instance_id":"a","model":"gpt-6.3-astra","account_pool":"p","quota_source":"snapshot","headroom_pct":95},
+            {"instance_id":"b","model":"gpt-6.3-astra","account_pool":"a","quota_source":"snapshot","headroom_pct":70}
+        ]}"#
+        write_fixture("/qa_recheck2/partial_burn.json", q_partial_burn)?
+        let snap_pb = load_quota_snapshot("/qa_recheck2/partial_burn.json")?
+        let rep_pb = run_wave_plan(
+            tasks2, false, 1u64, "", "", "", .Some(snap_pb), .None, Vec.new<InstanceConfig>(), SkillMatrix {}, UsageSnapshot {},
+        )
+        assert rep_pb.assignments[0u64].builder.shared_pool == "a" && rep_pb.assignments[0u64].builder.risk == "green"
+        assert rep_pb.assignments[1u64].builder.shared_pool == "p" && rep_pb.assignments[1u64].builder.risk == "red"
+        assert rep_pb.warnings.len() == 1u64
+        for p in rep_pb.pools {
+            if p.shared_pool == "a" {
+                assert p.risk == "green" && p.headroom_pct == .Some(70.0) && p.burn_tokens_per_min == 0.0
+            } else if p.shared_pool == "p" {
+                assert p.risk == "red" && p.headroom_pct == .Some(10.0) && p.burn_tokens_per_min >= 250000.0
+            } else {
+                assert false
+            }
+        }
+
+        // Quota CLI --merge-quota on a QuotaReport with partial metadata keeps pool "p" red/burning and pool "a" green/0-burn.
+        let qrep_partial_burn = r#"{"version":"0.8.0","window_hours":5,"weekly_days":7,"generated_at":"2026-01-01T00:00:00Z","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1.0,"entries":[
+            {"instance_id":"a","model":"gpt-6.1-sol","quota_source":"snapshot","headroom_pct":10,"burn_tokens_per_min":250000,"recent_429":3},
+            {"instance_id":"a","model":"gpt-6.3-astra","account_pool":"p","quota_source":"snapshot","headroom_pct":95},
+            {"instance_id":"b","model":"gpt-6.3-astra","account_pool":"a","quota_source":"snapshot","headroom_pct":70}
+        ]}"#
+        write_fixture("/qa_recheck2/partial_burn_report.json", qrep_partial_burn)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["quota", "--no-supersede", "--merge-quota", "/qa_recheck2/partial_burn_report.json", "--json"]) == 0u8
+        let qrep_pb = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert qrep_pb.accounts.len() == 2u64
+        for acc in qrep_pb.accounts {
+            if acc.shared_pool == "a" {
+                assert acc.risk == "green" && acc.headroom_pct == .Some(70.0) && acc.burn_tokens_per_min == 0.0 && acc.models.len() == 1u64
+            } else if acc.shared_pool == "p" {
+                assert acc.risk == "red" && acc.burn_tokens_per_min >= 250000.0 && acc.models.len() == 2u64
+            } else {
+                assert false
+            }
+        }
+
+        // Rate-limited omitted-pool row 0 blocks pool "p" only, never pool "a" in broute pick.
+        let q_partial_rl = r#"{"entries":[
+            {"instance_id":"a","model":"gpt-6.1-sol","quota_source":"snapshot","headroom_pct":10,"rate_limited":true,"recent_429":2},
+            {"instance_id":"a","model":"gpt-6.3-astra","account_pool":"p","quota_source":"snapshot","headroom_pct":95},
+            {"instance_id":"b","model":"gpt-6.3-astra","account_pool":"a","quota_source":"snapshot","headroom_pct":70}
+        ]}"#
+        write_fixture("/qa_recheck2/partial_rl.json", q_partial_rl)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "fix a.py", "--quota-json", "/qa_recheck2/partial_rl.json", "--json"]) == 0u8
+        let pick_rl = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pick_rl.instance_id == "b" && pick_rl.shared_pool == "a" && pick_rl.status == "ok" && !pick_rl.cooldown_active
+        assert pick_rl.quota_headroom_pct == .Some(70.0)
+
+        // 2. Exact Astra Re-Check #2 Repro B (explicit --instances mapping):
+        let insts_json = r#"{"instances":[
+            {"id":"a","provider":"codex","dir":"/qa_recheck2/a","account_pool":"p"},
+            {"id":"b","provider":"codex","dir":"/qa_recheck2/b","account_pool":"a"}
+        ]}"#
+        let raw_json = r#"{"entries":[
+            {"instance_id":"a","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":10,"burn_tokens_per_min":180000,"recent_429":2},
+            {"instance_id":"b","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":70}
+        ]}"#
+        write_fixture("/qa_recheck2/instances.json", insts_json)?
+        write_fixture("/qa_recheck2/raw.json", raw_json)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["plan", "--instances", "/qa_recheck2/instances.json", "--quota-json", "/qa_recheck2/raw.json", "--tasks", "fix a.py|fix b.py", "--max-per-pool", "1", "--json"]) == 0u8
+        let cli_raw = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert cli_raw.pools.len() == 2u64
+        assert cli_raw.assignments[0u64].builder.shared_pool == "a"
+        assert cli_raw.assignments[0u64].builder.risk == "green"
+        assert cli_raw.assignments[0u64].builder.headroom_pct == .Some(70.0)
+        assert cli_raw.assignments[1u64].builder.shared_pool == "p"
+        assert cli_raw.assignments[1u64].builder.risk == "red"
+        assert cli_raw.assignments[1u64].builder.headroom_pct == .Some(10.0)
+        assert cli_raw.warnings.len() == 1u64
+        assert cli_raw.warnings[0u64].contains("task #2 builder assigned to red-risk pool 'p'")
+        for p in cli_raw.pools {
+            if p.shared_pool == "a" {
+                assert p.risk == "green" && p.headroom_pct == .Some(70.0) && p.burn_tokens_per_min == 0.0
+            } else if p.shared_pool == "p" {
+                assert p.risk == "red" && p.headroom_pct == .Some(10.0) && p.burn_tokens_per_min >= 180000.0
+            } else {
+                assert false
+            }
+        }
+
+        let raw_txt = format_plan_report(cli_raw, false)
+        assert raw_txt.contains("green (70.0%)") && raw_txt.contains("red (10.0%)")
+        assert raw_txt.contains("WARN: task #2 builder assigned to red-risk pool 'p'")
+        assert !raw_txt.contains("task #1 builder assigned to red-risk pool")
+        let raw_compact = format_plan_report(cli_raw, true)
+        assert raw_compact.contains("@a ") && raw_compact.contains("@p ")
+        assert raw_compact.contains("WARN: task #2 builder assigned to red-risk pool 'p'")
+        assert !raw_compact.contains("task #1 builder assigned to red-risk pool")
+
+        // CLI pick & quota --merge-quota on Repro B match plan 100%.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--instances", "/qa_recheck2/instances.json", "--quota-json", "/qa_recheck2/raw.json", "--task", "fix a.py", "--json"]) == 0u8
+        let pick_raw = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pick_raw.instance_id == "b" && pick_raw.shared_pool == "a" && pick_raw.quota_headroom_pct == .Some(70.0)
+
+        let raw_report_json = r#"{"version":"0.8.0","window_hours":5,"weekly_days":7,"generated_at":"2026-01-01T00:00:00Z","files_scanned":1,"bytes_scanned":1,"elapsed_ms":1.0,"entries":[
+            {"instance_id":"a","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":10,"burn_tokens_per_min":180000,"recent_429":2},
+            {"instance_id":"b","model":"gpt-6.3-astra","quota_source":"snapshot","headroom_pct":70}
+        ]}"#
+        write_fixture("/qa_recheck2/raw_report.json", raw_report_json)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["quota", "--instances", "/qa_recheck2/instances.json", "--merge-quota", "/qa_recheck2/raw_report.json", "--json"]) == 0u8
+        let qrep_raw = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert qrep_raw.accounts.len() == 2u64
+        for acc in qrep_raw.accounts {
+            if acc.shared_pool == "a" {
+                assert acc.risk == "green" && acc.headroom_pct == .Some(70.0) && acc.burn_tokens_per_min == 0.0
+            } else if acc.shared_pool == "p" {
+                assert acc.risk == "red" && acc.headroom_pct == .Some(10.0) && acc.burn_tokens_per_min >= 180000.0
+            } else {
+                assert false
+            }
+        }
+
+        // Real local JSONL scan with --instances honors inst.account_pool in broute quota + MCP broute_quota.
+        let ts_now = format_ns_rfc3339(std.time.wall_ns())
+        let codex_log = "{\"timestamp\":\"${ts_now}\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.3-astra\"}}\n{\"timestamp\":\"${ts_now}\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":5000,\"output_tokens\":500}}}}\n"
+        write_fixture("/qa_recheck2/a/s.jsonl", codex_log)?
+        write_fixture("/qa_recheck2/b/s.jsonl", codex_log)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["quota", "--no-cache", "--instances", "/qa_recheck2/instances.json", "--json"]) == 0u8
+        let qrep_live = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert qrep_live.accounts.len() == 2u64
+        let saw_pool_p = false
+        let saw_pool_a = false
+        for acc in qrep_live.accounts {
+            if acc.shared_pool == "p" {
+                assert acc.models.len() == 1u64 && acc.models[0u64].instance_id == "a"
+                saw_pool_p = true
+            } else if acc.shared_pool == "a" {
+                assert acc.models.len() == 1u64 && acc.models[0u64].instance_id == "b"
+                saw_pool_a = true
+            } else {
+                assert false
+            }
+        }
+        assert saw_pool_p && saw_pool_a
+
+        // MCP broute_plan parity for both Repro A (synthesized) and Repro B (explicit cfg.instances).
+        let mcp_synth = McpConfig { stats_path: "", alerts_dir: "", instances: Vec.new<InstanceConfig>(), policy_path: "" }
+        let req_a = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix a.py","fix b.py"],"max_per_pool":1,"quota_json":"/qa_recheck2/partial_burn.json"}}}"#
+        let .Some(resp_a) = handle_mcp_request(mcp_synth, .None, .None, req_a) else { assert false; return }
+        let cur_a = std.json.Cursor.new(resp_a)
+        let arr_a = cur_a.field("result")?.field("content")?
+        let .Some(el_a) = arr_a.next_elem()? else { assert false; return }
+        let txt_a = el_a.field("text")?.as_str()?
+        let mcp_rep_a = std.json.decode<PlanReport>(txt_a)?
+        assert mcp_rep_a.assignments[0u64].builder.shared_pool == "a" && mcp_rep_a.assignments[0u64].builder.risk == "green"
+        assert mcp_rep_a.assignments[1u64].builder.shared_pool == "p" && mcp_rep_a.assignments[1u64].builder.risk == "red"
+        assert mcp_rep_a.warnings.len() == 1u64
+
+        let explicit_insts = load_instances_file("/qa_recheck2/instances.json")?
+        let mcp_inst = McpConfig { stats_path: "", alerts_dir: "", instances: clone_instances(explicit_insts), policy_path: "" }
+        let req_b = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix a.py","fix b.py"],"max_per_pool":1,"quota_json":"/qa_recheck2/raw.json"}}}"#
+        let .Some(resp_b) = handle_mcp_request(mcp_inst, .None, .None, req_b) else { assert false; return }
+        let cur_b = std.json.Cursor.new(resp_b)
+        let arr_b = cur_b.field("result")?.field("content")?
+        let .Some(el_b) = arr_b.next_elem()? else { assert false; return }
+        let txt_b = el_b.field("text")?.as_str()?
+        let mcp_rep_b = std.json.decode<PlanReport>(txt_b)?
+        assert mcp_rep_b.assignments[0u64].builder.shared_pool == "a" && mcp_rep_b.assignments[0u64].builder.risk == "green"
+        assert mcp_rep_b.assignments[1u64].builder.shared_pool == "p" && mcp_rep_b.assignments[1u64].builder.risk == "red"
+        assert mcp_rep_b.warnings.len() == 1u64
+
+        // 3. shared_with chains inherit target's canonical account_pool and stay isolated from unrelated pool named after instance id.
+        let chained_insts: Vec<InstanceConfig> = [
+            InstanceConfig { id: "a", provider: "codex", dir: "/qa_recheck2/a", account_pool: "p" },
+            InstanceConfig { id: "a_launcher", provider: "codex", dir: "", shared_with: "a" },
+            InstanceConfig { id: "b", provider: "codex", dir: "/qa_recheck2/b", account_pool: "a" },
+        ]
+        let pmap = build_pool_identity_map(chained_insts, .None, .None)
+        assert pmap.by_instance.lookup("a") == .Some("p")
+        assert pmap.by_instance.lookup("a_launcher") == .Some("p")
+        assert pmap.by_instance.lookup("b") == .Some("a")
+        // share_pool_quota mirrors "a" -> "a_launcher" (pool "p"), never "a" -> "b" (pool "a").
+        let only_a: Option<QuotaSnapshot> = .Some(QuotaSnapshot { entries: [
+            QuotaEntry { instance_id: "a", provider: "codex", model: "gpt-6.3-astra", quota_source: "snapshot", headroom_pct: 10.0 },
+        ] })
+        share_pool_quota(mut only_a, chained_insts, .None)
+        let .Some(shared_snap) = only_a else { assert false; return }
+        assert shared_snap.entries.len() == 2u64
+        for e in shared_snap.entries {
+            assert e.instance_id == "a" || e.instance_id == "a_launcher"
+            assert e.instance_id != "b"
+        }
+    }
+}

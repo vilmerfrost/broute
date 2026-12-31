@@ -325,17 +325,31 @@ priv fn reading_supersedes(cur: Option<PoolReading>, ns: i64, pct: f64, cooldown
     pct < prev.pct || (pct == prev.pct && cooldown && !prev.cooldown)
 }
 
-priv fn pool_key(e: QuotaEntry) -> str {
-    if e.instance_id == "" { return "model:${quota_model(e.model)}" }
-    let id = if e.provider_instance_id != "" { e.provider_instance_id.clone() } else { e.instance_id.clone() }
-    let pool = if e.account_pool != "" { e.account_pool.clone() } else { default_pool(id, e.provider) }
-    "account:$pool"
+priv fn pool_key_with_map(e: QuotaEntry, policy: Option<PolicyConfig>, pool_map: PoolIdentityMap) -> str {
+    if e.instance_id == "" && e.provider_instance_id == "" {
+        return "model:${quota_model(e.model)}"
+    }
+    "account:${effective_entry_pool(e, policy, pool_map)}"
 }
 
 pub fn collect_account_usage(mut pools: Map<str, AccountPool>, rows: Vec<QuotaEntry>) {
+    let pool_map = build_pool_identity_map(
+        Vec.new<InstanceConfig>(),
+        .Some(QuotaSnapshot { entries: rows.clone() }),
+        .None,
+    )
+    collect_account_usage_with_pools(mut pools, rows, .None, pool_map)
+}
+
+pub fn collect_account_usage_with_pools(
+    mut pools: Map<str, AccountPool>,
+    rows: Vec<QuotaEntry>,
+    policy: Option<PolicyConfig>,
+    pool_map: PoolIdentityMap,
+) {
     let accounted = Set.new<str>()
     for e in rows {
-        let key = pool_key(e)
+        let key = pool_key_with_map(e, policy, pool_map)
         let pooled = e.cap_5h > 0.0 && e.cap_7d > 0.0
         let p = pools.lookup(key) ?? AccountPool {}
         let (c5, c7) = if pooled { (e.cap_5h, e.cap_7d) } else { model_soft_caps(e.model) }
@@ -388,9 +402,23 @@ pub fn collect_account_usage(mut pools: Map<str, AccountPool>, rows: Vec<QuotaEn
 }
 
 pub fn apply_account_usage(pools: Map<str, AccountPool>, mut rows: Vec<QuotaEntry>) {
+    let pool_map = build_pool_identity_map(
+        Vec.new<InstanceConfig>(),
+        .Some(QuotaSnapshot { entries: rows.clone() }),
+        .None,
+    )
+    apply_account_usage_with_pools(pools, mut rows, .None, pool_map)
+}
+
+pub fn apply_account_usage_with_pools(
+    pools: Map<str, AccountPool>,
+    mut rows: Vec<QuotaEntry>,
+    policy: Option<PolicyConfig>,
+    pool_map: PoolIdentityMap,
+) {
     let i = 0u64
     while i < rows.len() {
-        let key = pool_key(rows[i])
+        let key = pool_key_with_map(rows[i], policy, pool_map)
         if pools.lookup(key) is .Some(p) {
             let used = std.num.max(p.billed5.to_f64() / p.cap5, p.billed7.to_f64() / p.cap7)
             let remaining = std.num.clamp(100.0 * (1.0 - used), 0.0, 100.0)
@@ -468,8 +496,27 @@ pub fn merge_quota_reports(
     reports: Vec<QuotaReport>,
     source_labels: Vec<str>,
 ) -> QuotaReport needs { std.sys.Clock } {
+    merge_quota_reports_with_context(reports, source_labels, Vec.new<InstanceConfig>(), .None)
+}
+
+pub fn merge_quota_reports_with_context(
+    reports: Vec<QuotaReport>,
+    source_labels: Vec<str>,
+    instances: Vec<InstanceConfig>,
+    policy: Option<PolicyConfig>,
+) -> QuotaReport needs { std.sys.Clock } {
     let timer = std.time.Timer.start()
     let now_ns: i64 = std.time.wall_ns()
+
+    let all_entries: Vec<QuotaEntry> = Vec.new<QuotaEntry>()
+    for rep in reports {
+        for e in rep.entries { all_entries.push(e.clone()) }
+    }
+    let pool_map = build_pool_identity_map(
+        instances,
+        .Some(QuotaSnapshot { entries: all_entries }),
+        policy,
+    )
 
     let window_hours: u64 = 5u64
     let weekly_days: u64 = 7u64
@@ -512,7 +559,7 @@ pub fn merge_quota_reports(
             }
         }
 
-        collect_account_usage(mut pools, rep.entries)
+        collect_account_usage_with_pools(mut pools, rep.entries, policy, pool_map)
         for e in rep.entries {
             let model = quota_model(e.model)
             let key = "${e.instance_id}\t${model}"
@@ -538,6 +585,7 @@ pub fn merge_quota_reports(
                     r.last_429_at = max_rfc3339_str(r.last_429_at, e.last_429_at)
                     r.last_context_limit_at = max_rfc3339_str(r.last_context_limit_at, e.last_context_limit_at)
                     if r.provider_instance_id == "" { r.provider_instance_id = e.provider_instance_id.clone() }
+                    if r.account_pool == "" { r.account_pool = e.account_pool.clone() }
                     for t in e.role_tags { push_unique_str(mut r.role_tags, t) }
                     r
                 },
@@ -559,7 +607,14 @@ pub fn merge_quota_reports(
 
     let entries: Vec<QuotaEntry> = Vec.new<QuotaEntry>()
     by_key.for_each(|_k: str, e: QuotaEntry| { entries.push(e.clone()) })
-    apply_account_usage(pools, mut entries)
+    apply_account_usage_with_pools(pools, mut entries, policy, pool_map)
+    let ei = 0u64
+    while ei < entries.len() {
+        if entries[ei].instance_id != "" || entries[ei].provider_instance_id != "" {
+            entries[ei].account_pool = effective_entry_pool(entries[ei], policy, pool_map)
+        }
+        ei = ei + 1u64
+    }
 
     sup_list.sort_by(|a: str, b: str| -> std.Ordering { std.bytes.cmp(a, b) })
     entries.sort_by(|a: QuotaEntry, b: QuotaEntry| -> std.Ordering {
@@ -623,7 +678,23 @@ pub fn load_and_merge_quota_files(
     merge_quota_reports(sources.reports, sources.labels)
 }
 
-pub fn merge_live_quota(local: QuotaReport, paths: Vec<str>, hosts: Vec<str>) -> QuotaReport
+pub fn load_and_merge_quota_files_with_context(
+    paths: Vec<str>,
+    instances: Vec<InstanceConfig>,
+    policy: Option<PolicyConfig>,
+) -> QuotaReport needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let sources = QuotaSources {}
+    append_files(mut sources, paths)?
+    merge_quota_reports_with_context(sources.reports, sources.labels, instances, policy)
+}
+
+pub fn merge_live_quota(
+    local: QuotaReport,
+    paths: Vec<str>,
+    hosts: Vec<str>,
+    instances: Vec<InstanceConfig>,
+    policy: Option<PolicyConfig>,
+) -> QuotaReport
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let sources = QuotaSources {}
@@ -663,7 +734,7 @@ pub fn merge_live_quota(local: QuotaReport, paths: Vec<str>, hosts: Vec<str>) ->
             }
         }
     }
-    let result = merge_quota_reports(sources.reports, sources.labels)
+    let result = merge_quota_reports_with_context(sources.reports, sources.labels, instances, policy)
     result.remote_errors = errors
     result.cache_hits = local.cache_hits
     result.cache_misses = local.cache_misses

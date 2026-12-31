@@ -47,13 +47,232 @@ pub struct QuotaModel {
     pub headroom_pct: Option<f64>,
 }
 
-pub fn effective_entry_pool(e: QuotaEntry, policy: Option<PolicyConfig>) -> str {
+pub struct PoolIdentityMap {
+    pub by_instance: Map<str, str> = Map.new<str, str>(),
+    pub by_provider_instance: Map<str, str> = Map.new<str, str>(),
+}
+
+priv fn build_all_instance_records(
+    instances: Vec<InstanceConfig>,
+    quota: Option<QuotaSnapshot>,
+) -> (Vec<InstanceConfig>, Map<str, u64>) {
+    let records: Vec<InstanceConfig> = Vec.new<InstanceConfig>()
+    let rec_idx: Map<str, u64> = Map.new<str, u64>()
+    let synth_ids: Set<str> = Set.new<str>()
+
+    for inst in instances {
+        if inst.id == "" || rec_idx.contains(inst.id) { continue }
+        let prov_inst = inst.provider_instance_id.clone()
+        let acc_pool = inst.account_pool.clone()
+        if quota is .Some(snap) {
+            for e in snap.entries {
+                if e.instance_id != inst.id { continue }
+                if prov_inst == "" && e.provider_instance_id != "" {
+                    prov_inst = e.provider_instance_id.clone()
+                }
+                if acc_pool == "" && inst.shared_with == "" && e.account_pool != "" {
+                    acc_pool = e.account_pool.clone()
+                }
+            }
+        }
+        rec_idx.insert(inst.id.clone(), records.len())
+        records.push(InstanceConfig {
+            id: inst.id.clone(),
+            provider_instance_id: prov_inst,
+            shared_with: inst.shared_with.clone(),
+            account_pool: acc_pool,
+            provider: provider_name(parse_provider(inst.provider)),
+            dir: inst.dir.clone(),
+            role_tags: inst.role_tags.clone(),
+            enabled: inst.enabled,
+        })
+    }
+
+    if quota is .Some(snap) {
+        for e in snap.entries {
+            if e.instance_id == "" { continue }
+            let prov_str = if e.provider != "" {
+                provider_name(parse_provider(e.provider))
+            } else {
+                provider_name(model_provider(e.model))
+            }
+            if rec_idx.lookup(e.instance_id) is .Some(k) {
+                if synth_ids.contains(e.instance_id) {
+                    if records[k].provider_instance_id == "" && e.provider_instance_id != "" {
+                        records[k].provider_instance_id = e.provider_instance_id.clone()
+                    }
+                    if records[k].account_pool == "" && e.account_pool != "" {
+                        records[k].account_pool = e.account_pool.clone()
+                    }
+                    if (records[k].provider == "" || records[k].provider == "unknown")
+                        && prov_str != "" && prov_str != "unknown"
+                    {
+                        records[k].provider = prov_str
+                    }
+                }
+            } else {
+                rec_idx.insert(e.instance_id.clone(), records.len())
+                synth_ids.insert(e.instance_id.clone())
+                records.push(InstanceConfig {
+                    id: e.instance_id.clone(),
+                    provider_instance_id: e.provider_instance_id.clone(),
+                    account_pool: e.account_pool.clone(),
+                    provider: prov_str,
+                    dir: "",
+                    role_tags: e.role_tags.clone(),
+                    enabled: true,
+                })
+            }
+        }
+    }
+
+    (records, rec_idx)
+}
+
+pub fn build_pool_identity_map(
+    instances: Vec<InstanceConfig>,
+    quota: Option<QuotaSnapshot>,
+    policy: Option<PolicyConfig>,
+) -> PoolIdentityMap {
+    let (records, rec_idx) = build_all_instance_records(instances, quota)
+    let out = PoolIdentityMap {}
+    let deferred: Vec<u64> = Vec.new<u64>()
+
+    let i = 0u64
+    while i < records.len() {
+        let r = records[i]
+        let mapped = pool_override(policy, r.provider_instance_id, r.id)
+        let resolved = ""
+        if mapped != "" {
+            resolved = mapped
+        } else if r.account_pool != "" {
+            resolved = r.account_pool.clone()
+        } else if r.shared_with != "" {
+            deferred.push(i)
+            i = i + 1u64
+            continue
+        } else {
+            let key = if r.provider_instance_id != "" { r.provider_instance_id.clone() } else { r.id.clone() }
+            resolved = default_pool(key, r.provider)
+        }
+        out.by_instance.insert(r.id.clone(), resolved.clone())
+        if r.provider_instance_id != "" && !out.by_provider_instance.contains(r.provider_instance_id) {
+            out.by_provider_instance.insert(r.provider_instance_id.clone(), resolved)
+        }
+        i = i + 1u64
+    }
+
+    for idx in deferred {
+        let r = records[idx]
+        let cur = r.shared_with.clone()
+        let resolved = ""
+        let hops = 0u64
+        while hops < 8u64 && cur != "" {
+            let ov = pool_override(policy, cur, cur)
+            if ov != "" { resolved = ov; break }
+            if out.by_instance.lookup(cur) is .Some(p) { resolved = p; break }
+            if rec_idx.lookup(cur) is .Some(oidx) {
+                let owner = records[oidx]
+                let oov = pool_override(policy, owner.provider_instance_id, owner.id)
+                if oov != "" { resolved = oov; break }
+                if owner.account_pool != "" { resolved = owner.account_pool.clone(); break }
+                if owner.shared_with != "" && owner.shared_with != cur {
+                    cur = owner.shared_with.clone()
+                    hops = hops + 1u64
+                    continue
+                }
+                let okey = if owner.provider_instance_id != "" { owner.provider_instance_id.clone() } else { owner.id.clone() }
+                resolved = default_pool(okey, owner.provider)
+                break
+            }
+            if out.by_provider_instance.lookup(cur) is .Some(p) { resolved = p; break }
+            resolved = default_pool(cur, r.provider)
+            break
+        }
+        if resolved == "" {
+            let key = if r.provider_instance_id != "" { r.provider_instance_id.clone() } else { r.id.clone() }
+            resolved = default_pool(key, r.provider)
+        }
+        out.by_instance.insert(r.id.clone(), resolved.clone())
+        if r.provider_instance_id != "" && !out.by_provider_instance.contains(r.provider_instance_id) {
+            out.by_provider_instance.insert(r.provider_instance_id.clone(), resolved)
+        }
+    }
+
+    if quota is .Some(snap) {
+        for e in snap.entries {
+            if e.instance_id != "" || e.provider_instance_id == "" { continue }
+            if out.by_provider_instance.contains(e.provider_instance_id) { continue }
+            let mapped = pool_override(policy, e.provider_instance_id, "")
+            if mapped != "" {
+                out.by_provider_instance.insert(e.provider_instance_id.clone(), mapped)
+            } else if e.account_pool != "" {
+                out.by_provider_instance.insert(e.provider_instance_id.clone(), e.account_pool.clone())
+            }
+        }
+    }
+
+    out
+}
+
+pub fn resolve_instance_pool(
+    inst: InstanceConfig,
+    policy: Option<PolicyConfig>,
+    pool_map: PoolIdentityMap,
+) -> str {
+    let mapped = pool_override(policy, inst.provider_instance_id, inst.id)
+    if mapped != "" { return mapped }
+    if inst.id != "" {
+        if pool_map.by_instance.lookup(inst.id) is .Some(p) {
+            if p != "" { return p }
+        }
+    }
+    if inst.provider_instance_id != "" {
+        if pool_map.by_provider_instance.lookup(inst.provider_instance_id) is .Some(p) {
+            if p != "" { return p }
+        }
+    }
+    let lp = launcher_pool(inst, policy)
+    if lp != "" { return lp }
+    let key = if inst.provider_instance_id != "" { inst.provider_instance_id.clone() } else { inst.id.clone() }
+    default_pool(key, inst.provider)
+}
+
+pub fn explicit_instance_pool(
+    inst: InstanceConfig,
+    policy: Option<PolicyConfig>,
+    pool_map: PoolIdentityMap,
+) -> str {
+    let resolved = resolve_instance_pool(inst, policy, pool_map)
+    let key = if inst.provider_instance_id != "" { inst.provider_instance_id.clone() } else { inst.id.clone() }
+    let has_explicit = pool_override(policy, inst.provider_instance_id, inst.id) != ""
+        || inst.account_pool != ""
+        || inst.shared_with != ""
+        || resolved != default_pool(key, inst.provider)
+    if has_explicit { resolved } else { "" }
+}
+
+pub fn effective_entry_pool(
+    e: QuotaEntry,
+    policy: Option<PolicyConfig>,
+    pool_map: PoolIdentityMap,
+) -> str {
     let mapped = pool_override(policy, e.provider_instance_id, e.instance_id)
     if mapped != "" { return mapped }
+    if e.instance_id != "" {
+        if pool_map.by_instance.lookup(e.instance_id) is .Some(p) {
+            if p != "" { return p }
+        }
+    }
+    if e.provider_instance_id != "" {
+        if pool_map.by_provider_instance.lookup(e.provider_instance_id) is .Some(p) {
+            if p != "" { return p }
+        }
+    }
     if e.account_pool != "" { return e.account_pool.clone() }
     let prov = if e.provider != "" { e.provider.clone() } else { provider_name(model_provider(e.model)) }
-    let id = if e.provider_instance_id != "" { e.provider_instance_id.clone() } else { e.instance_id.clone() }
-    if id != "" { return default_pool(id, prov) }
+    if e.provider_instance_id != "" { return default_pool(e.provider_instance_id, prov) }
+    if e.instance_id != "" { return default_pool(e.instance_id, prov) }
     if prov != "" && prov != "unknown" {
         let dp = default_pool("", prov)
         if dp != "" { return dp }
@@ -129,6 +348,11 @@ pub fn compute_pool_risk(
 
 priv fn grouped_quota(move rep: QuotaReport) -> QuotaReport {
     let now_ns = parse_rfc3339_ns_bytes(rep.generated_at) ?? 0i64
+    let pool_map = build_pool_identity_map(
+        Vec.new<InstanceConfig>(),
+        .Some(QuotaSnapshot { entries: rep.entries.clone() }),
+        .None,
+    )
     let by_pool = Map.new<str, u64>()
     let pool_caps = Vec.new<f64>()
     let pool_429s = Vec.new<u64>()
@@ -136,7 +360,7 @@ priv fn grouped_quota(move rep: QuotaReport) -> QuotaReport {
     let pool_reading_ns = Vec.new<i64>()
     let pool_cooldown = Vec.new<bool>()
     for e in rep.entries {
-        let pool = pool_label(e)
+        let pool = effective_entry_pool(e, .None, pool_map)
         let status = quota_status(e.quota_source, e.headroom_pct, e.cooldown_active)
         let pct: Option<f64> = if status == "unknown" { .None } else { .Some(e.headroom_pct) }
         let idx = by_pool.lookup(pool) ?? rep.accounts.len()
@@ -158,6 +382,15 @@ priv fn grouped_quota(move rep: QuotaReport) -> QuotaReport {
                 rep.accounts[idx].status = "per_model"
                 rep.accounts[idx].headroom_pct = .None
                 rep.accounts[idx].quota_source = "per_model"
+            }
+            if e.burn_tokens_per_min > rep.accounts[idx].burn_tokens_per_min {
+                rep.accounts[idx].burn_tokens_per_min = e.burn_tokens_per_min
+            }
+            if e.account_tokens_5h > rep.accounts[idx].tokens_5h {
+                rep.accounts[idx].tokens_5h = e.account_tokens_5h
+            }
+            if e.account_tokens_7d > rep.accounts[idx].tokens_7d {
+                rep.accounts[idx].tokens_7d = e.account_tokens_7d
             }
             if eff_cap > pool_caps[idx] { pool_caps[idx] = eff_cap }
             pool_429s[idx] = pool_429s[idx] + e.recent_429

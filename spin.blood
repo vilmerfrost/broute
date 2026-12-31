@@ -146,12 +146,13 @@ pub fn enrich_spin_report_pools(mut rep: SpinReport, quota: Option<QuotaSnapshot
     let best_pool = ""
     let best_pct = -1.0
     if quota is .Some(snap) {
+        let pool_map = build_pool_identity_map(Vec.new<InstanceConfig>(), .Some(snap.clone()), .None)
         for e in snap.entries {
             if e.cooldown_active || e.rate_limited { continue }
             let st = quota_status(e.quota_source, e.headroom_pct, e.cooldown_active)
             if st == "ok" && e.headroom_pct > best_pct {
                 best_pct = e.headroom_pct
-                best_pool = pool_label(e)
+                best_pool = effective_entry_pool(e, .None, pool_map)
             }
         }
     }

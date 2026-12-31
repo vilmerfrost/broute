@@ -748,15 +748,14 @@ pub fn share_launcher_quota(mut quota: Option<QuotaSnapshot>, instances: Vec<Ins
 
 pub fn share_pool_quota(mut quota: Option<QuotaSnapshot>, instances: Vec<InstanceConfig>, policy: Option<PolicyConfig>) {
     let .Some(snapshot) = std.mem.replace(mut quota, .None) else { return }
+    let pool_map = build_pool_identity_map(instances, .Some(snapshot.clone()), policy)
     for inst in instances {
         if !inst.enabled { continue }
-        let mapped = launcher_pool(inst, policy)
-        let id = if inst.provider_instance_id != "" { inst.provider_instance_id.clone() } else { inst.id.clone() }
-        let pool = if mapped != "" { mapped } else { default_pool(id, inst.provider) }
+        let pool = resolve_instance_pool(inst, policy, pool_map)
         let source = ""
         for e in snapshot.entries {
             if e.instance_id == inst.id { source = ""; break }
-            let key = effective_entry_pool(e, policy)
+            let key = effective_entry_pool(e, policy, pool_map)
             if source == "" && pool == key { source = e.instance_id.clone() }
         }
         if source == "" { continue }

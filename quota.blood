@@ -1355,7 +1355,7 @@ pub fn cached_quota_for_policy(instances: Vec<InstanceConfig>, cache_path: str, 
             .Some(std.json.decode<PickQuotaCache>(std.sys.Fs.read_text(projection)?)?)
         } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None }
         if hit is .Some(c) {
-            if c.key == "v4/$key/$mapping" && c.created_ns <= now && now < c.expires_ns { return .Some(c.snapshot) }
+            if c.key == "v5/$key/$mapping" && c.created_ns <= now && now < c.expires_ns { return .Some(c.snapshot) }
         }
     }
     let files = read_quota_files(cache_path, 5u64, 7u64, true)
@@ -1380,7 +1380,7 @@ pub fn cached_quota_for_policy(instances: Vec<InstanceConfig>, cache_path: str, 
     if agg.len() == 0u64 { return .None }
     let snapshot = QuotaSnapshot { entries: pooled_entries(agg, instances, policy, now) }
     if key != "" && key == quota_projection_key(cache_path, instances) {
-        let data = PickQuotaCache { key: "v4/$key/$mapping", created_ns: now, expires_ns: expires, snapshot: snapshot.clone() }
+        let data = PickQuotaCache { key: "v5/$key/$mapping", created_ns: now, expires_ns: expires, snapshot: snapshot.clone() }
         let _ = try {
             write_private_atomic(projection, std.json.encode(data))?
             true
@@ -1390,21 +1390,22 @@ pub fn cached_quota_for_policy(instances: Vec<InstanceConfig>, cache_path: str, 
 }
 
 priv fn pooled_entries(agg: Map<str, ModelQuotaAgg>, instances: Vec<InstanceConfig>, policy: Option<PolicyConfig>, now: i64) -> Vec<QuotaEntry> {
+    let pool_map = build_pool_identity_map(instances, .None, policy)
     let rows = Vec.new<QuotaEntry>()
     agg.for_each(|_k: str, r: ModelQuotaAgg| {
         let e = compute_quota_entry(r, now)
         for inst in instances {
             if inst.id == r.instance_id {
                 e.provider_instance_id = inst.provider_instance_id.clone()
-                e.account_pool = pool_override(policy, inst.provider_instance_id, inst.id)
+                e.account_pool = resolve_instance_pool(inst, policy, pool_map)
                 break
             }
         }
         rows.push(move e)
     })
     let pools = Map.new<str, AccountPool>()
-    collect_account_usage(mut pools, rows)
-    apply_account_usage(pools, mut rows)
+    collect_account_usage_with_pools(mut pools, rows, policy, pool_map)
+    apply_account_usage_with_pools(pools, mut rows, policy, pool_map)
     rows
 }
 
@@ -1749,6 +1750,11 @@ pub fn format_quota_table(rep: QuotaReport) -> str {
     out.push_str(pad_left("CTX", 6u64))
     out.push_byte(10u8)
 
+    let pool_map = build_pool_identity_map(
+        Vec.new<InstanceConfig>(),
+        .Some(QuotaSnapshot { entries: rep.entries.clone() }),
+        .None,
+    )
     for e in rep.entries {
         if has_hosts {
             let h_disp: str = if e.host.len() > 0u64 { e.host.clone() } else { "-" }
@@ -1770,7 +1776,7 @@ pub fn format_quota_table(rep: QuotaReport) -> str {
         out.push_str(pad_left(std.text.show(e.active_sessions_5h), 8u64))
         out.push_str(pad_left(std.text.show(e.recent_429), 6u64))
         out.push_str(pad_left(std.text.show(e.context_limit_hits), 6u64))
-        out.push_str("  shared_pool=${pool_label(e)}")
+        out.push_str("  shared_pool=${effective_entry_pool(e, .None, pool_map)}")
         out.push_byte(10u8)
     }
 

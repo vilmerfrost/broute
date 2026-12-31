@@ -229,8 +229,8 @@ priv fn handle_tool_pick(
 
     let quota_opt: Option<QuotaSnapshot> = if quota_json_path.len() > 0u64 {
         try {
-            if policy_opt.is_none() { .Some(load_quota_snapshot(quota_json_path)?) }
-            else { .Some(load_mapped_quota(quota_json_path, policy_opt)?) }
+            if cfg.instances.is_empty() && policy_opt.is_none() { .Some(load_quota_snapshot(quota_json_path)?) }
+            else { .Some(load_mapped_quota_for_instances(quota_json_path, policy_opt, cfg.instances)?) }
         } catch {
             std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } =>
                 return mcp_jsonrpc_err(id_raw, -32602i64, "Cannot load quota_json")
@@ -421,8 +421,8 @@ priv fn handle_tool_plan(
 
     let quota_opt: Option<QuotaSnapshot> = if quota_json_path != "" {
         try {
-            if policy_opt.is_none() { .Some(load_quota_snapshot(quota_json_path)?) }
-            else { .Some(load_mapped_quota(quota_json_path, policy_opt)?) }
+            if cfg.instances.is_empty() && policy_opt.is_none() { .Some(load_quota_snapshot(quota_json_path)?) }
+            else { .Some(load_mapped_quota_for_instances(quota_json_path, policy_opt, cfg.instances)?) }
         } catch {
             std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } =>
                 return mcp_jsonrpc_err(id_raw, -32602i64, "Cannot load quota_json")

@@ -351,12 +351,13 @@ priv fn check_usage_snapshot_health(
         }
     }
     // Count discovered pools that still have no matching healthy snapshot reading.
+    let pool_map = build_pool_identity_map(fleet, .None, policy)
     let unknown_pools = Set.new<str>()
     for inst in fleet {
         if !inst.enabled { continue }
         let key = if inst.provider_instance_id != "" { inst.provider_instance_id.clone() } else { inst.id.clone() }
-        let mapped = launcher_pool(inst, policy)
-        let pool = if mapped != "" { mapped.clone() } else { default_pool(key, inst.provider) }
+        let mapped = explicit_instance_pool(inst, policy, pool_map)
+        let pool = resolve_instance_pool(inst, policy, pool_map)
         let r = QuotaReading { pct: 100.0, source: "unknown" }
         apply_usage(snap, key, inst.provider, mapped, now_ns, "any", mut r)
         if r.source != "snapshot" { unknown_pools.insert(pool) }

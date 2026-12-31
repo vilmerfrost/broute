@@ -308,10 +308,11 @@ priv fn last_good(a: UsageAccount, previous: UsageSnapshot, now: i64) -> UsageAc
     current
 }
 
-priv fn publish_account(a: UsageAccount, source: str, previous: UsageSnapshot, now: i64,
+priv fn publish_account(a: UsageAccount, source: str, shared_pool_override: str, previous: UsageSnapshot, now: i64,
     mut snapshot: UsageSnapshot, mut report: LiveReport) {
     let chosen = last_good(a, previous, now)
-    let e = LiveEntry { shared_pool: default_pool(chosen.id, chosen.provider), instance_id: chosen.id.clone(), provider: chosen.provider.clone(),
+    let sp = if shared_pool_override != "" { shared_pool_override.clone() } else { default_pool(chosen.id, chosen.provider) }
+    let e = LiveEntry { shared_pool: sp, instance_id: chosen.id.clone(), provider: chosen.provider.clone(),
         status: chosen.status.clone(), stale: chosen.stale, windows: chosen.windows.clone(),
         available_models: chosen.available_models.clone(),
         quota_source: if chosen.stale { "last_good" } else { source.clone() } }
@@ -341,6 +342,7 @@ priv fn refresh_live(instances: Vec<InstanceConfig>, policy: Option<PolicyConfig
     let report = LiveReport { generated_at: format_ns_rfc3339(now) }
     let snapshot = UsageSnapshot { schema: 1u64, collected_at: .Some(report.generated_at.clone()) }
     let vitals = results.lookup("vitals") ?? ""
+    let pool_map = build_pool_identity_map(instances, .None, policy)
     let seen = Set.new<str>()
     for inst in instances {
         if !inst.enabled || inst.dir == "" { continue }
@@ -364,7 +366,8 @@ priv fn refresh_live(instances: Vec<InstanceConfig>, policy: Option<PolicyConfig
                 source = "codex_jsonl"
             }
         }
-        publish_account(a, source, previous, now, mut snapshot, mut report)
+        let sp = resolve_instance_pool(inst, policy, pool_map)
+        publish_account(a, source, sp, previous, now, mut snapshot, mut report)
     }
     for tool in ["muse", "antigravity"] {
         let a = live_account(tool, tool, now)
@@ -374,7 +377,7 @@ priv fn refresh_live(instances: Vec<InstanceConfig>, policy: Option<PolicyConfig
             } catch { std.json.Bad { .. } => { a.status = "error" } }
         }
         record_probe(mut report, tool, a)
-        publish_account(a, tool, previous, now, mut snapshot, mut report)
+        publish_account(a, tool, "", previous, now, mut snapshot, mut report)
         seen.insert(tool.clone())
     }
     for endpoint in p.quota_endpoints {
@@ -391,7 +394,7 @@ priv fn refresh_live(instances: Vec<InstanceConfig>, policy: Option<PolicyConfig
             }
         } else { a.status = "refused" }
         record_probe(mut report, "loopback", a)
-        publish_account(a, "loopback", previous, now, mut snapshot, mut report)
+        publish_account(a, "loopback", "", previous, now, mut snapshot, mut report)
     }
     let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
     if parent != "" { std.sys.Fs.make_dir_all(parent)? }

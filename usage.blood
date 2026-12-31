@@ -238,13 +238,25 @@ pub fn apply_usage(data: UsageSnapshot, id: str, provider: str, mapped: str,
 
 pub fn overlay_usage(data: UsageSnapshot, policy: Option<PolicyConfig>, now: i64, mut rows: Vec<QuotaEntry>) {
     if data.schema != 1u64 { return }
+    let pool_map = build_pool_identity_map(
+        Vec.new<InstanceConfig>(),
+        .Some(QuotaSnapshot { entries: rows.clone() }),
+        policy,
+    )
     let i = 0u64
     while i < rows.len() {
         let e = rows[i]
         let id = if e.provider_instance_id != "" { e.provider_instance_id.clone() } else { e.instance_id.clone() }
         let r = QuotaReading { pct: e.headroom_pct, source: e.quota_source.clone(), reset: e.resets_at.clone(),
             at: e.reading_ns, limited: e.rate_limited, cooldown: e.cooldown_active }
-        apply_usage(data, id, e.provider, pool_override(policy, id, e.instance_id), now, e.model, mut r)
+        let mapped = pool_override(policy, id, e.instance_id)
+        if mapped == "" {
+            let eff = effective_entry_pool(e, policy, pool_map)
+            if eff != "" && eff != default_pool(id, e.provider) {
+                mapped = eff
+            }
+        }
+        apply_usage(data, id, e.provider, mapped, now, e.model, mut r)
         if r.source == "snapshot" {
             rows[i].headroom_pct = r.pct
             rows[i].account_headroom_pct = r.pct

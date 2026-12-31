@@ -709,7 +709,8 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     let cache = if use_cache && quota_path == "" { default_quota_cache_path() } else { "" }
     let quota_opt: Option<QuotaSnapshot> = if quota_path.len() > 0u64 {
         try {
-            .Some(load_mapped_quota(quota_path, policy_opt)?)
+            if insts.is_empty() && policy_opt.is_none() { .Some(load_quota_snapshot(quota_path)?) }
+            else { .Some(load_mapped_quota_for_instances(quota_path, policy_opt, insts)?) }
         } catch {
             std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
                 write_stderr("broute pick: failed to load --quota-json from ${quota_path}")
@@ -890,8 +891,31 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, st
         return 2u8
     }
     let rep: QuotaReport = if merge_files.len() > 0u64 && remotes.len() == 0u64 {
+        let merge_insts: Vec<InstanceConfig> = if has_explicit_sources {
+            let inst_map_opt: Option<Map<str, str>> = match load_opt_instance_map("quota", instance_map_path) {
+                .Some(m) => m,
+                .None => return 1u8,
+            }
+            match resolve_cli_instances(
+                "quota",
+                instances_file,
+                explicit_specs,
+                claude_dir,
+                codex_dir,
+                has_explicit_sources,
+            ) {
+                .Some(v) => annotate_instance_labels(v, inst_map_opt, false),
+                .None => return 1u8,
+            }
+        } else {
+            Vec.new<InstanceConfig>()
+        }
         let merged_opt: Option<QuotaReport> = try {
-            .Some(load_and_merge_quota_files(merge_files)?)
+            if merge_insts.is_empty() && policy_opt.is_none() {
+                .Some(load_and_merge_quota_files(merge_files)?)
+            } else {
+                .Some(load_and_merge_quota_files_with_context(merge_files, merge_insts, policy_opt)?)
+            }
         } catch {
             std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
                 write_stderr("broute quota: failed to load --merge-quota snapshot file(s)")
@@ -949,7 +973,7 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, st
         )
         if remotes.len() == 0u64 { local } else {
             try {
-                merge_live_quota(local, merge_files, remotes)?
+                merge_live_quota(local, merge_files, remotes, insts, policy_opt)?
             } catch {
                 std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
                     write_stderr("broute quota: failed to load --merge-quota snapshot file(s)")
@@ -1411,7 +1435,10 @@ priv fn cmd_plan(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Env, std
 
     let cache = if use_cache && quota_path == "" { default_quota_cache_path() } else { "" }
     let quota_opt: Option<QuotaSnapshot> = if quota_path != "" {
-        try { .Some(load_mapped_quota(quota_path, policy_opt)?) } catch {
+        try {
+            if insts.is_empty() && policy_opt.is_none() { .Some(load_quota_snapshot(quota_path)?) }
+            else { .Some(load_mapped_quota_for_instances(quota_path, policy_opt, insts)?) }
+        } catch {
             std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
                 write_stderr("broute plan: failed to load --quota-json from ${quota_path}")
                 return 1u8
