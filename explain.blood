@@ -105,7 +105,48 @@ priv fn extract_cross_audit_target(res: PickResult, explicit: str) -> str {
     ""
 }
 
-pub fn build_pick_follow_ups_with_audit(res: PickResult, task: str, cross_audit_of: str) -> Vec<str> {
+pub struct PickFollowUpContext {
+    pub task: str = "",
+    pub cross_audit_of: str = "",
+    pub effort: str = "",
+    pub files_csv: str = "",
+    pub tag: str = "",
+    pub session: str = "",
+    pub policy_path: str = "",
+    pub usage_path: str = "",
+    pub quota_path: str = "",
+    pub matrix_path: str = "",
+    pub outcomes_path: str = "",
+    pub stats_path: str = "",
+    pub instance_map_path: str = "",
+    pub instances_file: str = "",
+    pub claude_dir: str = "",
+    pub codex_dir: str = "",
+    pub explicit_instances: Vec<str> = Vec.new<str>(),
+    pub pin_models: Vec<str> = Vec.new<str>(),
+    pub allow_models: Vec<str> = Vec.new<str>(),
+    pub exclude_models: Vec<str> = Vec.new<str>(),
+    pub no_supersede: bool = false,
+    pub live_quota: bool = false,
+    pub no_quota_cache: bool = false,
+    pub no_auto_learn: bool = false,
+    pub window_hours: Option<u64> = .None,
+    pub weekly_days: Option<u64> = .None,
+}
+
+priv fn push_quoted_opt(mut buf: std.bytes.Bytes, flag: str, val: str) {
+    if val.trim() == "" { return }
+    buf.push_str(" ${flag} ${shell_quote_arg(val)}")
+}
+
+priv fn push_quoted_opts(mut buf: std.bytes.Bytes, flag: str, vals: Vec<str>) {
+    for val in vals {
+        if val.trim() == "" { continue }
+        buf.push_str(" ${flag} ${shell_quote_arg(val)}")
+    }
+}
+
+pub fn build_pick_follow_ups_with_context(res: PickResult, ctx: PickFollowUpContext) -> Vec<str> {
     let out = Vec.new<str>()
     if res.disabled { return out }
     let needs_live = res.guardrails.contains("refresh_quota") || res.status == "unknown"
@@ -119,14 +160,47 @@ pub fn build_pick_follow_ups_with_audit(res: PickResult, task: str, cross_audit_
     let q_role = shell_quote_arg(role)
     out.push("broute matrix --lang ${q_lang} --role ${q_role} --compact")
     out.push("broute spin-check --hours 2")
-    let task_arg = if task.trim() != "" { " --task ${shell_quote_arg(task)}" } else { "" }
-    let audit = extract_cross_audit_target(res, cross_audit_of)
-    if audit != "" {
-        out.push("broute pick${task_arg} --role ${q_role} --lang ${q_lang} --cross-audit-of ${shell_quote_arg(audit)} --candidates --json")
-    } else {
-        out.push("broute pick${task_arg} --role ${q_role} --lang ${q_lang} --candidates --json")
-    }
+
+    let cmd = std.bytes.Bytes.with_capacity(256u64)
+    cmd.push_str("broute pick")
+    push_quoted_opt(mut cmd, "--task", ctx.task)
+    cmd.push_str(" --role ${q_role} --lang ${q_lang}")
+    let audit = extract_cross_audit_target(res, ctx.cross_audit_of)
+    push_quoted_opt(mut cmd, "--cross-audit-of", audit)
+    push_quoted_opt(mut cmd, "--effort", ctx.effort)
+    push_quoted_opt(mut cmd, "--files", ctx.files_csv)
+    push_quoted_opt(mut cmd, "--tag", ctx.tag)
+    push_quoted_opt(mut cmd, "--session", ctx.session)
+    push_quoted_opts(mut cmd, "--pin-model", ctx.pin_models)
+    push_quoted_opts(mut cmd, "--allow-model", ctx.allow_models)
+    push_quoted_opts(mut cmd, "--exclude-model", ctx.exclude_models)
+    if ctx.no_supersede { cmd.push_str(" --no-supersede") }
+    push_quoted_opt(mut cmd, "--policy", ctx.policy_path)
+    push_quoted_opt(mut cmd, "--usage-snapshot", ctx.usage_path)
+    push_quoted_opt(mut cmd, "--quota-json", ctx.quota_path)
+    if ctx.live_quota { cmd.push_str(" --live-quota") }
+    if ctx.no_quota_cache { cmd.push_str(" --no-quota-cache") }
+    if ctx.window_hours is .Some(wh) { cmd.push_str(" --window-hours ${wh}") }
+    if ctx.weekly_days is .Some(wd) { cmd.push_str(" --weekly-days ${wd}") }
+    push_quoted_opt(mut cmd, "--matrix", ctx.matrix_path)
+    push_quoted_opt(mut cmd, "--outcomes", ctx.outcomes_path)
+    if ctx.no_auto_learn { cmd.push_str(" --no-auto-learn") }
+    push_quoted_opt(mut cmd, "--stats", ctx.stats_path)
+    push_quoted_opt(mut cmd, "--instance-map", ctx.instance_map_path)
+    push_quoted_opt(mut cmd, "--instances", ctx.instances_file)
+    push_quoted_opts(mut cmd, "--instance", ctx.explicit_instances)
+    push_quoted_opt(mut cmd, "--claude-dir", ctx.claude_dir)
+    push_quoted_opt(mut cmd, "--codex-dir", ctx.codex_dir)
+    cmd.push_str(" --candidates --json")
+    out.push(bytes_to_str(cmd))
     out
+}
+
+pub fn build_pick_follow_ups_with_audit(res: PickResult, task: str, cross_audit_of: str) -> Vec<str> {
+    build_pick_follow_ups_with_context(res, PickFollowUpContext {
+        task: task.clone(),
+        cross_audit_of: cross_audit_of.clone(),
+    })
 }
 
 pub fn build_pick_follow_ups(res: PickResult, task: str) -> Vec<str> {
@@ -175,7 +249,8 @@ priv fn explain_runner_up(
     "ranked behind ${winner.model} on tie-breaker"
 }
 
-pub fn build_pick_explain(res: PickResult, task: str, cross_audit_of: str) -> PickExplainPayload {
+pub fn build_pick_explain(res: PickResult, ctx: PickFollowUpContext) -> PickExplainPayload {
+    let cross_audit_of = ctx.cross_audit_of.clone()
     let badge = confidence_badge(res.confidence, res.sample_n)
     let reasons = Vec.new<str>()
     let top_cand: Option<PickCandidate> = if res.candidates.len() > 0u64 && res.model != "" {
@@ -258,7 +333,7 @@ pub fn build_pick_explain(res: PickResult, task: str, cross_audit_of: str) -> Pi
 
     let ladder = if res.fallbacks.len() > 3u64 { res.fallbacks.slice(0u64, 3u64) } else { res.fallbacks.clone() }
     let why_summary = if !reasons.is_empty() { std.text.join(reasons, "; ") } else { res.reason.clone() }
-    let follow_ups = build_pick_follow_ups_with_audit(res, task, cross_audit_of)
+    let follow_ups = build_pick_follow_ups_with_context(res, ctx)
 
     PickExplainPayload {
         provider_instance_id: res.provider_instance_id.clone(),

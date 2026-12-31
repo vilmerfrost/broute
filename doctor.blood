@@ -132,20 +132,33 @@ priv fn check_instances_health(opts: DoctorOptions) -> (DoctorCheck, Vec<Instanc
     }, fleet)
 }
 
-priv fn probe_t3_runs(path: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+priv enum T3ProbeResult {
+    Ok { count: i64 },
+    MissingSchema { table: str },
+}
+
+priv fn probe_t3_runs(path: str) -> T3ProbeResult needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = t3_open_readonly(path)?
     defer bsqlite.Database.close(move db)
     db.set_busy_timeout(std.time.Duration { ns: 250000000i64 })
     let _ = db.exec("BEGIN")?
-    let cnt = 0i64
-    let res = try t3_rows(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_runs", .None, { row =>
-        cnt = t3_id(row.column(0)?)?
-    })
-    if res is .Err(_) {
-        t3_rows(mut db, "SELECT 1", .None, { _row => () })?
+    let has_runs = false
+    t3_rows(
+        mut db,
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='orchestration_v2_projection_runs' LIMIT 1",
+        .None,
+        { _row => has_runs = true },
+    )?
+    if !has_runs {
+        let _ = db.exec("COMMIT")?
+        return T3ProbeResult.MissingSchema { table: "orchestration_v2_projection_runs" }
     }
+    let cnt = 0i64
+    t3_rows(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_runs", .None, { row =>
+        cnt = t3_id(row.column(0)?)?
+    })?
     let _ = db.exec("COMMIT")?
-    cnt
+    T3ProbeResult.Ok { count: cnt }
 }
 
 priv fn check_t3_db_health(explicit: str) -> DoctorCheck needs { std.sys.Env, std.sys.Fs } {
@@ -163,8 +176,8 @@ priv fn check_t3_db_health(explicit: str) -> DoctorCheck needs { std.sys.Env, st
     let wal_size: u64 = if wal_exists {
         try { std.sys.Fs.stat("${path}-wal")?.len } catch { std.sys.IoError { .. } => 0u64 }
     } else { 0u64 }
-    let probed: Option<i64> = try probe_t3_runs(path)
-    let .Some(count) = probed else {
+    let probed: Option<T3ProbeResult> = try probe_t3_runs(path)
+    let .Some(probe) = probed else {
         return DoctorCheck {
             name: "t3_db",
             status: "error",
@@ -173,12 +186,23 @@ priv fn check_t3_db_health(explicit: str) -> DoctorCheck needs { std.sys.Env, st
             fix_cmd: "broute sync-telemetry --no-t3",
         }
     }
-    let wal_note = if wal_exists { "WAL readable (${wal_size} B)" } else { "no WAL sidecar" }
-    DoctorCheck {
-        name: "t3_db",
-        status: "ok",
-        summary: "readable (${count} run rows, ${wal_note})",
-        detail: "verified read-only via in-process bsqlite without mutating DB or WAL",
+    match probe {
+        T3ProbeResult.MissingSchema { table } => DoctorCheck {
+            name: "t3_db",
+            status: "error",
+            summary: "missing required T3 schema table '${table}'",
+            detail: "SQLite database is readable but lacks required T3 table '${table}' in sqlite_master",
+            fix_cmd: "broute sync-telemetry --no-t3",
+        },
+        T3ProbeResult.Ok { count } => {
+            let wal_note = if wal_exists { "WAL readable (${wal_size} B)" } else { "no WAL sidecar" }
+            DoctorCheck {
+                name: "t3_db",
+                status: "ok",
+                summary: "readable (${count} run rows, ${wal_note})",
+                detail: "verified read-only via in-process bsqlite without mutating DB or WAL",
+            }
+        },
     }
 }
 

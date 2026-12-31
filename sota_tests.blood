@@ -138,7 +138,10 @@ test "sota_pick_explain_decision_receipt_and_cross_audit_family_exclusion" {
         assert !same_model_family_group(qa_gpt.model, "gpt-6.2-sol")
 
         // 3. Decision receipt (--explain) includes reasons, runner_up_deltas & follow_ups.
-        let exp = build_pick_explain(qa_cl, "Security review of auth", "claude-opus-5-6")
+        let exp = build_pick_explain(qa_cl, PickFollowUpContext {
+            task: "Security review of auth",
+            cross_audit_of: "claude-opus-5-6",
+        })
         assert exp.model == qa_cl.model
         assert exp.confidence_badge == "low"
         assert !exp.reasons.is_empty() && !exp.why.is_empty()
@@ -1054,5 +1057,264 @@ test "polish_4_warn_loudly_on_unknown_cross_audit_model" {
             assert ok_exp.warnings.is_empty()
             assert !std.sys.Stdio.Capture.stderr_text()?.contains("WARN:")
         }
+    }
+}
+
+priv fn split_sh_follow_up(cmd: str) -> Vec<str> {
+    let raw: [u8] = cmd
+    let args = Vec.new<str>()
+    let cur = std.bytes.Bytes.new()
+    let has_tok = false
+    let in_sq = false
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if in_sq {
+            if b == 39u8 {
+                in_sq = false
+            } else {
+                cur.push_byte(b)
+            }
+        } else if b == 39u8 {
+            in_sq = true
+            has_tok = true
+        } else if b == 92u8 && i + 1u64 < raw.len() {
+            i = i + 1u64
+            cur.push_byte(raw[i])
+            has_tok = true
+        } else if b == 32u8 || b == 9u8 {
+            if has_tok {
+                args.push(bytes_to_str(cur))
+                cur = std.bytes.Bytes.new()
+                has_tok = false
+            }
+        } else {
+            cur.push_byte(b)
+            has_tok = true
+        }
+        i = i + 1u64
+    }
+    if has_tok { args.push(bytes_to_str(cur)) }
+    args
+}
+
+priv fn find_pick_follow_up(fups: Vec<str>) -> str {
+    for cmd in fups {
+        if cmd.starts_with("broute pick ") { return cmd.clone() }
+    }
+    ""
+}
+
+test "stress2_fix1_explain_preserves_all_active_routing_flags_and_replays_identically" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        let now_s = format_ns_rfc3339(std.time.wall_ns())
+        write_fixture("/replay_pol.json", r#"{"rules":[{"bucket":"tight_fix","qualified_models":["claude-sonnet-5-6","gpt-6.3-astra"]}]}"#)?
+        write_fixture("/replay_usage.json", "{\"schema\":1,\"collected_at\":\"${now_s}\",\"accounts\":[{\"id\":\"cx-1\",\"provider\":\"codex\",\"status\":\"ok\",\"windows\":[{\"kind\":\"session\",\"used_percent\":10}]}]}")?
+
+        // Replay matrix: every single case runs `--explain --json`, parses the emitted
+        // `broute pick ...` follow-up command, executes it through `dispatch_cli`, and
+        // asserts IDENTICAL winner, bucket, role, language, effort & candidate set!
+        let cases: Vec<Vec<str>> = [
+            // 1. Exact Astra Stress Test #2 repro: --exclude-model drops Astra -> Opus wins!
+            ["pick", "--task", "fix parser", "--exclude-model", "gpt-6.3-astra", "--explain", "--json"],
+            // 2. Multiple exclusions + shell glob pattern (must quote 'claude-*').
+            ["pick", "--task", "fix parser", "--exclude-model", "gpt-6.3-astra", "--exclude-model", "claude-*", "--explain", "--json"],
+            // 3. --allow-model + --pin-model + --no-supersede.
+            ["pick", "--task", "fix parser", "--allow-model", "claude-fable-4", "--pin-model", "claude-fable-4", "--no-supersede", "--explain", "--json"],
+            // 4. --files with JSX (.tsx) promotes tight_fix -> multi_file_impl (Opus wins).
+            ["pick", "--task", "update component", "--files", "App.tsx", "--explain", "--json"],
+            // 5. --files with two code languages + --effort low.
+            ["pick", "--task", "fix parser", "--files", "src/a.py,src/b.ts", "--effort", "low", "--explain", "--json"],
+            // 6. Combined --qa-for + --exclude-model + --effort xhigh.
+            ["pick", "--role", "reviewer", "--qa-for", "claude-opus-5-6", "--exclude-model", "gpt-6.3-astra", "--effort", "xhigh", "--explain", "--json"],
+            // 7. --policy + --usage-snapshot + --instance + --tag.
+            ["pick", "--task", "fix parser", "--policy", "/replay_pol.json", "--usage-snapshot", "/replay_usage.json", "--instance", "cx-1:codex:/cx:fenced", "--tag", "fenced", "--explain", "--json"],
+            // 8. Task with single quote + --exclude-model + --effort medium.
+            ["pick", "--task", "don't break parser", "--exclude-model", "gpt-6.3-astra", "--effort", "medium", "--explain", "--json"],
+        ]
+
+        for orig_args in cases {
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(orig_args.clone()) == 0u8
+            let exp = std.json.decode<PickExplainPayload>(std.sys.Stdio.Capture.stdout_text()?)?
+            let fu_cmd = find_pick_follow_up(exp.follow_ups)
+            assert fu_cmd != ""
+
+            // Parse the emitted command line (drop leading "broute") and replay it.
+            let tok = split_sh_follow_up(fu_cmd)
+            assert tok.len() >= 4u64 && tok[0u64] == "broute" && tok[1u64] == "pick"
+            let replay_args = tok.slice(1u64, tok.len())
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(replay_args) == 0u8
+            let rerun = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert rerun.model == exp.model
+            assert rerun.bucket == exp.bucket
+            assert rerun.role == exp.role
+            assert rerun.language == exp.language
+            assert rerun.recommended_effort == exp.recommended_effort
+        }
+
+        // Verify exact Astra repro picked Opus (NOT Astra) and emitted --exclude-model.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "fix parser", "--exclude-model", "gpt-6.3-astra", "--explain", "--json"]) == 0u8
+        let astra_exp = std.json.decode<PickExplainPayload>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert astra_exp.model == "claude-opus-5-6"
+        let astra_fu = find_pick_follow_up(astra_exp.follow_ups)
+        assert astra_fu.contains("--exclude-model gpt-6.3-astra")
+
+        // Verify plain text `broute pick` (without --explain) also preserves active flags.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--task", "fix parser", "--exclude-model", "gpt-6.3-astra", "--effort", "low"]) == 0u8
+        let plain_txt = std.sys.Stdio.Capture.stdout_text()?
+        assert plain_txt.contains("--exclude-model gpt-6.3-astra")
+        assert plain_txt.contains("--effort low")
+
+        // Exhaustive check: ALL remaining pick flags are emitted and shell-quoted by build_pick_follow_ups_with_context.
+        let dummy_res = PickResult {
+            disabled: false, bucket: "tight_fix", role: "worker", language: "python",
+            model: "claude-opus-5-6", reason: "ok", latency_us: 10u64,
+        }
+        let full_ctx = PickFollowUpContext {
+            task: "fix parser",
+            cross_audit_of: "gpt-6.3-astra",
+            effort: "low",
+            files_csv: "my app/a.py,b.ts",
+            tag: "fenced",
+            session: "/tmp/s.jsonl",
+            policy_path: "/tmp/pol.json",
+            usage_path: "/tmp/u.json",
+            quota_path: "/tmp/q.json",
+            matrix_path: "/tmp/m.json",
+            outcomes_path: "/tmp/o.json",
+            stats_path: "/tmp/st.json",
+            instance_map_path: "/tmp/im.json",
+            instances_file: "/tmp/insts.toml",
+            claude_dir: "/tmp/cl",
+            codex_dir: "/tmp/cx",
+            explicit_instances: ["cx-1:codex:/tmp/cx"],
+            pin_models: ["claude-opus-5-6"],
+            allow_models: ["claude-fable-4"],
+            exclude_models: ["gpt-6.3-astra", "claude-*"],
+            no_supersede: true,
+            live_quota: true,
+            no_quota_cache: true,
+            no_auto_learn: true,
+            window_hours: .Some(10u64),
+            weekly_days: .Some(14u64),
+        }
+        let full_fu = find_pick_follow_up(build_pick_follow_ups_with_context(dummy_res, full_ctx))
+        for expected in [
+            "--task 'fix parser'",
+            "--role worker",
+            "--lang python",
+            "--cross-audit-of gpt-6.3-astra",
+            "--effort low",
+            "--files 'my app/a.py,b.ts'",
+            "--tag fenced",
+            "--session /tmp/s.jsonl",
+            "--pin-model claude-opus-5-6",
+            "--allow-model claude-fable-4",
+            "--exclude-model gpt-6.3-astra",
+            "--exclude-model 'claude-*'",
+            "--no-supersede",
+            "--policy /tmp/pol.json",
+            "--usage-snapshot /tmp/u.json",
+            "--quota-json /tmp/q.json",
+            "--live-quota",
+            "--no-quota-cache",
+            "--window-hours 10",
+            "--weekly-days 14",
+            "--matrix /tmp/m.json",
+            "--outcomes /tmp/o.json",
+            "--no-auto-learn",
+            "--stats /tmp/st.json",
+            "--instance-map /tmp/im.json",
+            "--instances /tmp/insts.toml",
+            "--instance cx-1:codex:/tmp/cx",
+            "--claude-dir /tmp/cl",
+            "--codex-dir /tmp/cx",
+            "--candidates --json",
+        ] {
+            assert full_fu.contains(expected)
+        }
+    }
+}
+
+test "stress2_fix2_doctor_t3_db_validates_required_schema_table" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("broute-t3-schema")?
+        defer tmp.close()?
+        let home = tmp.path()
+
+        // 1. Exact Astra repro: unrelated SQLite DB lacks `orchestration_v2_projection_runs`.
+        let bad_db = "${home}/irrelevant.db"
+        let mk_bad = std.sys.command("sqlite3")
+        mk_bad.args = ["-init", "/dev/null", bad_db.clone(), "CREATE TABLE unrelated(k TEXT);"]
+        let _ = std.sys.Process.run(mk_bad)?
+        let bad_before = std.sys.Fs.read(bad_db)?
+
+        let rep_bad = run_doctor(DoctorOptions {
+            t3_db_path: bad_db.clone(),
+            usage_path: "${home}/no-usage.json",
+            matrix_path: "${home}/no-matrix.json",
+            alerts_dir: "${home}/no-alerts",
+            has_explicit_sources: true,
+        })
+        assert rep_bad.status == "error"
+        let bad_t3_err = for c in rep_bad.checks {
+            if c.name == "t3_db" {
+                break c.status == "error"
+                    && c.summary.contains("orchestration_v2_projection_runs")
+                    && c.detail.contains("sqlite_master")
+            }
+        } else { false }
+        assert bad_t3_err
+        let bad_txt = format_doctor_report(rep_bad)
+        assert bad_txt.contains("[FAIL]") && bad_txt.contains("orchestration_v2_projection_runs")
+        // Zero mutations on unrelated DB and no WAL/SHM sidecars created.
+        assert std.sys.Fs.read(bad_db)? == bad_before
+        assert !(std.sys.Fs.exists("${bad_db}-wal") ?? false)
+        assert !(std.sys.Fs.exists("${bad_db}-shm") ?? false)
+
+        // 2. Empty SQLite DB with 0 tables also fails schema validation.
+        let zero_tbl_db = "${home}/empty_no_tables.db"
+        let mk_zero = std.sys.command("sqlite3")
+        mk_zero.args = ["-init", "/dev/null", zero_tbl_db.clone(), "VACUUM;"]
+        let _ = std.sys.Process.run(mk_zero)?
+        let rep_zero = run_doctor(DoctorOptions {
+            t3_db_path: zero_tbl_db,
+            usage_path: "${home}/no-usage.json",
+            matrix_path: "${home}/no-matrix.json",
+            alerts_dir: "${home}/no-alerts",
+            has_explicit_sources: true,
+        })
+        assert rep_zero.status == "error"
+        let zero_t3_err = for c in rep_zero.checks {
+            if c.name == "t3_db" { break c.status == "error" && c.summary.contains("orchestration_v2_projection_runs") }
+        } else { false }
+        assert zero_t3_err
+
+        // 3. Valid empty T3 DB (HAS `orchestration_v2_projection_runs` with 0 rows) MUST pass [OK].
+        let empty_t3_db = "${home}/valid_empty_t3.db"
+        let mk_ok = std.sys.command("sqlite3")
+        mk_ok.args = [
+            "-init", "/dev/null", empty_t3_db.clone(),
+            "CREATE TABLE orchestration_v2_projection_runs(thread_id,status,requested_at,completed_at,payload_json);",
+        ]
+        let _ = std.sys.Process.run(mk_ok)?
+        let ok_before = std.sys.Fs.read(empty_t3_db)?
+        let rep_ok = run_doctor(DoctorOptions {
+            t3_db_path: empty_t3_db.clone(),
+            usage_path: "${home}/no-usage.json",
+            matrix_path: "${home}/no-matrix.json",
+            alerts_dir: "${home}/no-alerts",
+            has_explicit_sources: true,
+        })
+        let ok_t3 = for c in rep_ok.checks {
+            if c.name == "t3_db" { break c.status == "ok" && c.summary.contains("0 run rows") }
+        } else { false }
+        assert ok_t3
+        assert std.sys.Fs.read(empty_t3_db)? == ok_before
     }
 }

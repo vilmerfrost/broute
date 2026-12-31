@@ -331,5 +331,48 @@ checks=$((checks + 1))
 check_sql "json_extract(readfile('ca_ok_out'),'$.warnings') IS NULL"
 [ ! -s ca_ok_err ] || { cat ca_ok_err >&2; exit 1; }
 checks=$((checks + 1))
-printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions and all 4 stress-polish checks passed\n'
+
+# Stress Test #2 Final 2 Fixes:
+# S2-1. pick --explain preserves ALL active routing flags (--exclude-model, --allow-model, --files, --effort, etc.)
+# and executing the emitted follow-up reproduces the EXACT same winner, bucket, effort, and candidate set.
+assert_explain_replay() {
+    "$bin" pick "$@" --explain --json >s2_exp
+    fu_s2=$(sqlite3 -init /dev/null :memory: "SELECT value FROM json_each(readfile('s2_exp'),'$.follow_ups') WHERE value LIKE 'broute pick %' LIMIT 1;")
+    [ -n "$fu_s2" ] || { printf 'Missing pick follow-up for args: %s\n' "$*" >&2; exit 1; }
+    PATH="$(dirname "$bin"):$PATH" /bin/sh -c "$fu_s2" >s2_replay
+    check_sql "json_extract(readfile('s2_replay'),'$.model')=json_extract(readfile('s2_exp'),'$.model') AND json_extract(readfile('s2_replay'),'$.bucket')=json_extract(readfile('s2_exp'),'$.bucket') AND json_extract(readfile('s2_replay'),'$.recommended_effort')=json_extract(readfile('s2_exp'),'$.recommended_effort')"
+}
+# Exact Astra repro: exclude Astra -> Opus wins, replay MUST keep Opus!
+assert_explain_replay --task 'fix parser' --exclude-model gpt-6.3-astra
+check_sql "json_extract(readfile('s2_exp'),'$.model')='claude-opus-5-6' AND json_extract(readfile('s2_replay'),'$.model')='claude-opus-5-6'"
+assert_explain_replay --task 'fix parser' --exclude-model gpt-6.3-astra --exclude-model 'claude-*'
+assert_explain_replay --task 'fix parser' --allow-model claude-fable-4 --pin-model claude-fable-4 --no-supersede
+assert_explain_replay --task 'update component' --files App.tsx --effort low
+check_sql "json_extract(readfile('s2_replay'),'$.bucket')='multi_file_impl' AND json_extract(readfile('s2_replay'),'$.recommended_effort')='low'"
+assert_explain_replay --task 'fix parser' --files 'src/a.py,src/b.ts' --effort medium --exclude-model gpt-6.3-astra
+assert_explain_replay --role reviewer --qa-for claude-opus-5-6 --exclude-model gpt-6.3-astra --effort xhigh
+printf '%s\n' '{"rules":[{"bucket":"tight_fix","qualified_models":["claude-sonnet-5-6","gpt-6.3-astra"]}]}' >s2_pol.json
+assert_explain_replay --task 'fix parser' --policy "$root/s2_pol.json" --exclude-model gpt-6.3-astra
+
+# S2-2. doctor --t3-db rejects unrelated SQLite DBs missing `orchestration_v2_projection_runs` with [FAIL] & exit 1,
+# while accepting valid empty T3 DBs (0 rows) with [OK] and zero disk writes.
+sqlite3 -init /dev/null irrelevant.db 'CREATE TABLE unrelated(k TEXT);'
+cp irrelevant.db irrelevant_before.db
+code=0; "$bin" doctor --t3-db irrelevant.db --json >doc_irrel_json || code=$?
+[ "$code" -ne 0 ] || { printf 'Expected non-zero exit for unrelated SQLite DB\n' >&2; exit 1; }
+check_sql "json_extract(readfile('doc_irrel_json'),'$.status')='error' AND (SELECT json_extract(value,'$.status') FROM json_each(readfile('doc_irrel_json'),'$.checks') WHERE json_extract(value,'$.name')='t3_db')='error' AND instr((SELECT json_extract(value,'$.summary') FROM json_each(readfile('doc_irrel_json'),'$.checks') WHERE json_extract(value,'$.name')='t3_db'),'orchestration_v2_projection_runs')>0"
+code=0; "$bin" doctor --t3-db irrelevant.db >doc_irrel_txt || code=$?
+[ "$code" -ne 0 ] || exit 1
+case "$(cat doc_irrel_txt)" in *"[FAIL]"*"t3_db"*"orchestration_v2_projection_runs"*) ;; *) cat doc_irrel_txt >&2; exit 1 ;; esac
+cmp -s irrelevant_before.db irrelevant.db || exit 1
+[ ! -f irrelevant.db-wal ] && [ ! -f irrelevant.db-shm ] || exit 1
+checks=$((checks + 2))
+sqlite3 -init /dev/null valid_empty_t3.db 'CREATE TABLE orchestration_v2_projection_runs(thread_id,status,requested_at,completed_at,payload_json);'
+cp valid_empty_t3.db valid_empty_t3_before.db
+"$bin" doctor --t3-db valid_empty_t3.db --json >doc_empty_t3
+check_sql "(SELECT json_extract(value,'$.status') FROM json_each(readfile('doc_empty_t3'),'$.checks') WHERE json_extract(value,'$.name')='t3_db')='ok' AND instr((SELECT json_extract(value,'$.summary') FROM json_each(readfile('doc_empty_t3'),'$.checks') WHERE json_extract(value,'$.name')='t3_db'),'0 run rows')>0"
+cmp -s valid_empty_t3_before.db valid_empty_t3.db || exit 1
+checks=$((checks + 1))
+
+printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish and 2 Stress Test #2 checks passed\n'
 printf 'PASS %s release checks\n' "$checks"

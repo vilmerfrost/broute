@@ -632,6 +632,10 @@ priv fn pick_text(res: PickResult, verbose: bool) -> str {
 }
 
 priv fn pick_text_with_task(res: PickResult, verbose: bool, task: str) -> str {
+    pick_text_with_context(res, verbose, PickFollowUpContext { task: task.clone() })
+}
+
+priv fn pick_text_with_context(res: PickResult, verbose: bool, ctx: PickFollowUpContext) -> str {
     let out = std.bytes.Bytes.with_capacity(512u64)
     if res.disabled {
         out.push_str("broute pick: disabled (BROUTE_OFF=1) [")
@@ -683,7 +687,7 @@ priv fn pick_text_with_task(res: PickResult, verbose: bool, task: str) -> str {
     out.push_str("reason: ")
     out.push_str(res.reason)
     out.push_byte(10u8)
-    let fups = build_pick_follow_ups(res, task)
+    let fups = build_pick_follow_ups_with_context(res, ctx)
     if !fups.is_empty() {
         out.push_str("Explore deeper:\n")
         for cmd in fups {

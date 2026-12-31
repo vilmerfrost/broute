@@ -478,7 +478,9 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     let explicit_specs: Vec<str> = Vec.new<str>()
     let has_explicit_sources: bool = false
     let window_hours: u64 = 5u64
+    let window_hours_opt: Option<u64> = .None
     let weekly_days: u64 = 7u64
+    let weekly_days_opt: Option<u64> = .None
     let policy_path: str = ""
     let pin_models: Vec<str> = Vec.new<str>()
     let exclusions = Vec.new<str>()
@@ -560,6 +562,7 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
                     return 2u8
                 }
             }
+            window_hours_opt = .Some(window_hours)
         } else if take_opt_val(args, mut i, "--weekly-days") is .Some(v) {
             weekly_days = try { std.num.parse_u64(v)? } catch {
                 std.Malformed { .. } | std.Overflow { .. } => {
@@ -567,6 +570,7 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
                     return 2u8
                 }
             }
+            weekly_days_opt = .Some(weekly_days)
         } else if take_opt_val(args, mut i, "--policy") is .Some(v) {
             policy_path = v
         } else {
@@ -576,10 +580,39 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         i = i + 1u64
     }
 
+    let fu_ctx = PickFollowUpContext {
+        task: task.clone(),
+        cross_audit_of: req.cross_audit_of.clone(),
+        effort: req.effort.clone(),
+        files_csv: files_csv.clone(),
+        tag: tag.clone(),
+        session: req.session.clone(),
+        policy_path: policy_path.clone(),
+        usage_path: usage_path.clone(),
+        quota_path: quota_path.clone(),
+        matrix_path: matrix_path.clone(),
+        outcomes_path: outcomes.clone(),
+        stats_path: stats_path.clone(),
+        instance_map_path: instance_map_path.clone(),
+        instances_file: instances_file.clone(),
+        claude_dir: claude_dir.clone(),
+        codex_dir: codex_dir.clone(),
+        explicit_instances: explicit_specs.clone(),
+        pin_models: pin_models.clone(),
+        allow_models: allow_models.clone(),
+        exclude_models: exclusions.clone(),
+        no_supersede: no_supersede,
+        live_quota: live_quota,
+        no_quota_cache: !use_cache,
+        no_auto_learn: !auto_learn,
+        window_hours: window_hours_opt,
+        weekly_days: weekly_days_opt,
+    }
+
     if is_broute_off() {
         let res = pick_model(.None, task, Vec.new<str>(), .None, .None)
         if explain {
-            let exp = build_pick_explain(res, task, req.cross_audit_of)
+            let exp = build_pick_explain(res, fu_ctx)
             if as_json { return write_stdout("${std.json.encode(exp)}\n") }
             return write_stdout(format_pick_explain_text(exp))
         }
@@ -694,7 +727,7 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         write_stderr("WARN: ${w}")
     }
     if explain {
-        let exp = build_pick_explain(res, task, req.cross_audit_of)
+        let exp = build_pick_explain(res, fu_ctx)
         if as_json {
             return write_stdout("${std.json.encode(exp)}\n")
         }
@@ -704,7 +737,7 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         let json = pick_json(move res, verbose)
         return write_stdout("$json\n")
     }
-    write_stdout(pick_text_with_task(res, verbose, task))
+    write_stdout(pick_text_with_context(res, verbose, fu_ctx))
 }
 
 priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {

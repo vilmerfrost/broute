@@ -260,12 +260,25 @@ priv fn handle_tool_pick(
     }
 
     let badge = confidence_badge(picked.confidence, picked.sample_n)
-    let fups = build_pick_follow_ups_with_audit(picked, task, req.cross_audit_of)
+    let fu_ctx = PickFollowUpContext {
+        task: task.clone(),
+        cross_audit_of: req.cross_audit_of.clone(),
+        effort: req.effort.clone(),
+        files_csv: std.text.join(files, ","),
+        tag: tag.clone(),
+        session: req.session.clone(),
+        policy_path: cfg.policy_path.clone(),
+        quota_path: quota_json_path.clone(),
+        live_quota: live_quota,
+        matrix_path: cfg.matrix_path.clone(),
+        stats_path: cfg.stats_path.clone(),
+    }
+    let fups = build_pick_follow_ups_with_context(picked, fu_ctx)
     let exp_why = ""
     let exp_reasons = Vec.new<str>()
     let exp_deltas = Vec.new<RunnerUpDelta>()
     if explain {
-        let exp = build_pick_explain(picked, task, req.cross_audit_of)
+        let exp = build_pick_explain(picked, fu_ctx)
         exp_why = exp.why
         exp_reasons = exp.reasons
         exp_deltas = exp.runner_up_deltas
