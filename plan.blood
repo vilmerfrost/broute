@@ -295,6 +295,16 @@ priv fn wave_candidate_score(
     base + headroom_adj - load_pen - burn_pen - risk_pen
 }
 
+priv fn pool_is_critical(eff_headroom: Option<f64>, load: u64, risk: str) -> bool {
+    if risk == "red" { return true }
+    if eff_headroom is .Some(h) {
+        let step: f64 = if risk == "amber" { 12.0 } else { 10.0 }
+        let proj_after: f64 = h - (load + 1u64).to_f64() * step
+        if h <= 10.0 || proj_after <= 0.0 { return true }
+    }
+    false
+}
+
 priv fn pick_wave_slot(
     candidates: Vec<PickCandidate>,
     pool_loads: Map<str, u64>,
@@ -326,6 +336,7 @@ priv fn pick_wave_slot(
 
     let pool_mins = pool_known_headroom(candidates, quota)
     let best_idx = 0u64
+    let best_critical = true
     let best_val = -1000.0
     let best_headroom = -1.0
     let best_load = 999999u64
@@ -345,13 +356,18 @@ priv fn pick_wave_slot(
         let cap5 = if entry_cap5 > 0.0 { entry_cap5 } else { model_soft_caps(c.model).0 }
         let eta = compute_pool_eta_minutes(eff_h, burn, tok5, cap5, c.cooldown_active)
         let risk = compute_pool_risk(c.status, eff_h, eta, c.resets_in_min, c.recent_429, burn)
+        let critical = pool_is_critical(eff_h, load, risk)
         let val = wave_candidate_score(c, eff_h, load, burn, risk)
         let hr = eff_h ?? 50.0
         let better = i == 0u64
-            || val > best_val + 0.0001
-            || (val >= best_val - 0.0001 && (hr > best_headroom + 0.01 || (hr >= best_headroom - 0.01 && load < best_load)))
+            || (!critical && best_critical)
+            || (critical == best_critical && (
+                val > best_val + 0.0001
+                || (val >= best_val - 0.0001 && (hr > best_headroom + 0.01 || (hr >= best_headroom - 0.01 && load < best_load)))
+            ))
         if better {
             best_idx = i
+            best_critical = critical
             best_val = val
             best_headroom = hr
             best_load = load
@@ -471,12 +487,16 @@ pub fn run_wave_plan(
         let builder = match chosen_opt {
             .Some(c) => {
                 let risk = record_pool_use(mut pools, mut pool_idx, mut pool_loads, c, quota, false)
+                let pk = effective_pool_key(c)
+                if risk == "red" {
+                    warnings.push("task #${i + 1u64} builder assigned to red-risk pool '${pk}' (no healthy under-cap pool available)")
+                }
                 PlanRoleAssignment {
                     model: c.model.clone(),
                     instance_id: c.instance_id.clone(),
                     provider_instance_id: candidate_provider_id(instances, quota, c.instance_id),
                     provider: c.provider.clone(),
-                    shared_pool: effective_pool_key(c),
+                    shared_pool: pk,
                     effort: picked.recommended_effort.clone(),
                     quality_score: c.score,
                     confidence: picked.confidence.clone(),
@@ -523,12 +543,16 @@ pub fn run_wave_plan(
             match qa_opt {
                 .Some(qc) => {
                     let qrisk = record_pool_use(mut pools, mut pool_idx, mut pool_loads, qc, quota, true)
+                    let qpk = effective_pool_key(qc)
+                    if qrisk == "red" {
+                        warnings.push("task #${i + 1u64} QA assigned to red-risk pool '${qpk}' (no healthy under-cap pool available)")
+                    }
                     .Some(PlanRoleAssignment {
                         model: qc.model.clone(),
                         instance_id: qc.instance_id.clone(),
                         provider_instance_id: candidate_provider_id(instances, quota, qc.instance_id),
                         provider: qc.provider.clone(),
-                        shared_pool: effective_pool_key(qc),
+                        shared_pool: qpk,
                         effort: qa_pick.recommended_effort.clone(),
                         quality_score: qc.score,
                         confidence: qa_pick.confidence.clone(),

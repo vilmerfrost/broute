@@ -116,7 +116,7 @@ priv fn mcp_initialize_result() -> str {
 priv fn mcp_tools_list_result() -> str {
     let b = std.bytes.Bytes.with_capacity(3072u64)
     b.push_str("{\"tools\":[")
-    b.push_str("{\"name\":\"broute_pick\",\"description\":\"Supply task, role, lang or cross_audit_of. Advisory fleet qualification-before-quota picker with decision receipts and cross-model QA support. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"role\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"session\":{\"type\":\"string\"},\"task\":{\"type\":\"string\"},\"files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"explicit_model\":{\"type\":\"string\"},\"cross_audit_of\":{\"type\":\"string\",\"description\":\"Exclude this model's family to select a cross-model QA reviewer\"},\"explain\":{\"type\":\"boolean\",\"description\":\"Include reasons and runner_up_deltas\"},\"tag\":{\"type\":\"string\"},\"compact\":{\"type\":\"boolean\"},\"live_quota\":{\"type\":\"boolean\"},\"quota_json\":{\"type\":\"string\"}}}},")
+    b.push_str("{\"name\":\"broute_pick\",\"description\":\"Supply task, role, lang or cross_audit_of. Advisory fleet qualification-before-quota picker with decision receipts and cross-model QA support. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"role\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"session\":{\"type\":\"string\"},\"task\":{\"type\":\"string\"},\"files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"explicit_model\":{\"type\":\"string\"},\"cross_audit_of\":{\"type\":\"string\",\"description\":\"Exclude this model's family to select a cross-model QA reviewer\"},\"qa_for\":{\"type\":\"string\",\"description\":\"Alias for cross_audit_of\"},\"explain\":{\"type\":\"boolean\",\"description\":\"Include reasons and runner_up_deltas\"},\"tag\":{\"type\":\"string\"},\"compact\":{\"type\":\"boolean\"},\"live_quota\":{\"type\":\"boolean\"},\"quota_json\":{\"type\":\"string\"}}}},")
     b.push_str("{\"name\":\"broute_plan\",\"description\":\"Balance parallel multi-agent tasks across healthy provider pools with optional cross-model QA pairing. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"tasks\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"List of tasks in the parallel wave\"},\"with_qa\":{\"type\":\"boolean\",\"description\":\"Pair each builder with a different-family cross-model QA reviewer\"},\"max_per_pool\":{\"type\":\"integer\",\"description\":\"Optional max concurrent assignments per pool\"},\"role\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"},\"tag\":{\"type\":\"string\"},\"live_quota\":{\"type\":\"boolean\"},\"quota_json\":{\"type\":\"string\"}},\"required\":[\"tasks\"]}},")
     b.push_str("{\"name\":\"broute_doctor\",\"description\":\"Read-only health check for policy, instances, T3 DB/WAL, quota cache, usage snapshot freshness, skill matrix and spin alerts.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"t3_db\":{\"type\":\"string\"},\"usage_snapshot\":{\"type\":\"string\"},\"alerts_dir\":{\"type\":\"string\"}}}},")
     b.push_str("{\"name\":\"broute_spin_check\",\"description\":\"Detect spinning sessions (failing_tool_loop, edit_oscillation, context_thrash, quota_backoff, read_loop) with concrete recovery actions. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"hours\":{\"type\":\"integer\"},\"session\":{\"type\":\"string\"},\"from_alerts_dir\":{\"type\":\"boolean\"}}}},")
@@ -162,8 +162,24 @@ priv fn handle_tool_pick(
             req.language = args.opt_str("lang")? ?? ""
             req.effort = args.opt_str("effort")? ?? ""
             req.session = args.opt_str("session")? ?? ""
-            if args.opt_str("cross_audit_of")? is .Some(ca) { req.cross_audit_of = ca.trim() }
-            else if args.opt_str("qa_for")? is .Some(qa) { req.cross_audit_of = qa.trim() }
+            let ca_opt = args.opt_str("cross_audit_of")?
+            let qa_opt = args.opt_str("qa_for")?
+            if ca_opt is .Some(ca) && qa_opt is .Some(qa) {
+                let ca_t = ca.trim()
+                let qa_t = qa.trim()
+                if ascii_lower_str(ca_t) != ascii_lower_str(qa_t) {
+                    return mcp_jsonrpc_err(
+                        id_raw,
+                        -32602i64,
+                        "Invalid params: conflicting qa_for ('${qa_t}') and cross_audit_of ('${ca_t}') values",
+                    )
+                }
+                req.cross_audit_of = ca_t
+            } else if ca_opt is .Some(ca) {
+                req.cross_audit_of = ca.trim()
+            } else if qa_opt is .Some(qa) {
+                req.cross_audit_of = qa.trim()
+            }
             if args.opt_str("task")? is .Some(t) { task = t }
             if args.opt_str("explicit_model")? is .Some(em) { explicit_model = em.trim() }
             if args.opt_str("tag")? is .Some(tg) { tag = tg.trim() }

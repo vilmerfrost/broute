@@ -78,8 +78,34 @@ priv fn pretty_json(raw: str) -> str {
     }
 }
 
+@derive(std.Eq, std.Json)
+priv struct CliErrorPayload {
+    pub error: str,
+    pub code: u8,
+}
+
 priv fn write_stderr(text: str) needs { std.sys.Env, std.sys.Stdio } {
     std.sys.Stdio.eprintln(redact_home_paths(text))
+}
+
+priv fn record_audit_flag(
+    mut has_audit: bool,
+    mut audit_first: str,
+    mut audit_conflict: Option<(str, str)>,
+    raw_val: str,
+) -> str {
+    let trimmed = raw_val.trim()
+    if !has_audit {
+        has_audit = true
+        audit_first = trimmed.clone()
+        return trimmed
+    }
+    if ascii_lower_str(audit_first) != ascii_lower_str(trimmed) {
+        if audit_conflict.is_none() {
+            audit_conflict = .Some((audit_first.clone(), trimmed.clone()))
+        }
+    }
+    audit_first.clone()
 }
 
 priv fn split_flag_eq(arg: str, flag: str) -> Option<str> {
@@ -487,6 +513,9 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     let allow_models: Vec<str> = Vec.new<str>()
     let no_supersede: bool = false
     let as_json: bool = false
+    let has_audit_flag: bool = false
+    let audit_first: str = ""
+    let audit_conflict: Option<(str, str)> = .None
 
     let i: u64 = 1u64
     while i < args.len() {
@@ -500,9 +529,9 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         } else if a == "--explain" {
             explain = true
         } else if take_opt_val(args, mut i, "--cross-audit-of") is .Some(v) {
-            req.cross_audit_of = v.trim()
+            req.cross_audit_of = record_audit_flag(mut has_audit_flag, mut audit_first, mut audit_conflict, v)
         } else if take_opt_val(args, mut i, "--qa-for") is .Some(v) {
-            req.cross_audit_of = v.trim()
+            req.cross_audit_of = record_audit_flag(mut has_audit_flag, mut audit_first, mut audit_conflict, v)
         } else if take_opt_val(args, mut i, "--role") is .Some(v) {
             req.role = v
         } else if take_opt_val(args, mut i, "--lang") is .Some(v) {
@@ -578,6 +607,15 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             return 2u8
         }
         i = i + 1u64
+    }
+
+    if audit_conflict is .Some((first_v, second_v)) {
+        let msg = "broute pick: conflicting --qa-for / --cross-audit-of values ('${first_v}' vs '${second_v}')"
+        write_stderr(msg)
+        if as_json {
+            let _ = write_stdout("${std.json.encode(CliErrorPayload { error: msg, code: 2u8 })}\n")
+        }
+        return 2u8
     }
 
     let fu_ctx = PickFollowUpContext {
@@ -1509,6 +1547,7 @@ priv fn cli_early_exit(args: Vec<str>) -> Option<u8> needs { std.sys.Env, std.sy
         let repeatable = k == "--instance" || k == "--allow-model" || k == "--pin-model"
             || k == "--exclude-model" || k == "--remote" || k == "--merge-quota"
             || (cmd == "plan" && k == "--task")
+            || (cmd == "pick" && (k == "--qa-for" || k == "--cross-audit-of"))
         if !repeatable && !seen.insert(k.clone()) {
             write_stderr("broute $cmd: repeated option $k")
             return .Some(2u8)

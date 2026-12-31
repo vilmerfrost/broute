@@ -273,7 +273,7 @@ cp ro_wal_src/statev2.sqlite ro_wal_dir/statev2.sqlite
 if [ -f ro_wal_src/statev2.sqlite-wal ]; then cp ro_wal_src/statev2.sqlite-wal ro_wal_dir/statev2.sqlite-wal; fi
 if [ -f ro_wal_src/statev2.sqlite-shm ]; then cp ro_wal_src/statev2.sqlite-shm ro_wal_dir/statev2.sqlite-shm; fi
 # Also verify with an explicit non-empty WAL + SHM sidecar held open by a background sqlite3 process.
-sqlite3 -init /dev/null ro_wal_src/live.sqlite "PRAGMA journal_mode=WAL; CREATE TABLE orchestration_v2_projection_runs(thread_id,status,requested_at,completed_at,payload_json);" >/dev/null
+sqlite3 -init /dev/null ro_wal_src/live.sqlite "PRAGMA journal_mode=WAL; CREATE TABLE projection_projects(project_id,workspace_root); CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id); CREATE TABLE orchestration_v2_projection_runs(thread_id,status,requested_at,completed_at,payload_json); CREATE TABLE orchestration_v2_projection_subagents(child_thread_id,origin);" >/dev/null
 (
     printf "PRAGMA wal_autocheckpoint=0;\nINSERT INTO orchestration_v2_projection_runs VALUES ('t1','completed','2026-12-30T10:00:00Z','2026-12-30T10:01:00Z','{\"model\":\"gpt-6.3-astra\"}');\nINSERT INTO orchestration_v2_projection_runs VALUES ('t1','completed','2026-12-30T10:02:00Z','2026-12-30T10:03:00Z','{\"model\":\"claude-opus-5-6\"}');\nSELECT 'ready';\n"
     sleep 2
@@ -367,12 +367,55 @@ case "$(cat doc_irrel_txt)" in *"[FAIL]"*"t3_db"*"orchestration_v2_projection_ru
 cmp -s irrelevant_before.db irrelevant.db || exit 1
 [ ! -f irrelevant.db-wal ] && [ ! -f irrelevant.db-shm ] || exit 1
 checks=$((checks + 2))
-sqlite3 -init /dev/null valid_empty_t3.db 'CREATE TABLE orchestration_v2_projection_runs(thread_id,status,requested_at,completed_at,payload_json);'
+sqlite3 -init /dev/null valid_empty_t3.db 'CREATE TABLE projection_projects(project_id,workspace_root); CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id); CREATE TABLE orchestration_v2_projection_runs(thread_id,status,requested_at,completed_at,payload_json); CREATE TABLE orchestration_v2_projection_subagents(child_thread_id,origin);'
 cp valid_empty_t3.db valid_empty_t3_before.db
 "$bin" doctor --t3-db valid_empty_t3.db --json >doc_empty_t3
 check_sql "(SELECT json_extract(value,'$.status') FROM json_each(readfile('doc_empty_t3'),'$.checks') WHERE json_extract(value,'$.name')='t3_db')='ok' AND instr((SELECT json_extract(value,'$.summary') FROM json_each(readfile('doc_empty_t3'),'$.checks') WHERE json_extract(value,'$.name')='t3_db'),'0 run rows')>0"
+"$bin" sync-telemetry --t3-db valid_empty_t3.db --json >sync_empty_t3
+check_sql "json_extract(readfile('sync_empty_t3'),'$.t3_runs')=0"
 cmp -s valid_empty_t3_before.db valid_empty_t3.db || exit 1
-checks=$((checks + 1))
+checks=$((checks + 2))
 
-printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish and 2 Stress Test #2 checks passed\n'
+# Stress Test #3 Final 2 Fixes:
+# S3-1. Conflicting --qa-for / --cross-audit-of aliases fail closed (CLI exit 2 + valid JSON error when --json; MCP -32602),
+# while identical normalized values are accepted cleanly.
+code=0; "$bin" pick --task review --qa-for gpt-6.3-astra --cross-audit-of claude-opus-5-6 --json >s3_conf_json 2>s3_conf_err || code=$?
+[ "$code" = 2 ] || { printf 'Expected exit 2 for conflicting --qa-for / --cross-audit-of, got %s\n' "$code" >&2; exit 1; }
+check_sql "json_extract(readfile('s3_conf_json'),'$.code')=2 AND instr(json_extract(readfile('s3_conf_json'),'$.error'),'conflicting --qa-for / --cross-audit-of')>0"
+case "$(cat s3_conf_err)" in *"conflicting --qa-for / --cross-audit-of"*) ;; *) cat s3_conf_err >&2; exit 1 ;; esac
+code=0; "$bin" pick --task review --cross-audit-of claude-opus-5-6 --qa-for gpt-6.3-astra >s3_conf_txt 2>s3_conf_txt_err || code=$?
+[ "$code" = 2 ] || exit 1
+[ ! -s s3_conf_txt ] || exit 1
+case "$(cat s3_conf_txt_err)" in *"conflicting --qa-for / --cross-audit-of"*) ;; *) cat s3_conf_txt_err >&2; exit 1 ;; esac
+code=0; "$bin" pick --task review --qa-for gpt-6.3-astra --qa-for claude-opus-5-6 --json >s3_rep_json 2>s3_rep_err || code=$?
+[ "$code" = 2 ] || exit 1
+check_sql "json_extract(readfile('s3_rep_json'),'$.code')=2 AND instr(json_extract(readfile('s3_rep_json'),'$.error'),'conflicting --qa-for / --cross-audit-of')>0"
+"$bin" pick --task review --qa-for '  GPT-6.3-Astra ' --cross-audit-of gpt-6.3-astra --json >s3_same_json
+check_sql "json_extract(readfile('s3_same_json'),'$.model')!='' AND json_extract(readfile('s3_same_json'),'$.model') NOT LIKE 'gpt-%'"
+printf '%s\n%s\n' \
+    '{"jsonrpc":"2.0","id":409,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"review","qa_for":"gpt-6.3-astra","cross_audit_of":"claude-opus-5-6"}}}' \
+    '{"jsonrpc":"2.0","id":410,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"review","qa_for":" GPT-6.3-Astra ","cross_audit_of":"gpt-6.3-astra"}}}' \
+    | "$bin" mcp >s3_mcp_out
+sed -n '1p' s3_mcp_out >s3_mcp_1
+sed -n '2p' s3_mcp_out >s3_mcp_2
+check_sql "json_extract(readfile('s3_mcp_1'),'$.id')=409 AND json_extract(readfile('s3_mcp_1'),'$.error.code')=-32602 AND instr(json_extract(readfile('s3_mcp_1'),'$.error.message'),'conflicting')>0"
+check_sql "json_extract(readfile('s3_mcp_2'),'$.id')=410 AND json_extract(json_extract(readfile('s3_mcp_2'),'$.result.content[0].text'),'$.model') NOT LIKE 'gpt-%'"
+checks=$((checks + 2))
+
+# S3-2. partial.db with missing projection columns fails BOTH doctor --t3-db (exit 1 naming columns) AND sync-telemetry (exit 1), zero writes.
+sqlite3 -init /dev/null partial.db 'CREATE TABLE orchestration_v2_projection_runs(dummy INT);'
+cp partial.db partial_before.db
+code=0; "$bin" doctor --t3-db partial.db --json >doc_partial_json || code=$?
+[ "$code" = 1 ] || { printf 'Expected exit 1 for partial.db doctor --json, got %s\n' "$code" >&2; exit 1; }
+check_sql "json_extract(readfile('doc_partial_json'),'$.status')='error' AND (SELECT json_extract(value,'$.status') FROM json_each(readfile('doc_partial_json'),'$.checks') WHERE json_extract(value,'$.name')='t3_db')='error' AND instr((SELECT json_extract(value,'$.summary') FROM json_each(readfile('doc_partial_json'),'$.checks') WHERE json_extract(value,'$.name')='t3_db'),'orchestration_v2_projection_runs.thread_id')>0 AND instr((SELECT json_extract(value,'$.summary') FROM json_each(readfile('doc_partial_json'),'$.checks') WHERE json_extract(value,'$.name')='t3_db'),'orchestration_v2_projection_runs.payload_json')>0"
+code=0; "$bin" doctor --t3-db partial.db >doc_partial_txt || code=$?
+[ "$code" = 1 ] || exit 1
+case "$(cat doc_partial_txt)" in *"[FAIL]"*"t3_db"*"orchestration_v2_projection_runs.thread_id"*) ;; *) cat doc_partial_txt >&2; exit 1 ;; esac
+code=0; "$bin" sync-telemetry --t3-db partial.db --json >sync_partial_out 2>sync_partial_err || code=$?
+[ "$code" = 1 ] || { printf 'Expected exit 1 for partial.db sync-telemetry, got %s\n' "$code" >&2; exit 1; }
+cmp -s partial_before.db partial.db || exit 1
+[ ! -f partial.db-wal ] && [ ! -f partial.db-shm ] || exit 1
+checks=$((checks + 2))
+
+printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2 and Stress Test #3 checks passed\n'
 printf 'PASS %s release checks\n' "$checks"

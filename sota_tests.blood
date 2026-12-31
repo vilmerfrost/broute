@@ -44,7 +44,10 @@ test "sota_doctor_zero_config_and_healthy_t3_wal_and_stale_snapshot" {
         let seed = std.sys.command("sqlite3")
         seed.args = ["-init", "/dev/null", db_path.clone(), r#"
 PRAGMA journal_mode=WAL;
+CREATE TABLE projection_projects(project_id,workspace_root);
+CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id);
 CREATE TABLE orchestration_v2_projection_runs(thread_id,status,requested_at,completed_at,payload_json);
+CREATE TABLE orchestration_v2_projection_subagents(child_thread_id,origin);
 INSERT INTO orchestration_v2_projection_runs VALUES ('t1','completed','2026-12-28T10:00:00Z','2026-12-28T10:01:00Z','{"model":"gpt-6.3-astra"}');
 "#]
         let _ = std.sys.Process.run(seed)?
@@ -1295,13 +1298,75 @@ test "stress2_fix2_doctor_t3_db_validates_required_schema_table" {
         } else { false }
         assert zero_t3_err
 
-        // 3. Valid empty T3 DB (HAS `orchestration_v2_projection_runs` with 0 rows) MUST pass [OK].
+        // 3. Partial T3 schema (table exists with wrong columns) MUST fail doctor AND sync-telemetry!
+        let partial_db = "${home}/partial.db"
+        let mk_part = std.sys.command("sqlite3")
+        mk_part.args = [
+            "-init", "/dev/null", partial_db.clone(),
+            "CREATE TABLE orchestration_v2_projection_runs(dummy INT);",
+        ]
+        let _ = std.sys.Process.run(mk_part)?
+        let part_before = std.sys.Fs.read(partial_db)?
+        let rep_part = run_doctor(DoctorOptions {
+            t3_db_path: partial_db.clone(),
+            usage_path: "${home}/no-usage.json",
+            matrix_path: "${home}/no-matrix.json",
+            alerts_dir: "${home}/no-alerts",
+            has_explicit_sources: true,
+        })
+        assert rep_part.status == "error"
+        let part_err = for c in rep_part.checks {
+            if c.name == "t3_db" {
+                break c.status == "error"
+                    && c.summary.contains("orchestration_v2_projection_runs.thread_id")
+                    && c.summary.contains("orchestration_v2_projection_runs.payload_json")
+                    && c.summary.contains("orchestration_v2_projection_subagents")
+            }
+        } else { false }
+        assert part_err
+        assert std.sys.Fs.read(partial_db)? == part_before
+        assert !(std.sys.Fs.exists("${partial_db}-wal") ?? false)
+        assert !(std.sys.Fs.exists("${partial_db}-shm") ?? false)
+        let part_sync_res: Result<(), std.sys.IoError> = try {
+            let m = SkillMatrix {}
+            ingest_t3(mut m, partial_db, std.time.wall_ns(), QualityPolicy {})?
+        }
+        assert part_sync_res is .Err(_)
+
+        // 4. Missing just one companion column (projection_projects.workspace_root) MUST fail doctor too.
+        let miss_col_db = "${home}/missing_col.db"
+        let mk_mc = std.sys.command("sqlite3")
+        mk_mc.args = ["-init", "/dev/null", miss_col_db.clone(), r#"
+CREATE TABLE projection_projects(project_id);
+CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id);
+CREATE TABLE orchestration_v2_projection_runs(thread_id,status,requested_at,completed_at,payload_json);
+CREATE TABLE orchestration_v2_projection_subagents(child_thread_id,origin);
+"#]
+        let _ = std.sys.Process.run(mk_mc)?
+        let rep_mc = run_doctor(DoctorOptions {
+            t3_db_path: miss_col_db,
+            usage_path: "${home}/no-usage.json",
+            matrix_path: "${home}/no-matrix.json",
+            alerts_dir: "${home}/no-alerts",
+            has_explicit_sources: true,
+        })
+        assert rep_mc.status == "error"
+        let mc_err = for c in rep_mc.checks {
+            if c.name == "t3_db" {
+                break c.status == "error" && c.summary.contains("projection_projects.workspace_root")
+            }
+        } else { false }
+        assert mc_err
+
+        // 5. Valid full-schema empty T3 DB (0 rows) MUST pass BOTH doctor [OK] and sync-telemetry!
         let empty_t3_db = "${home}/valid_empty_t3.db"
         let mk_ok = std.sys.command("sqlite3")
-        mk_ok.args = [
-            "-init", "/dev/null", empty_t3_db.clone(),
-            "CREATE TABLE orchestration_v2_projection_runs(thread_id,status,requested_at,completed_at,payload_json);",
-        ]
+        mk_ok.args = ["-init", "/dev/null", empty_t3_db.clone(), r#"
+CREATE TABLE projection_projects(project_id,workspace_root);
+CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id);
+CREATE TABLE orchestration_v2_projection_runs(thread_id,status,requested_at,completed_at,payload_json);
+CREATE TABLE orchestration_v2_projection_subagents(child_thread_id,origin);
+"#]
         let _ = std.sys.Process.run(mk_ok)?
         let ok_before = std.sys.Fs.read(empty_t3_db)?
         let rep_ok = run_doctor(DoctorOptions {
@@ -1315,6 +1380,145 @@ test "stress2_fix2_doctor_t3_db_validates_required_schema_table" {
             if c.name == "t3_db" { break c.status == "ok" && c.summary.contains("0 run rows") }
         } else { false }
         assert ok_t3
+        let ok_sync = SkillMatrix {}
+        ingest_t3(mut ok_sync, empty_t3_db, std.time.wall_ns(), QualityPolicy {})?
+        assert ok_sync.t3_runs == 0u64
         assert std.sys.Fs.read(empty_t3_db)? == ok_before
+    }
+}
+
+test "stress3_fix1_reject_conflicting_qa_for_and_cross_audit_of_cli_and_mcp" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        // 1. Exact repro: --qa-for + --cross-audit-of with different values -> exit 2 + valid JSON error when --json is passed.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch_cli([
+            "pick", "--task", "review",
+            "--qa-for", "gpt-6.3-astra",
+            "--cross-audit-of", "claude-opus-5-6",
+            "--json",
+        ]) == 2u8
+        let err_json = std.sys.Stdio.Capture.stdout_text()?
+        let err_cur = std.json.Cursor.new(err_json)
+        assert err_cur.field("code")?.as_i64()? == 2i64
+        let err_msg = err_cur.field("error")?.as_str()?
+        assert err_msg.contains("conflicting --qa-for / --cross-audit-of")
+        assert err_msg.contains("gpt-6.3-astra") && err_msg.contains("claude-opus-5-6")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("conflicting --qa-for / --cross-audit-of")
+
+        // 2. Reversed order without --json -> exit 2, empty stdout, clear stderr.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch_cli([
+            "pick", "--task", "review",
+            "--cross-audit-of", "claude-opus-5-6",
+            "--qa-for", "gpt-6.3-astra",
+        ]) == 2u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("conflicting --qa-for / --cross-audit-of")
+
+        // 3. Repeated --qa-for or repeated --cross-audit-of with different values -> exit 2 + valid JSON error.
+        let bad_cases: Vec<Vec<str>> = [
+            ["pick", "--task", "review", "--qa-for", "gpt-6.3-astra", "--qa-for", "claude-opus-5-6", "--json"],
+            ["pick", "--task", "review", "--cross-audit-of", "gpt-6.3-astra", "--cross-audit-of", "claude-opus-5-6", "--json"],
+        ]
+        for bad_args in bad_cases {
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert dispatch_cli(bad_args) == 2u8
+            let j = std.sys.Stdio.Capture.stdout_text()?
+            let c = std.json.Cursor.new(j)
+            assert c.field("code")?.as_i64()? == 2i64
+            assert c.field("error")?.as_str()?.contains("conflicting --qa-for / --cross-audit-of")
+        }
+
+        // 4. Identical normalized values (case + whitespace) are idempotent and accepted cleanly!
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch_cli([
+            "pick", "--task", "review",
+            "--qa-for", "  GPT-6.3-Astra ",
+            "--cross-audit-of", "gpt-6.3-astra",
+            "--json",
+        ]) == 0u8
+        let ok_pick = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert ok_pick.model != "" && !same_model_family_group(ok_pick.model, "gpt-6.3-astra")
+
+        // 5. MCP broute_pick rejects conflicting qa_for + cross_audit_of with -32602 preserving exact request ID!
+        let cfg = McpConfig { stats_path: "", alerts_dir: "/no-alerts", instances: Vec.new<InstanceConfig>(), policy_path: "" }
+        let mcp_conflict_1 = r#"{"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"review","qa_for":"gpt-6.3-astra","cross_audit_of":"claude-opus-5-6"}}}"#
+        let r1 = handle_mcp_request(cfg, .None, .None, mcp_conflict_1) ?? ""
+        let c1 = std.json.Cursor.new(r1)
+        assert c1.field("id")?.as_i64()? == 91i64
+        assert c1.field("error")?.field("code")?.as_i64()? == -32602i64
+        assert c1.field("error")?.field("message")?.as_str()?.contains("conflicting")
+
+        let mcp_conflict_2 = r#"{"jsonrpc":"2.0","id":"req-qa-2","method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"review","cross_audit_of":"claude-opus-5-6","qa_for":"gpt-6.3-astra"}}}"#
+        let r2 = handle_mcp_request(cfg, .None, .None, mcp_conflict_2) ?? ""
+        let c2 = std.json.Cursor.new(r2)
+        assert c2.field("id")?.as_str()? == "req-qa-2"
+        assert c2.field("error")?.field("code")?.as_i64()? == -32602i64
+
+        // 6. MCP broute_pick accepts matching normalized qa_for + cross_audit_of cleanly!
+        let mcp_same = r#"{"jsonrpc":"2.0","id":92,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"review","qa_for":" GPT-6.3-Astra ","cross_audit_of":"gpt-6.3-astra"}}}"#
+        let r_ok = handle_mcp_request(cfg, .None, .None, mcp_same) ?? ""
+        let pick_ok = std.json.decode<McpPickPayload>(extract_mcp_tool_text(r_ok)?)?
+        assert pick_ok.model != "" && !same_model_family_group(pick_ok.model, "gpt-6.3-astra")
+    }
+}
+
+test "stress3_q3_plan_never_drains_red_or_low_headroom_ahead_of_healthy" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        let fleet: Vec<InstanceConfig> = [
+            InstanceConfig { id: "codex-burn-red", provider: "codex", dir: "/rb" },
+            InstanceConfig { id: "codex-crit-4", provider: "codex", dir: "/rc" },
+            InstanceConfig { id: "claude-healthy", provider: "claude", dir: "/ch" },
+        ]
+        // codex-burn-red has 70% headroom but red burn risk (ETA ~15 min); codex-crit-4 has 4% headroom (red);
+        // claude-healthy has 70% headroom (green).
+        let snap = QuotaSnapshot { entries: [
+            QuotaEntry {
+                instance_id: "codex-burn-red", provider: "codex", model: "gpt-6.3-astra",
+                quota_source: "snapshot", headroom_pct: 70.0,
+                account_tokens_5h: 3000000u64, burn_tokens_per_min: 500000.0,
+            },
+            QuotaEntry {
+                instance_id: "codex-crit-4", provider: "codex", model: "gpt-6.3-astra",
+                quota_source: "snapshot", headroom_pct: 4.0,
+            },
+            QuotaEntry {
+                instance_id: "claude-healthy", provider: "claude", model: "claude-opus-5-6",
+                quota_source: "snapshot", headroom_pct: 70.0,
+            },
+        ] }
+        let tasks: Vec<PlanTaskInput> = [
+            PlanTaskInput { task: "fix parser 1.py" },
+            PlanTaskInput { task: "fix parser 2.py" },
+            PlanTaskInput { task: "fix parser 3.py" },
+            PlanTaskInput { task: "fix parser 4.py" },
+            PlanTaskInput { task: "fix parser 5.py" },
+        ]
+        let rep = run_wave_plan(
+            tasks, false, 0u64, "", "", "", .Some(snap.clone()), .None, clone_instances(fleet), SkillMatrix {}, UsageSnapshot {},
+        )
+        for a in rep.assignments {
+            assert a.builder.shared_pool == "claude-healthy"
+        }
+
+        // With --max-per-pool 2 across 3 tasks: first 2 go to healthy pool, 3rd overflows cleanly with warning & cap respected.
+        let tasks3: Vec<PlanTaskInput> = [
+            PlanTaskInput { task: "fix parser 1.py" },
+            PlanTaskInput { task: "fix parser 2.py" },
+            PlanTaskInput { task: "fix parser 3.py" },
+        ]
+        let capped = run_wave_plan(
+            tasks3, false, 2u64, "", "", "", .Some(snap), .None, clone_instances(fleet), SkillMatrix {}, UsageSnapshot {},
+        )
+        assert capped.assignments[0u64].builder.shared_pool == "claude-healthy"
+        assert capped.assignments[1u64].builder.shared_pool == "claude-healthy"
+        assert capped.assignments[2u64].builder.shared_pool != "claude-healthy"
+        for p in capped.pools { assert p.assigned_builders + p.assigned_qa <= 2u64 }
+        let saw_red_warn = for w in capped.warnings { if w.contains("red-risk pool") { break true } } else { false }
+        assert saw_red_warn
     }
 }

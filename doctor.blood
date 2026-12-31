@@ -134,7 +134,36 @@ priv fn check_instances_health(opts: DoctorOptions) -> (DoctorCheck, Vec<Instanc
 
 priv enum T3ProbeResult {
     Ok { count: i64 },
-    MissingSchema { table: str },
+    MissingSchema { missing: Vec<str> },
+}
+
+priv fn check_t3_table_cols(
+    mut db: bsqlite.Database,
+    table: str,
+    required_cols: Vec<str>,
+    mut missing: Vec<str>,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let exists = false
+    t3_rows(
+        mut db,
+        "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND lower(name)='${table}' LIMIT 1",
+        .None,
+        { _row => exists = true },
+    )?
+    if !exists {
+        missing.push("table '${table}'")
+        return
+    }
+    let have = Set.new<str>()
+    t3_rows(mut db, "PRAGMA table_info(${table})", .None, { row =>
+        let col_name = ascii_lower_str(t3_text(row.column(1)?)?)
+        if col_name != "" { let _ = have.insert(col_name) }
+    })?
+    for col in required_cols {
+        if !have.contains(col) {
+            missing.push("${table}.${col}")
+        }
+    }
 }
 
 priv fn probe_t3_runs(path: str) -> T3ProbeResult needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -142,16 +171,49 @@ priv fn probe_t3_runs(path: str) -> T3ProbeResult needs { std.sys.Fs } fails { b
     defer bsqlite.Database.close(move db)
     db.set_busy_timeout(std.time.Duration { ns: 250000000i64 })
     let _ = db.exec("BEGIN")?
-    let has_runs = false
-    t3_rows(
+    let missing = Vec.new<str>()
+    // Validate every table and column queried by t3_ingest.blood + t3_reader.blood.
+    check_t3_table_cols(
         mut db,
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='orchestration_v2_projection_runs' LIMIT 1",
-        .None,
-        { _row => has_runs = true },
+        "orchestration_v2_projection_runs",
+        ["thread_id", "status", "requested_at", "completed_at", "payload_json"],
+        mut missing,
     )?
-    if !has_runs {
+    check_t3_table_cols(
+        mut db,
+        "orchestration_v2_projection_subagents",
+        ["child_thread_id", "origin"],
+        mut missing,
+    )?
+    check_t3_table_cols(
+        mut db,
+        "orchestration_v2_projection_threads",
+        ["thread_id", "project_id"],
+        mut missing,
+    )?
+    check_t3_table_cols(
+        mut db,
+        "projection_projects",
+        ["project_id", "workspace_root"],
+        mut missing,
+    )?
+    if !missing.is_empty() {
         let _ = db.exec("COMMIT")?
-        return T3ProbeResult.MissingSchema { table: "orchestration_v2_projection_runs" }
+        return T3ProbeResult.MissingSchema { missing }
+    }
+    // Verify rowid-backed projection query succeeds (rejects WITHOUT ROWID tables or views).
+    let rowid_res: Result<(), bsqlite.Error> = try {
+        t3_rows(
+            mut db,
+            "SELECT rowid,thread_id,status,requested_at,completed_at,payload_json FROM orchestration_v2_projection_runs LIMIT 0",
+            .None,
+            { _row => () },
+        )?
+    }
+    if rowid_res is .Err(e) {
+        if e is bsqlite.Error.Busy { fail e }
+        let _ = db.exec("COMMIT")?
+        return T3ProbeResult.MissingSchema { missing: ["orchestration_v2_projection_runs.rowid"] }
     }
     let cnt = 0i64
     t3_rows(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_runs", .None, { row =>
@@ -187,12 +249,15 @@ priv fn check_t3_db_health(explicit: str) -> DoctorCheck needs { std.sys.Env, st
         }
     }
     match probe {
-        T3ProbeResult.MissingSchema { table } => DoctorCheck {
-            name: "t3_db",
-            status: "error",
-            summary: "missing required T3 schema table '${table}'",
-            detail: "SQLite database is readable but lacks required T3 table '${table}' in sqlite_master",
-            fix_cmd: "broute sync-telemetry --no-t3",
+        T3ProbeResult.MissingSchema { missing } => {
+            let joined = std.text.join(missing, ", ")
+            DoctorCheck {
+                name: "t3_db",
+                status: "error",
+                summary: "missing required T3 schema: ${joined}",
+                detail: "SQLite database is readable but failed read-only sqlite_master / PRAGMA table_info check for sync-telemetry (${joined})",
+                fix_cmd: "broute sync-telemetry --no-t3",
+            }
         },
         T3ProbeResult.Ok { count } => {
             let wal_note = if wal_exists { "WAL readable (${wal_size} B)" } else { "no WAL sidecar" }
