@@ -1,6 +1,6 @@
 # broute Architecture & Design
 
-## Routing in 1.6.0
+## Routing in 1.7.0
 
 `policy.blood` compares numeric versions independently of the exact ID returned to a provider. The picker collects model evidence before it builds qualification tiers. Policy aliases and the role priors for security review, root, master and performance use the same family index. The performance prior favors Neon. A higher measured score takes precedence. `models.blood` lists the index and replaces only the selected JSON policy array through a private atomic file. It resolves symlinks and holds a lock on the policy directory from read to rename. Listing scans the compact quota cache for model keys instead of decoding it. The index keeps parsed versions, and the picker checks each distinct model once.
 
@@ -11,7 +11,7 @@
 
 ## Quota data flow
 
-Directory discovery resolves T3 instance IDs before scanning. The CLI lists independent roots in parallel and keeps a single cache writer. Each file retains recent usage timestamps and parser offsets. Local scans, cached picks and host merges apply one account pool to each visible model row. The router uses this pool for account health. Exclusions constrain the eligible model list. A private short-lived projection caches pooled rows by file identity, timestamps and fleet. The projection key includes the policy pool map. It expires at the next provider reset, burn or cooldown boundary. The schema 8 file cache stores both Codex windows, raw 429 timestamps, `(dev, inode, mtime_ns)` identity, and the full consumed-prefix hash over `[0 .. byte_offset]`. The newest provider percentage in a pool supersedes token estimates. `usage.blood` reads the optional local schema 1 file separately on each CLI invocation and evaluates model constraints after pooling. Role filtering runs before ranking and preserves physical scan roots. Only an explicit `quota --remote` starts bssh.
+Directory discovery resolves T3 instance IDs before scanning. The CLI lists independent roots in parallel and keeps a single cache writer. Each file retains recent usage timestamps and parser offsets. Local scans, cached picks and host merges apply one account pool to each visible model row. The router uses this pool for account health. Exclusions constrain the eligible model list. A private short-lived projection caches pooled rows by file identity, timestamps and fleet. The projection key includes the policy pool map. It expires at the next provider reset, burn or cooldown boundary. The schema 9 file cache stores both Codex windows, raw 429 timestamps, `(dev, inode, mtime_ns, ctime_ns)` identity, rolling-window expiry timestamps (`earliest_5h_epoch_s`, `earliest_7d_epoch_s`, `cooldown_until_epoch_s`), and the full consumed-prefix hash over `[0 .. byte_offset]`. Cold `pick` also runs a live transcript scan when no cache exists yet and configured roots contain live transcript files. The newest provider percentage in a pool supersedes token estimates. `usage.blood` reads the optional local schema 1 file separately on each CLI invocation and evaluates model constraints after pooling. Role filtering runs before ranking and preserves physical scan roots. Only an explicit `quota --remote` starts bssh.
 
 ## Live quota collection
 

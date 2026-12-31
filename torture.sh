@@ -53,7 +53,7 @@ printf '%s\n' '{"rules":[{"bucket":"review_audit","qualified_models":["gpt-6.3-a
 printf '[{"model":"gpt-6.3-astra","role":"reviewer","language":"blood","true_done":true,"declines":1,"recorded_at":"%s"}]\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >cache/broute/outcomes-snapshot.json
 printf '%s\n' '{"entries":[{"model":"gpt-6.3-astra","headroom_pct":0.004,"quota_source":"provider"}]}' >tiny.json
 "$bin" pick --role security_review --lang blood --quota-json tiny.json --json >cli
-printf '%s\n' '{"id":1,"method":"tools/call","params":{"name":"broute_pick","arguments":{"role":"security_review","lang":"blood","quota_json":"tiny.json"}}}' | "$bin" mcp >response
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"broute_pick","arguments":{"role":"security_review","lang":"blood","quota_json":"tiny.json"}}}' | "$bin" mcp >response
 sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('response'),'$.result.content[0].text');" >mcp
 for result_file in cli mcp; do
     check_sql "json_extract(readfile('$result_file'),'$.status')='unavailable' AND instr(json_extract(readfile('$result_file'),'$.reason'),'(0 at 0%, 0 cooldown, 0 policy blocked, 1 declined)')>0"
@@ -111,13 +111,13 @@ printf '[{"model":"claude-opus-5-6","role":"worker","language":"vue","true_done"
 "$bin" pick --role worker --lang vue --json >cli
 check_sql "json_extract(readfile('cli'),'$.provider_instance_id')='writer-fenced' AND json_extract(readfile('cli'),'$.quota_headroom_pct')=78"
 check_sql "json_extract(readfile('cache/broute/quota-cache.json.pick'),'$.expires_ns')-json_extract(readfile('cache/broute/quota-cache.json.pick'),'$.created_ns')>60000000000"
-printf '%s\n' '{"id":1,"method":"tools/call","params":{"name":"broute_pick","arguments":{"role":"worker","lang":"vue"}}}' | "$bin" mcp >response
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"broute_pick","arguments":{"role":"worker","lang":"vue"}}}' | "$bin" mcp >response
 sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('response'),'$.result.content[0].text');" >mcp
 for key in model provider_instance_id quota_headroom_pct status quota_source resets_at sample_n; do
     check_sql "json_extract(readfile('cli'),'$.$key')=json_extract(readfile('mcp'),'$.$key')"
 done
 check_sql "json_extract(readfile('mcp'),'$.sample_n')=1 AND json_extract(readfile('mcp'),'$.resets_in_min')>0 AND json_extract(readfile('mcp'),'$.quota_cache_age_s')>=0"
-printf '%s\n' '{"id":2,"method":"tools/call","params":{"name":"broute_quota","arguments":{"compact":true}}}' | "$bin" mcp >response
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"broute_quota","arguments":{"compact":true}}}' | "$bin" mcp >response
 sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('response'),'$.result.content[0].text');" >compact
 check_sql "json_extract(readfile('compact'),'$.cache_hits')=1 AND json_array_length(readfile('compact'),'$.accounts[0].models')=0"
 printf 'CLI and MCP parity passed\n'
@@ -1572,5 +1572,89 @@ set -e
 check_sql "json_extract(readfile('cs6_p2_pick_empty'),'$.code')=2 AND instr(json_extract(readfile('cs6_p2_pick_empty'),'$.error'),'invalid --effort')>0 AND json_extract(readfile('cs6_p2_pick_eq'),'$.code')=2 AND json_extract(readfile('cs6_p2_pick_bad'),'$.code')=2 AND json_extract(readfile('cs6_p2_plan_empty'),'$.code')=2 AND instr(json_extract(readfile('cs6_p2_plan_empty'),'$.error'),'invalid --effort')>0 AND json_extract(readfile('cs6_p2_plan_eq'),'$.code')=2"
 checks=$((checks + 1))
 
-printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3, QA Audit, Stress Test #4, QA-12, QA-13, Cold Stress #5, QA-14, and Cold Stress #6 checks passed\n'
+# --- Cold Stress #7 regression suite (all 5 findings) ---
+# CS7-1 (P1 #1): Cold pick with active 429 (no prior quota, fresh cache dir) immediately enforces cooldown;
+# zero-transcript cold pick creates no spurious cache file.
+mkdir -p cs7_r1/p cs7_r1/empty_p
+cs7_ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+printf '{"timestamp":"%s","type":"assistant","isApiErrorMessage":true,"error":"rate_limit_error 429","message":{"id":"cs7_m1","model":"claude-opus-5-6","usage":{"input_tokens":50,"output_tokens":10},"content":[]}}\n' "$cs7_ts" >cs7_r1/p/run.jsonl
+XDG_CACHE_HOME="$root/cs7_r1/cache_cli" "$bin" pick --instance "p:claude:$root/cs7_r1/p" --lang blood --json >cs7_r1_pick
+check_sql "json_extract(readfile('cs7_r1_pick'),'$.status')='unavailable' AND json_extract(readfile('cs7_r1_pick'),'$.model')=''"
+[ -f "$root/cs7_r1/cache_cli/broute/quota-cache.json" ] || { echo "CS7-1 expected cache populated"; exit 1; }
+printf '%s\n' '{"jsonrpc":"2.0","id":1801,"method":"tools/call","params":{"name":"broute_pick","arguments":{"lang":"blood"}}}' | XDG_CACHE_HOME="$root/cs7_r1/cache_mcp" "$bin" mcp --instance "p:claude:$root/cs7_r1/p" >cs7_r1_mcp_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('cs7_r1_mcp_raw'),'$.result.content[0].text');" >cs7_r1_mcp
+check_sql "json_extract(readfile('cs7_r1_mcp'),'$.status')='unavailable' AND json_extract(readfile('cs7_r1_mcp'),'$.model')=''"
+XDG_CACHE_HOME="$root/cs7_r1/cache_empty" "$bin" pick --instance "p:claude:$root/cs7_r1/empty_p" --lang blood --json >cs7_r1_empty
+check_sql "json_extract(readfile('cs7_r1_empty'),'$.model')='claude-opus-5-6'"
+[ ! -f "$root/cs7_r1/cache_empty/broute/quota-cache.json" ] || { echo "CS7-1 zero-transcript pick must not create cache"; exit 1; }
+checks=$((checks + 3))
+
+# CS7-2 (P1 #2): 5h boundary (now - 17997s) & 7d boundary (now - 604797s) expiry + append after expiry -> cached matches --no-cache!
+mkdir -p cs7_r2/p5 cs7_r2/p7 cs7_r2/p5_app
+cs7_ts_5h=$(sqlite3 -init /dev/null :memory: "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-17997 seconds');")
+cs7_ts_7d=$(sqlite3 -init /dev/null :memory: "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-604797 seconds');")
+printf '{"timestamp":"%s","type":"assistant","message":{"id":"e5","model":"claude-opus-5-6","usage":{"input_tokens":50,"output_tokens":10},"content":[]}}\n' "$cs7_ts_5h" >cs7_r2/p5/run.jsonl
+printf '{"timestamp":"%s","type":"assistant","message":{"id":"e7","model":"claude-opus-5-6","usage":{"input_tokens":70,"output_tokens":10},"content":[]}}\n' "$cs7_ts_7d" >cs7_r2/p7/run.jsonl
+printf '{"timestamp":"%s","type":"assistant","message":{"id":"ea1","model":"claude-opus-5-6","usage":{"input_tokens":50,"output_tokens":10},"content":[]}}\n' "$cs7_ts_5h" >cs7_r2/p5_app/run.jsonl
+XDG_CACHE_HOME="$root/cs7_r2/c5" "$bin" quota --instance "p:claude:$root/cs7_r2/p5" --json >cs7_r2_5h_0
+XDG_CACHE_HOME="$root/cs7_r2/c7" "$bin" quota --instance "p:claude:$root/cs7_r2/p7" --json >cs7_r2_7d_0
+XDG_CACHE_HOME="$root/cs7_r2/ca" "$bin" quota --instance "p:claude:$root/cs7_r2/p5_app" --json >cs7_r2_app_0
+check_sql "json_extract(readfile('cs7_r2_5h_0'),'$.total_tokens_5h')=60 AND json_extract(readfile('cs7_r2_7d_0'),'$.total_tokens_7d')=80 AND json_extract(readfile('cs7_r2_app_0'),'$.total_tokens_5h')=60"
+sleep 4
+cs7_ts_now2=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+printf '{"timestamp":"%s","type":"assistant","message":{"id":"ea2","model":"claude-opus-5-6","usage":{"input_tokens":20,"output_tokens":5},"content":[]}}\n' "$cs7_ts_now2" >>cs7_r2/p5_app/run.jsonl
+XDG_CACHE_HOME="$root/cs7_r2/c5" "$bin" quota --instance "p:claude:$root/cs7_r2/p5" --json >cs7_r2_5h_1
+XDG_CACHE_HOME="$root/cs7_r2/c5" "$bin" quota --no-cache --instance "p:claude:$root/cs7_r2/p5" --json >cs7_r2_5h_nc
+XDG_CACHE_HOME="$root/cs7_r2/c7" "$bin" quota --instance "p:claude:$root/cs7_r2/p7" --json >cs7_r2_7d_1
+XDG_CACHE_HOME="$root/cs7_r2/c7" "$bin" quota --no-cache --instance "p:claude:$root/cs7_r2/p7" --json >cs7_r2_7d_nc
+XDG_CACHE_HOME="$root/cs7_r2/ca" "$bin" quota --instance "p:claude:$root/cs7_r2/p5_app" --json >cs7_r2_app_1
+XDG_CACHE_HOME="$root/cs7_r2/ca" "$bin" quota --no-cache --instance "p:claude:$root/cs7_r2/p5_app" --json >cs7_r2_app_nc
+check_sql "json_extract(readfile('cs7_r2_5h_1'),'$.total_tokens_5h')=0 AND json_extract(readfile('cs7_r2_5h_1'),'$.total_tokens_5h')=json_extract(readfile('cs7_r2_5h_nc'),'$.total_tokens_5h') AND json_extract(readfile('cs7_r2_5h_1'),'$.total_tokens_7d')=60 AND json_extract(readfile('cs7_r2_7d_1'),'$.total_tokens_7d')=0 AND json_extract(readfile('cs7_r2_7d_1'),'$.total_tokens_7d')=json_extract(readfile('cs7_r2_7d_nc'),'$.total_tokens_7d') AND json_extract(readfile('cs7_r2_app_1'),'$.total_tokens_5h')=25 AND json_extract(readfile('cs7_r2_app_1'),'$.total_tokens_5h')=json_extract(readfile('cs7_r2_app_nc'),'$.total_tokens_5h') AND json_extract(readfile('cs7_r2_app_1'),'$.cache_incremental')=0"
+checks=$((checks + 2))
+
+# CS7-3 (P1 #3): Same-size + touch -r mtime-preserved edit (60->90 and 429 injection) detected immediately!
+mkdir -p cs7_r3/p cs7_r3/cache
+printf 'ref\n' >cs7_r3/ref
+cs7_r3_60=$(printf '{"timestamp":"%s","type":"assistant","message":{"id":"m1","model":"claude-opus-5-6","usage":{"input_tokens":50,"output_tokens":10},"content":[]}}' "$cs7_ts_now2")
+cs7_r3_90=$(printf '{"timestamp":"%s","type":"assistant","message":{"id":"m1","model":"claude-opus-5-6","usage":{"input_tokens":80,"output_tokens":10},"content":[]}}' "$cs7_ts_now2")
+cs7_r3_429_base=$(printf '{"timestamp":"%s","type":"assistant","isApiErrorMessage":true,"error":"429","message":{"id":"m1","model":"claude-opus-5-6","content":[]}}' "$cs7_ts_now2")
+cs7_pad_n=$(( ${#cs7_r3_60} - ${#cs7_r3_429_base} ))
+cs7_pad=$(printf "%${cs7_pad_n}s" "")
+cs7_r3_429=$(printf '{"timestamp":"%s","type":"assistant","isApiErrorMessage":true,"error":"429%s","message":{"id":"m1","model":"claude-opus-5-6","content":[]}}' "$cs7_ts_now2" "$cs7_pad")
+printf '%s\n' "$cs7_r3_60" >cs7_r3/p/run.jsonl
+touch -r cs7_r3/ref cs7_r3/p/run.jsonl
+XDG_CACHE_HOME="$root/cs7_r3/cache" "$bin" quota --instance "p:claude:$root/cs7_r3/p" --json >cs7_r3_q0
+printf '%s\n' "$cs7_r3_90" >cs7_r3/p/run.jsonl
+touch -r cs7_r3/ref cs7_r3/p/run.jsonl
+XDG_CACHE_HOME="$root/cs7_r3/cache" "$bin" quota --instance "p:claude:$root/cs7_r3/p" --json >cs7_r3_q1
+printf '%s\n' "$cs7_r3_429" >cs7_r3/p/run.jsonl
+touch -r cs7_r3/ref cs7_r3/p/run.jsonl
+XDG_CACHE_HOME="$root/cs7_r3/cache" "$bin" pick --instance "p:claude:$root/cs7_r3/p" --lang blood --json >cs7_r3_pick
+check_sql "json_extract(readfile('cs7_r3_q0'),'$.total_tokens_5h')=60 AND json_extract(readfile('cs7_r3_q1'),'$.total_tokens_5h')=90 AND json_extract(readfile('cs7_r3_pick'),'$.status')='unavailable' AND json_extract(readfile('cs7_r3_pick'),'$.model')=''"
+checks=$((checks + 1))
+
+# CS7-4 (P2 #4): MCP rejects invalid JSON-RPC 2.0 envelopes with -32600.
+printf '%s\n%s\n%s\n' \
+    '{"jsonrpc":"1.0","id":1,"method":"ping"}' \
+    '{"jsonrpc":"2.0","id":true,"method":"ping"}' \
+    '{"jsonrpc":"2.0","id":2,"method":"ping"}' \
+    | "$bin" mcp >cs7_r4_out
+sed -n '1p' cs7_r4_out >cs7_r4_1
+sed -n '2p' cs7_r4_out >cs7_r4_2
+sed -n '3p' cs7_r4_out >cs7_r4_3
+check_sql "json_extract(readfile('cs7_r4_1'),'$.error.code')=-32600 AND json_extract(readfile('cs7_r4_2'),'$.error.code')=-32600 AND json_extract(readfile('cs7_r4_3'),'$.error') IS NULL AND json_extract(readfile('cs7_r4_3'),'$.id')=2"
+checks=$((checks + 1))
+
+# CS7-5 (P3 #5): doctor --usage-snapshot <missing> and --matrix <missing> exit 1 with error status.
+set +e
+"$bin" doctor --usage-snapshot "$root/cs7_missing_usage.json" --json >cs7_r5_u
+cs7_rc_u=$?
+"$bin" doctor --matrix "$root/cs7_missing_matrix.json" --json >cs7_r5_m
+cs7_rc_m=$?
+set -e
+[ "$cs7_rc_u" -eq 1 ] && [ "$cs7_rc_m" -eq 1 ] || { echo "CS7-5 expected exit 1, got $cs7_rc_u $cs7_rc_m"; exit 1; }
+check_sql "json_extract(readfile('cs7_r5_u'),'$.status')='error' AND json_extract(readfile('cs7_r5_m'),'$.status')='error'"
+checks=$((checks + 1))
+
+printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3, QA Audit, Stress Test #4, QA-12, QA-13, Cold Stress #5, QA-14, Cold Stress #6, and Cold Stress #7 checks passed\n'
 printf 'PASS %s release checks\n' "$checks"

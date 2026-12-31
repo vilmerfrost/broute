@@ -25,19 +25,22 @@ test "sota_doctor_zero_config_and_healthy_t3_wal_and_stale_snapshot" {
         }
 
         // 1. Zero-config clean directory: must warn cleanly (never crash or error).
-        let zero = run_doctor(DoctorOptions {
-            t3_db_path: "${home}/missing.sqlite",
-            usage_path: "${home}/missing-usage.json",
-            matrix_path: "${home}/missing-matrix.json",
-            alerts_dir: "${home}/missing-alerts",
-            has_explicit_sources: true,
-        })
-        assert zero.status == "warn"
-        assert zero.checks.len() == 7u64
-        assert zero.follow_ups.contains("broute quota --live")
-        let zero_txt = format_doctor_report(zero)
-        assert zero_txt.contains("[WARN]") && zero_txt.contains("Explore deeper:")
-        assert !zero_txt.contains(home)
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", "${home}/empty_home")
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", "${home}/empty_cfg")
+            std.sys.Env.Test.set("XDG_CACHE_HOME", "${home}/empty_cache")
+            let zero = run_doctor(DoctorOptions {
+                t3_db_path: "${home}/missing.sqlite",
+                alerts_dir: "${home}/missing-alerts",
+                has_explicit_sources: true,
+            })
+            assert zero.status == "warn"
+            assert zero.checks.len() == 7u64
+            assert zero.follow_ups.contains("broute quota --live")
+            let zero_txt = format_doctor_report(zero)
+            assert zero_txt.contains("[WARN]") && zero_txt.contains("Explore deeper:")
+            assert !zero_txt.contains(home)
+        }
 
         // 2. Healthy T3 WAL DB + fresh snapshot + fresh matrix + valid policy.
         let db_path = "${home}/statev2.sqlite"
@@ -5242,9 +5245,9 @@ test "cs6_p1_full_consumed_prefix_hash_catches_progress_insertion_and_same_width
                 let q0 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
                 assert q0.total_recent_429 == 0u64 && q0.total_tokens_5h == 110u64
 
-                // Verify schema 8 cache stores has_consumed_hash = true.
+                // Verify current schema cache stores has_consumed_hash = true.
                 let disk0 = std.json.decode<QuotaCacheDisk>(std.sys.Fs.read_text("${cdir}/broute/quota-cache.json")?)?
-                assert disk0.schema_version == 8u64 && disk0.files.len() == 1u64
+                assert disk0.schema_version == QUOTA_CACHE_SCHEMA_VERSION && disk0.files.len() == 1u64
                 assert disk0.files[0u64].has_consumed_hash
 
                 // Rewrite same inode inserting 429 inside the repeated 20+20 progress lines.
@@ -5387,5 +5390,297 @@ test "cs6_p2_empty_effort_json_emits_structured_error_payload_on_pick_and_plan" 
             assert payload.code == 2u8
             assert payload.error.contains("invalid --effort")
         }
+    }
+}
+
+test "cs7_p1_1_cold_pick_enforces_active_429_without_prior_quota_and_skips_empty_dirs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("broute_cs7_p1_1_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let home_dir = tmp.join("home")?
+        let p_dir = tmp.join("p")?
+        let empty_dir = tmp.join("empty_p")?
+        std.sys.Fs.make_dir_all(home_dir)?
+        std.sys.Fs.make_dir_all(p_dir)?
+        std.sys.Fs.make_dir_all(empty_dir)?
+
+        let ts = ts_ago(std.time.wall_ns(), 10i64)
+        let err_429 = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit_error 429\",\"message\":{\"id\":\"cs7_m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":50,\"output_tokens\":10},\"content\":[]}}\n"
+        write_fixture(std.path.join(p_dir, "run.jsonl"), err_429)?
+
+        provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("HOME", home_dir)
+
+            // 1. Cold CLI pick with fresh empty cache dir and active 429 -> immediately unavailable!
+            let c1 = tmp.join("cache_cli")?
+            std.sys.Env.Test.set("XDG_CACHE_HOME", c1)
+            assert !(std.sys.Fs.exists("${c1}/broute/quota-cache.json") ?? false)
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["pick", "--instance", "p:claude:${p_dir}", "--lang", "blood", "--json"]) == 0u8
+            let pk1 = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert pk1.status == "unavailable" && pk1.model == ""
+            assert std.sys.Fs.exists("${c1}/broute/quota-cache.json")?
+
+            // 2. Cold MCP broute_pick with fresh empty cache dir and active 429 -> immediately unavailable!
+            let c2 = tmp.join("cache_mcp")?
+            std.sys.Env.Test.set("XDG_CACHE_HOME", c2)
+            assert !(std.sys.Fs.exists("${c2}/broute/quota-cache.json") ?? false)
+            let mcp_cfg = McpConfig {
+                stats_path: "",
+                alerts_dir: "",
+                instances: [InstanceConfig { id: "p", provider: "claude", dir: p_dir.clone() }],
+                has_explicit_instances: true,
+                policy_path: "",
+            }
+            let .Some(rm_p) = handle_mcp_request(mcp_cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1801,"method":"tools/call","params":{"name":"broute_pick","arguments":{"lang":"blood"}}}"#) else { assert false; return }
+            let mp = std.json.decode<McpPickPayload>(mcp_tool_text(rm_p)?)?
+            assert mp.status == "unavailable" && mp.model == ""
+            assert std.sys.Fs.exists("${c2}/broute/quota-cache.json")?
+
+            // 3. Zero-transcript cold pick stays fast and does NOT create a spurious cache file.
+            let c3 = tmp.join("cache_empty")?
+            std.sys.Env.Test.set("XDG_CACHE_HOME", c3)
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["pick", "--instance", "p:claude:${empty_dir}", "--lang", "blood", "--json"]) == 0u8
+            let pk3 = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert pk3.model == "claude-opus-5-6"
+            assert !(std.sys.Fs.exists("${c3}/broute/quota-cache.json") ?? false)
+        }
+    }
+}
+
+test "cs7_p1_2_rolling_5h_7d_and_cooldown_expiry_invalidate_cache_and_resume" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let base_s: i64 = 1750000000i64
+        std.sys.Clock.Test.advance(std.time.Duration { ns: base_s * 1000000000i64 })
+        let cache = "/cs7_exp/cache.json"
+        let fleet: Vec<InstanceConfig> = [InstanceConfig { id: "p", provider: "claude", dir: "/cs7_exp/p" }]
+
+        // 1. 5h boundary: record at now - 17997s -> initially counted in 5h & 7d; after +4s excluded from 5h!
+        let ts_5h = format_ns_rfc3339((base_s - 17997i64) * 1000000000i64)
+        let row_5h = "{\"timestamp\":\"${ts_5h}\",\"type\":\"assistant\",\"message\":{\"id\":\"e5\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":50,\"output_tokens\":10},\"content\":[]}}\n"
+        write_fixture("/cs7_exp/p/s5.jsonl", row_5h)?
+
+        let q0 = run_quota_instances_cached(fleet, 5u64, 7u64, .None, cache, "")
+        assert q0.total_tokens_5h == 60u64 && q0.total_tokens_7d == 60u64
+        let disk0 = std.json.decode<QuotaCacheDisk>(std.sys.Fs.read_text(cache)?)?
+        assert disk0.schema_version == QUOTA_CACHE_SCHEMA_VERSION
+        assert disk0.files[0u64].earliest_5h_epoch_s == (base_s - 17997i64).to_u64()
+        assert disk0.files[0u64].earliest_7d_epoch_s == (base_s - 17997i64).to_u64()
+
+        // +1s: not expired yet -> O(1) cache hit.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1000000000i64 })
+        let q_hit = run_quota_instances_cached(fleet, 5u64, 7u64, .None, cache, "")
+        assert q_hit.cache_hits == 1u64 && q_hit.bytes_scanned == 0u64 && q_hit.total_tokens_5h == 60u64
+
+        // +3s (total +4s): 5h window expired -> cache invalidated, rescanned from byte 0, 5h == 0 matching --no-cache!
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 3000000000i64 })
+        let q_exp5 = run_quota_instances_cached(fleet, 5u64, 7u64, .None, cache, "")
+        let q_nc5 = run_quota_instances(fleet, 5u64, 7u64, .None)
+        assert q_exp5.total_tokens_5h == 0u64 && q_exp5.total_tokens_5h == q_nc5.total_tokens_5h
+        assert q_exp5.total_tokens_7d == 60u64 && q_exp5.total_tokens_7d == q_nc5.total_tokens_7d
+
+        // 2. Append AFTER 5h expiry: incremental resume must refuse expired entry and rescan from byte 0!
+        let cur_s = std.time.wall_ns() / 1000000000i64
+        let ts_5h_b = format_ns_rfc3339((cur_s - 17997i64) * 1000000000i64)
+        let row_b1 = "{\"timestamp\":\"${ts_5h_b}\",\"type\":\"assistant\",\"message\":{\"id\":\"b1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":50,\"output_tokens\":10},\"content\":[]}}\n"
+        let cache2 = "/cs7_exp/cache2.json"
+        let fleet2: Vec<InstanceConfig> = [InstanceConfig { id: "p", provider: "claude", dir: "/cs7_exp/p2" }]
+        write_fixture("/cs7_exp/p2/s.jsonl", row_b1)?
+        let qb0 = run_quota_instances_cached(fleet2, 5u64, 7u64, .None, cache2, "")
+        assert qb0.total_tokens_5h == 60u64
+
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 4000000000i64 })
+        let ts_now = format_ns_rfc3339(std.time.wall_ns())
+        let row_b2 = "{\"timestamp\":\"${ts_now}\",\"type\":\"assistant\",\"message\":{\"id\":\"b2\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":20,\"output_tokens\":5},\"content\":[]}}\n"
+        write_fixture("/cs7_exp/p2/s.jsonl", "${row_b1}${row_b2}")?
+        let qb1 = run_quota_instances_cached(fleet2, 5u64, 7u64, .None, cache2, "")
+        let qb_nc = run_quota_instances(fleet2, 5u64, 7u64, .None)
+        assert qb1.cache_incremental == 0u64
+        assert qb1.total_tokens_5h == 25u64 && qb1.total_tokens_5h == qb_nc.total_tokens_5h
+        assert qb1.total_tokens_7d == 85u64 && qb1.total_tokens_7d == qb_nc.total_tokens_7d
+
+        // 3. 7d boundary: record at now - 604797s -> counted initially; after +4s excluded from 7d!
+        let cur2_s = std.time.wall_ns() / 1000000000i64
+        let ts_7d = format_ns_rfc3339((cur2_s - 604797i64) * 1000000000i64)
+        let row_7d = "{\"timestamp\":\"${ts_7d}\",\"type\":\"assistant\",\"message\":{\"id\":\"e7\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":70,\"output_tokens\":10},\"content\":[]}}\n"
+        let cache3 = "/cs7_exp/cache3.json"
+        let fleet3: Vec<InstanceConfig> = [InstanceConfig { id: "p", provider: "claude", dir: "/cs7_exp/p3" }]
+        write_fixture("/cs7_exp/p3/s7.jsonl", row_7d)?
+        let q7_0 = run_quota_instances_cached(fleet3, 5u64, 7u64, .None, cache3, "")
+        assert q7_0.total_tokens_7d == 80u64 && q7_0.total_tokens_5h == 0u64
+
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 4000000000i64 })
+        let q7_1 = run_quota_instances_cached(fleet3, 5u64, 7u64, .None, cache3, "")
+        let q7_nc = run_quota_instances(fleet3, 5u64, 7u64, .None)
+        assert q7_1.total_tokens_7d == 0u64 && q7_1.total_tokens_7d == q7_nc.total_tokens_7d
+
+        // 4. Cooldown 429 boundary: 429 at now - 897s -> active initially; after +4s cooldown clears!
+        let cur3_s = std.time.wall_ns() / 1000000000i64
+        let ts_cd = format_ns_rfc3339((cur3_s - 897i64) * 1000000000i64)
+        let row_cd = "{\"timestamp\":\"${ts_cd}\",\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"429 rate_limit_error\",\"message\":{\"id\":\"cd1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5},\"content\":[]}}\n"
+        let cache4 = "/cs7_exp/cache4.json"
+        let fleet4: Vec<InstanceConfig> = [InstanceConfig { id: "p", provider: "claude", dir: "/cs7_exp/p4" }]
+        write_fixture("/cs7_exp/p4/cd.jsonl", row_cd)?
+        let qcd0 = run_quota_instances_cached(fleet4, 5u64, 7u64, .None, cache4, "")
+        assert qcd0.entries.len() == 1u64 && qcd0.entries[0u64].cooldown_active
+
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 4000000000i64 })
+        let qcd1 = run_quota_instances_cached(fleet4, 5u64, 7u64, .None, cache4, "")
+        assert qcd1.entries.len() == 1u64 && !qcd1.entries[0u64].cooldown_active
+        // Subsequent scan is a clean O(1) hit again (no thrashing).
+        let qcd2 = run_quota_instances_cached(fleet4, 5u64, 7u64, .None, cache4, "")
+        assert qcd2.cache_hits == 1u64 && qcd2.bytes_scanned == 0u64 && !qcd2.entries[0u64].cooldown_active
+    }
+}
+
+test "cs7_p1_3_same_size_touch_r_mtime_preserved_edit_detected_via_ctime_and_hash" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("broute_cs7_p1_3_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let home_dir = tmp.join("home")?
+        let p_dir = tmp.join("p")?
+        let cdir = tmp.join("cache")?
+        std.sys.Fs.make_dir_all(home_dir)?
+        std.sys.Fs.make_dir_all(p_dir)?
+        std.sys.Fs.make_dir_all(cdir)?
+
+        let ref_file = tmp.join("ref")?
+        write_fixture(ref_file, "ref")?
+        let run_path = std.path.join(p_dir, "run.jsonl")
+        let ts = ts_ago(std.time.wall_ns(), 10i64)
+        let row60 = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":50,\"output_tokens\":10},\"content\":[]}}\n"
+        let row90 = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":80,\"output_tokens\":10},\"content\":[]}}\n"
+        // Exact same-size 429 replacement padded with spaces inside error string.
+        assert row60.len() == row90.len()
+        let base_err = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"429\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"content\":[]}}\n"
+        let pad_len = row60.len() - base_err.len()
+        let pad_b = std.bytes.Bytes.with_capacity(pad_len)
+        for _ in 0u64..pad_len { pad_b.push_byte(32u8) }
+        let row429 = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"429${bytes_to_str(pad_b)}\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"content\":[]}}\n"
+        assert row429.len() == row60.len()
+
+        write_fixture(run_path, row60)?
+        let t1 = std.sys.command("touch")
+        t1.args = ["-r", ref_file.clone(), run_path.clone()]
+        let _ = std.sys.Process.run(t1)?
+
+        provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("HOME", home_dir)
+            std.sys.Env.Test.set("XDG_CACHE_HOME", cdir)
+
+            // 1. Initial cached quota -> 60 tokens.
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["quota", "--instance", "p:claude:${p_dir}", "--json"]) == 0u8
+            let q0 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert q0.total_tokens_5h == 60u64
+
+            // 2. Same-size in-place rewrite to 90 + touch -r (preserves inode, size, AND mtime!).
+            let ino0 = std.sys.Fs.stat(run_path)?.inode
+            let mt0 = std.sys.Fs.stat(run_path)?.modified.ns
+            rewrite_in_place_test(run_path, row90)?
+            let t2 = std.sys.command("touch")
+            t2.args = ["-r", ref_file.clone(), run_path.clone()]
+            let _ = std.sys.Process.run(t2)?
+            assert std.sys.Fs.stat(run_path)?.inode == ino0
+            assert std.sys.Fs.stat(run_path)?.modified.ns == mt0
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["quota", "--instance", "p:claude:${p_dir}", "--json"]) == 0u8
+            let q1 = std.json.decode<QuotaReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert q1.total_tokens_5h == 90u64
+
+            // 3. Same-size in-place rewrite injecting 429 + touch -r -> pick immediately sees unavailable!
+            rewrite_in_place_test(run_path, row429)?
+            let t3 = std.sys.command("touch")
+            t3.args = ["-r", ref_file.clone(), run_path.clone()]
+            let _ = std.sys.Process.run(t3)?
+            assert std.sys.Fs.stat(run_path)?.inode == ino0
+            assert std.sys.Fs.stat(run_path)?.modified.ns == mt0
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["pick", "--instance", "p:claude:${p_dir}", "--lang", "blood", "--json"]) == 0u8
+            let pk = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert pk.status == "unavailable" && pk.model == ""
+        }
+    }
+}
+
+test "cs7_p2_4_mcp_strict_jsonrpc_2_0_envelope_validation" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/cs7_mcp_home")
+        let cfg = McpConfig { stats_path: "", alerts_dir: "", instances: Vec.new<InstanceConfig>(), has_explicit_instances: false, policy_path: "" }
+
+        let invalid_envelopes: Vec<str> = [
+            r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#,
+            r#"{"jsonrpc":2.0,"id":1,"method":"ping"}"#,
+            r#"{"id":1,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":false,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":[],"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":{},"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":123}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":null}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":""}"#,
+            r#"{"jsonrpc":"2.0","id":1}"#,
+            r#"{"jsonrpc":"1.0","method":"ping"}"#,
+        ]
+        for bad in invalid_envelopes {
+            let .Some(resp) = handle_mcp_request(cfg, .None, .None, bad) else { assert false; return }
+            let code = std.json.Cursor.new(resp).field("error")?.field("code")?.as_i64()?
+            assert code == -32600i64
+        }
+
+        // Valid string, number, and null IDs succeed.
+        for ok_req in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":"req-1","method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+        ] {
+            let .Some(resp) = handle_mcp_request(cfg, .None, .None, ok_req) else { assert false; return }
+            assert std.json.Cursor.new(resp).opt_field("error")?.is_none()
+            assert std.json.Cursor.new(resp).field("result")?.kind()? is .Object
+        }
+
+        // Valid notification produces no response.
+        assert handle_mcp_request(cfg, .None, .None, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none()
+
+        // Malformed JSON still returns -32700 Parse error.
+        let .Some(bad_json) = handle_mcp_request(cfg, .None, .None, r#"{"jsonrpc":"2.0","id":true"#) else { assert false; return }
+        assert std.json.Cursor.new(bad_json).field("error")?.field("code")?.as_i64()? == -32700i64
+    }
+}
+
+test "cs7_p3_5_doctor_explicit_missing_usage_snapshot_or_matrix_exits_1" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/cs7_doc_home")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cs7_doc_cfg")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/cs7_doc_cache")
+
+        // 1. Default zero-config doctor warns and exits 0.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["doctor", "--json"]) == 0u8
+        let d0 = std.json.decode<DoctorReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert d0.status == "warn"
+
+        // 2. Explicit missing --usage-snapshot -> exit 1 with usage_snapshot status == "error".
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["doctor", "--usage-snapshot", "/cs7_doc_home/does-not-exist.json", "--json"]) == 1u8
+        let du = std.json.decode<DoctorReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert du.status == "error"
+        let u_err = for c in du.checks {
+            if c.name == "usage_snapshot" { break c.status == "error" }
+        } else { false }
+        assert u_err
+
+        // 3. Explicit missing --matrix -> exit 1 with skill_matrix status == "error".
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["doctor", "--matrix", "/cs7_doc_home/does-not-exist-matrix.json", "--json"]) == 1u8
+        let dm = std.json.decode<DoctorReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert dm.status == "error"
+        let m_err = for c in dm.checks {
+            if c.name == "skill_matrix" { break c.status == "error" }
+        } else { false }
+        assert m_err
     }
 }

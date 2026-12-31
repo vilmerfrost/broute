@@ -226,14 +226,14 @@ test "release MCP cached picks, live scans, mapped quota, compact pools and inva
             InstanceConfig { id: "writer", provider_instance_id: "writer", provider: "claude", dir: "/logs" },
             InstanceConfig { id: "writer-fenced", provider_instance_id: "writer-fenced", provider: "claude", dir: "" },
         ] }
-        let req = r#"{"id":1,"method":"tools/call","params":{"name":"broute_pick","arguments":{"role":"worker"}}}"#
-        let lang = r#"{"id":2,"method":"tools/call","params":{"name":"broute_pick","arguments":{"lang":"vue"}}}"#
+        let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"broute_pick","arguments":{"role":"worker"}}}"#
+        let lang = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"broute_pick","arguments":{"lang":"vue"}}}"#
         for line in [req.clone(), lang] {
             let text = extract_mcp_tool_text(handle_mcp_request(cfg, .None, .None, line) ?? "")?
             let p = std.json.decode<McpPickPayload>(text)?
             assert p.provider_instance_id == "writer-fenced" && p.model != ""
         }
-        let bad = r#"{"id":3,"method":"tools/call","params":{"name":"broute_pick","arguments":{"role":"worker","quota_json":"/bad"}}}"#
+        let bad = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"broute_pick","arguments":{"role":"worker","quota_json":"/bad"}}}"#
         assert (handle_mcp_request(cfg, .None, .None, bad) ?? "").contains("-32602")
         write_fixture("/bad", "{")?
         assert (handle_mcp_request(cfg, .None, .None, bad) ?? "").contains("-32602")
@@ -249,13 +249,13 @@ test "release MCP cached picks, live scans, mapped quota, compact pools and inva
         log.push(usage_line("claude-fable-test", 200, recent))
         log.push("{\"type\":\"rate_limit\",\"timestamp\":\"$recent\",\"model\":\"claude-fable-test\"}\n")
         write_fixture("/logs/thread.jsonl", log)?
-        let live = r#"{"id":4,"method":"tools/call","params":{"name":"broute_pick","arguments":{"role":"worker","live_quota":true}}}"#
+        let live = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"broute_pick","arguments":{"role":"worker","live_quota":true}}}"#
         for line in [live, req] {
             let text = extract_mcp_tool_text(handle_mcp_request(cfg, .None, .None, line) ?? "")?
             let p = std.json.decode<McpPickPayload>(text)?
             assert p.model == "" && p.reason.contains("cooldown")
         }
-        let quota = r#"{"id":5,"method":"tools/call","params":{"name":"broute_quota","arguments":{"compact":true}}}"#
+        let quota = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"broute_quota","arguments":{"compact":true}}}"#
         let text = extract_mcp_tool_text(handle_mcp_request(cfg, .None, .None, quota) ?? "")?
         let report = std.json.decode<QuotaReport>(text)?
         assert report.cache_hits == 1 && report.accounts.len() == 1

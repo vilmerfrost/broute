@@ -311,7 +311,17 @@ priv fn check_usage_snapshot_health(
     fleet: Vec<InstanceConfig>,
 ) -> DoctorCheck needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let path = resolve_usage_snapshot_path(usage_flag, policy)
+    let explicit = usage_flag.trim() != ""
     if path == "" || !(std.sys.Fs.exists(path) ?? false) {
+        if explicit {
+            return DoctorCheck {
+                name: "usage_snapshot",
+                status: "error",
+                summary: "explicit usage snapshot file not found",
+                detail: "pass a valid --usage-snapshot PATH or omit to use defaults",
+                fix_cmd: "broute quota --live",
+            }
+        }
         return DoctorCheck {
             name: "usage_snapshot",
             status: "warn",
@@ -320,7 +330,22 @@ priv fn check_usage_snapshot_health(
             fix_cmd: "broute quota --live",
         }
     }
-    let snap = load_usage_snapshot(usage_flag, policy)
+    let snap = if explicit {
+        match load_usage_snapshot_strict(usage_flag, policy) {
+            .Ok(s) => s,
+            .Err(_detail) => {
+                return DoctorCheck {
+                    name: "usage_snapshot",
+                    status: "error",
+                    summary: "explicit usage snapshot unreadable or invalid",
+                    detail: "expected readable schema 1 usage snapshot JSON",
+                    fix_cmd: "broute quota --live",
+                }
+            },
+        }
+    } else {
+        load_usage_snapshot(usage_flag, policy)
+    }
     if snap.schema != 1u64 {
         return DoctorCheck {
             name: "usage_snapshot",
@@ -387,6 +412,15 @@ priv fn check_usage_snapshot_health(
 priv fn check_matrix_health(matrix_path: str) -> DoctorCheck needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let path = matrix_file(matrix_path)
     if path == "" || !(std.sys.Fs.exists(path) ?? false) {
+        if matrix_path.trim() != "" {
+            return DoctorCheck {
+                name: "skill_matrix",
+                status: "error",
+                summary: "explicit skill matrix file not found",
+                detail: "pass a valid --matrix PATH or omit to use defaults",
+                fix_cmd: "broute sync-telemetry",
+            }
+        }
         return DoctorCheck {
             name: "skill_matrix",
             status: "warn",

@@ -454,6 +454,7 @@ pub struct FileEntry {
     pub instance_id: str,
     pub provider: Provider,
     pub mtime_ns: i64,
+    pub ctime_ns: i64 = 0i64,
     pub size: u64,
     pub dev: u64 = 0u64,
     pub inode: u64 = 0u64,

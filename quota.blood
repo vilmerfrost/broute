@@ -7,6 +7,7 @@ namespace broute
 // normalized headroom_pct, and cooldown_active — filtering 100% of superseded models from active results.
 
 priv const BURN_WINDOW_NS: i64 = 1800000000000i64
+priv const RACY_CTIME_WINDOW_NS: i64 = 50000000i64
 
 priv struct ModelQuotaAgg {
     pub recent: Vec<BurnSample> = Vec.new<BurnSample>(),
@@ -60,8 +61,39 @@ priv struct FileQuotaState {
     pub codex_cum_out: u64,
     pub saw_any_usage: bool,
     pub last_any_429_ns: i64 = 0i64,
+    pub earliest_5h_epoch_s: u64 = 0u64,
+    pub earliest_7d_epoch_s: u64 = 0u64,
+    pub cooldown_until_epoch_s: u64 = 0u64,
     pub bytes_scanned: u64,
     pub malformed_lines: u64,
+}
+
+priv fn note_earliest_5h(mut fs: FileQuotaState, ts_ns: i64) {
+    if ts_ns <= 0i64 { return }
+    let sec: u64 = (ts_ns / 1000000000i64).to_u64()
+    if sec == 0u64 { return }
+    if fs.earliest_5h_epoch_s == 0u64 || sec < fs.earliest_5h_epoch_s {
+        fs.earliest_5h_epoch_s = sec
+    }
+}
+
+priv fn note_earliest_7d(mut fs: FileQuotaState, ts_ns: i64) {
+    if ts_ns <= 0i64 { return }
+    let sec: u64 = (ts_ns / 1000000000i64).to_u64()
+    if sec == 0u64 { return }
+    if fs.earliest_7d_epoch_s == 0u64 || sec < fs.earliest_7d_epoch_s {
+        fs.earliest_7d_epoch_s = sec
+    }
+}
+
+priv fn note_cooldown_expiry(mut fs: FileQuotaState, ts_ns: i64) {
+    if ts_ns <= 0i64 { return }
+    let sec: u64 = (ts_ns / 1000000000i64).to_u64()
+    if sec == 0u64 { return }
+    let until_s: u64 = sec + COOLDOWN_WINDOW_SECS.to_u64()
+    if fs.cooldown_until_epoch_s == 0u64 || until_s < fs.cooldown_until_epoch_s {
+        fs.cooldown_until_epoch_s = until_s
+    }
 }
 
 priv fn new_file_quota_state(
@@ -219,11 +251,13 @@ priv fn add_usage_to_agg(
         row.tokens_7d = row.tokens_7d + raw_tokens
         row.weighted_7d = row.weighted_7d + weighted_tokens
         fs.models_seen_7d.insert(model.clone())
+        note_earliest_7d(mut fs, ts_ns)
     }
     if in_5h {
         row.tokens_5h = row.tokens_5h + raw_tokens
         row.weighted_5h = row.weighted_5h + weighted_tokens
         fs.models_seen_5h.insert(model.clone())
+        note_earliest_5h(mut fs, ts_ns)
     }
     let k = quota_agg_key(fs.instance_id, model)
     agg.insert(move k, move row)
@@ -256,12 +290,15 @@ priv fn add_429_to_agg(
     if in_5h || in_cd {
         row.recent_429_5h = row.recent_429_5h + 1u64
         fs.models_seen_5h.insert(eff_model.clone())
+        note_earliest_5h(mut fs, ts_ns)
     }
     if in_7d {
         fs.models_seen_7d.insert(eff_model.clone())
+        note_earliest_7d(mut fs, ts_ns)
     }
     if in_cd {
         row.recent_429_cooldown = row.recent_429_cooldown + 1u64
+        note_cooldown_expiry(mut fs, ts_ns)
     }
     if ts_ns > row.last_429_ns {
         row.last_429_ns = ts_ns
@@ -287,13 +324,14 @@ priv fn add_context_limit_to_agg(
         row.last_context_limit_ns = ts_ns
     }
     fs.models_seen_7d.insert(model.clone())
+    note_earliest_7d(mut fs, ts_ns)
     let k = quota_agg_key(fs.instance_id, model)
     agg.insert(move k, move row)
 }
 
 priv fn add_provider_used_pct(
     mut agg: Map<str, ModelQuotaAgg>,
-    fs: FileQuotaState,
+    mut fs: FileQuotaState,
     model: str,
     limits: std.json.Cursor,
     ts_ns: i64,
@@ -305,6 +343,7 @@ priv fn add_provider_used_pct(
     let (a, ar) = codex_window(limits, "primary")?
     let (b, br) = codex_window(limits, "secondary")?
     if a < 0.0 && b < 0.0 { return }
+    note_earliest_5h(mut fs, ts_ns)
     let row = ensure_model_agg(mut agg, fs.instance_id, model, fs.provider, fs.role_tags)
     if !row.has_provider_used_pct || ts_ns >= row.provider_used_ts_ns {
         row.has_provider_used_pct = true
@@ -809,7 +848,7 @@ priv fn process_codex_quota(
 
                 if payload.opt_field("rate_limits")? is .Some(rl_cur) {
                     if rl_cur.kind()? is .Object {
-                        add_provider_used_pct(mut agg, fs, target_model, rl_cur, ts_ns, cutoff_5h_ns)?
+                        add_provider_used_pct(mut agg, mut fs, target_model, rl_cur, ts_ns, cutoff_5h_ns)?
 
                         let hit_rl: bool = false
                         if rl_cur.opt_field("rate_limit_reached_type")? is .Some(r_cur) {
@@ -937,6 +976,9 @@ priv fn restore_file_state_from_cache(
     fs.codex_cum_out = cached.codex_cum_out
     fs.saw_any_usage = cached.saw_any_usage
     fs.last_any_429_ns = if cached.last_any_429_ns > 0i64 { cached.last_any_429_ns } else { 0i64 }
+    fs.earliest_5h_epoch_s = cached.earliest_5h_epoch_s
+    fs.earliest_7d_epoch_s = cached.earliest_7d_epoch_s
+    fs.cooldown_until_epoch_s = cached.cooldown_until_epoch_s
     for mid in cached.recent_msg_ids {
         let _ = record_seen_msg_id(mut fs, mid)
     }
@@ -1026,12 +1068,16 @@ priv fn build_cached_file_entry(
         provider: provider_name(fs.provider),
         mtime_sec: fe.mtime_ns / 1000000000i64,
         mtime_ns: fe.mtime_ns,
+        ctime_ns: fe.ctime_ns,
         dev: fe.dev,
         inode: fe.inode,
         size_bytes: fe.size,
         byte_offset: byte_offset,
         has_consumed_hash: has_consumed_hash,
         consumed_hash: consumed_hash,
+        earliest_5h_epoch_s: fs.earliest_5h_epoch_s,
+        earliest_7d_epoch_s: fs.earliest_7d_epoch_s,
+        cooldown_until_epoch_s: fs.cooldown_until_epoch_s,
         primary_model: fs.primary_model.clone(),
         last_ts_ns: fs.last_ts_ns,
         recent_msg_ids: tail_ids,
@@ -1126,11 +1172,38 @@ priv fn cached_entry_has_valid_429_state(prev: CachedQuotaFile, cutoff_5h_ns: i6
     prev.last_any_429_ns >= 0i64 && !missing_ml_429
 }
 
+priv fn cached_entry_windows_expired(
+    prev: CachedQuotaFile,
+    now_ns: i64,
+    cutoff_5h_ns: i64,
+    cutoff_7d_ns: i64,
+) -> bool {
+    if prev.earliest_5h_epoch_s > 0u64 && cutoff_5h_ns > 0i64 {
+        let c5_s: u64 = (cutoff_5h_ns / 1000000000i64).to_u64()
+        if c5_s >= prev.earliest_5h_epoch_s { return true }
+    }
+    if prev.earliest_7d_epoch_s > 0u64 && cutoff_7d_ns > 0i64 {
+        let c7_s: u64 = (cutoff_7d_ns / 1000000000i64).to_u64()
+        if c7_s >= prev.earliest_7d_epoch_s { return true }
+    }
+    if prev.cooldown_until_epoch_s > 0u64 && now_ns > 0i64 {
+        let now_s: u64 = (now_ns / 1000000000i64).to_u64()
+        if now_s >= prev.cooldown_until_epoch_s { return true }
+    }
+    false
+}
+
+priv fn ctime_is_racy(ctime_ns: i64, now_ns: i64) -> bool {
+    ctime_ns > 0i64 && now_ns >= ctime_ns && (now_ns - ctime_ns) < RACY_CTIME_WINDOW_NS
+}
+
 priv fn cached_entry_can_reuse_exact(
     prev: CachedQuotaFile,
     fe: FileEntry,
     cur_mtime_sec: i64,
+    now_ns: i64,
     cutoff_5h_ns: i64,
+    cutoff_7d_ns: i64,
     cooldown_cutoff_ns: i64,
 ) -> bool {
     let stale_5h = cutoff_5h_ns > 0i64 && fe.mtime_ns > 0i64 && fe.mtime_ns < cutoff_5h_ns && cached_file_has_5h_activity(prev)
@@ -1138,22 +1211,82 @@ priv fn cached_entry_can_reuse_exact(
     let mtime_ok = prev.mtime_sec == cur_mtime_sec && prev.mtime_ns == fe.mtime_ns
     has_429_ts
         && !stale_5h
+        && !cached_entry_windows_expired(prev, now_ns, cutoff_5h_ns, cutoff_7d_ns)
+        && prev.dev == fe.dev
+        && prev.inode == fe.inode
+        && mtime_ok
+        && prev.ctime_ns == fe.ctime_ns
+        && !ctime_is_racy(fe.ctime_ns, now_ns)
+        && prev.size_bytes == fe.size
+}
+
+priv fn cached_entry_can_revalidate_same_size(
+    prev: CachedQuotaFile,
+    fe: FileEntry,
+    cur_mtime_sec: i64,
+    now_ns: i64,
+    cutoff_5h_ns: i64,
+    cutoff_7d_ns: i64,
+    cooldown_cutoff_ns: i64,
+) -> bool {
+    let stale_5h = cutoff_5h_ns > 0i64 && fe.mtime_ns > 0i64 && fe.mtime_ns < cutoff_5h_ns && cached_file_has_5h_activity(prev)
+    let has_429_ts = cached_entry_has_valid_429_state(prev, cutoff_5h_ns, cooldown_cutoff_ns)
+    let mtime_ok = prev.mtime_sec == cur_mtime_sec && prev.mtime_ns == fe.mtime_ns
+    let has_ctime = prev.ctime_ns > 0i64 || fe.ctime_ns <= 0i64
+    has_429_ts
+        && !stale_5h
+        && !cached_entry_windows_expired(prev, now_ns, cutoff_5h_ns, cutoff_7d_ns)
+        && has_ctime
         && prev.dev == fe.dev
         && prev.inode == fe.inode
         && mtime_ok
         && prev.size_bytes == fe.size
+        && prev.byte_offset == prev.size_bytes
+        && prev.has_consumed_hash
+}
+
+priv fn verify_file_consumed_hash(path: str, prev: CachedQuotaFile, mut buf: std.bytes.Bytes) -> Option<i64>
+    needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let fd_st = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return .None
+        }
+    }
+    if fd_st.dev != prev.dev || fd_st.inode != prev.inode || fd_st.len != prev.size_bytes {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    let hashed_opt: Option<(u64, u64)> = try {
+        .Some(stream_hash_fd_prefix(fd, prev.byte_offset, mut buf)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if hashed_opt is .Some((hlen, hval)) {
+        if hlen == prev.byte_offset && hval == prev.consumed_hash {
+            return .Some(fd_st.changed.ns)
+        }
+    }
+    .None
 }
 
 priv fn cached_entry_can_try_resume(
     prev: CachedQuotaFile,
     fe: FileEntry,
+    now_ns: i64,
     cutoff_5h_ns: i64,
+    cutoff_7d_ns: i64,
     cooldown_cutoff_ns: i64,
 ) -> bool {
     let stale_5h = cutoff_5h_ns > 0i64 && fe.mtime_ns > 0i64 && fe.mtime_ns < cutoff_5h_ns && cached_file_has_5h_activity(prev)
     let has_429_ts = cached_entry_has_valid_429_state(prev, cutoff_5h_ns, cooldown_cutoff_ns)
     has_429_ts
         && !stale_5h
+        && !cached_entry_windows_expired(prev, now_ns, cutoff_5h_ns, cutoff_7d_ns)
         && prev.dev == fe.dev
         && prev.inode == fe.inode
         && fe.size > prev.byte_offset
@@ -1187,6 +1320,7 @@ priv fn scan_quota_file_cached(
         instance_id: fe.instance_id.clone(),
         provider: fe.provider,
         mtime_ns: if fd_st.modified.ns > 0i64 { fd_st.modified.ns } else { fe.mtime_ns },
+        ctime_ns: if fd_st.changed.ns > 0i64 { fd_st.changed.ns } else { fe.ctime_ns },
         size: fd_st.len,
         dev: fd_st.dev,
         inode: fd_st.inode,
@@ -1439,6 +1573,21 @@ priv fn quota_expiry(file: CachedQuotaFile, now: i64, deadline: i64) -> i64 {
     if file.mtime_sec > 0i64 && file.mtime_sec <= now / 1000000000i64 {
         next = std.num.min(next, (file.mtime_sec + 604801i64) * 1000000000i64)
     }
+    if file.earliest_5h_epoch_s > 0u64 {
+        let exp_5h = (file.earliest_5h_epoch_s.to_i64() + 18000i64) * 1000000000i64
+        if exp_5h > now { next = std.num.min(next, exp_5h) }
+        else { next = now }
+    }
+    if file.earliest_7d_epoch_s > 0u64 {
+        let exp_7d = (file.earliest_7d_epoch_s.to_i64() + 604800i64) * 1000000000i64
+        if exp_7d > now { next = std.num.min(next, exp_7d) }
+        else { next = now }
+    }
+    if file.cooldown_until_epoch_s > 0u64 {
+        let exp_cd = file.cooldown_until_epoch_s.to_i64() * 1000000000i64
+        if exp_cd > now { next = std.num.min(next, exp_cd) }
+        else { next = now }
+    }
     for m in file.models {
         for reset in [m.provider_reset_ns, m.other_reset_ns] {
             if reset > now { next = std.num.min(next, reset) }
@@ -1470,10 +1619,17 @@ priv fn live_files_signature(files: Vec<FileEntry>) -> u64 needs { std.sys.Fs } 
     for fe in files {
         let cpath = canonical_fs_path(fe.path)
         let p = if cpath != "" { cpath } else { std.path.normalize(fe.path) }
-        rows.push("${p}\t${fe.dev}\t${fe.inode}\t${fe.size}\t${fe.mtime_ns}")
+        rows.push("${p}\t${fe.dev}\t${fe.inode}\t${fe.size}\t${fe.mtime_ns}\t${fe.ctime_ns}")
     }
     rows.sort_by(|a: str, b: str| -> std.Ordering { std.bytes.cmp(a, b) })
     fnv1a_bytes(std.text.join(rows, "\n"))
+}
+
+priv fn live_files_have_racy_ctime(files: Vec<FileEntry>, now_ns: i64) -> bool {
+    for fe in files {
+        if ctime_is_racy(fe.ctime_ns, now_ns) { return true }
+    }
+    false
 }
 
 priv fn cached_files_stale_for_live(
@@ -1482,11 +1638,13 @@ priv fn cached_files_stale_for_live(
     live_roots: Vec<(str, str)>,
     now_ns: i64,
     cutoff_5h_ns: i64,
+    cutoff_7d_ns: i64,
     cooldown_cutoff_ns: i64,
 ) -> bool needs { std.sys.Fs } {
     let by_path = Map.new<str, CachedQuotaFile>()
     let by_canon = Map.new<str, CachedQuotaFile>()
     let live_keys = Set.new<str>()
+    let hash_buf = std.bytes.Bytes.new()
 
     for f in cached_files {
         by_path.insert(f.path.clone(), f.clone())
@@ -1504,7 +1662,12 @@ priv fn cached_files_stale_for_live(
         }
         let .Some(prev) = prev_opt else { return true }
         let cur_mtime_sec = fe.mtime_ns / 1000000000i64
-        if !cached_entry_can_reuse_exact(prev, fe, cur_mtime_sec, cutoff_5h_ns, cooldown_cutoff_ns) {
+        if !cached_entry_can_reuse_exact(prev, fe, cur_mtime_sec, now_ns, cutoff_5h_ns, cutoff_7d_ns, cooldown_cutoff_ns) {
+            if cached_entry_can_revalidate_same_size(prev, fe, cur_mtime_sec, now_ns, cutoff_5h_ns, cutoff_7d_ns, cooldown_cutoff_ns) {
+                if verify_file_consumed_hash(fe.path, prev, mut hash_buf).is_some() {
+                    continue
+                }
+            }
             return true
         }
     }
@@ -1525,6 +1688,52 @@ priv fn cached_files_stale_for_live(
         if !live_keys.contains(fkey) { return true }
     }
     false
+}
+
+priv fn refresh_pick_quota_from_live(
+    instances: Vec<InstanceConfig>,
+    policy: Option<PolicyConfig>,
+    cache_path: str,
+    move live_files: Vec<FileEntry>,
+    now: i64,
+    expires: i64,
+    mapping: u64,
+    live_sig: u64,
+    projection: str,
+) -> Option<QuotaSnapshot> needs { std.sys.Fs, std.sys.Clock } {
+    let scan_policy = policy.clone() ?? PolicyConfig {}
+    scan_policy.excluded_models.clear()
+    scan_policy.no_supersede = true
+    let refreshed = scan_quota(
+        instances,
+        5u64,
+        7u64,
+        .Some(scan_policy),
+        cache_path,
+        "",
+        .Some(move live_files),
+        false,
+    )
+    if refreshed.entries.is_empty() { return .None }
+    let snapshot = quota_snapshot_from_report(refreshed)
+    let new_key = quota_projection_key(cache_path, instances)
+    if new_key != "" {
+        let fresh_exp = snapshot_expiry_bound(snapshot, now, expires)
+        for f in read_quota_files(cache_path, 5u64, 7u64, true) {
+            fresh_exp = quota_expiry(f, now, fresh_exp)
+        }
+        let data = PickQuotaCache {
+            key: "v9/$new_key/$mapping/$live_sig",
+            created_ns: now,
+            expires_ns: fresh_exp,
+            snapshot: snapshot.clone(),
+        }
+        let _ = try {
+            write_private_atomic(projection, std.json.encode(data))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+    .Some(snapshot)
 }
 
 priv fn snapshot_expiry_bound(snap: QuotaSnapshot, now: i64, deadline: i64) -> i64 {
@@ -1549,7 +1758,7 @@ pub fn cached_pick_quota(instances: Vec<InstanceConfig>, cache_path: str) -> Opt
 pub fn cached_quota_for_policy(instances: Vec<InstanceConfig>, cache_path: str, policy: Option<PolicyConfig>)
     -> Option<QuotaSnapshot> needs { std.sys.Fs, std.sys.Clock } {
     let now = std.time.wall_ns()
-    if cache_path == "" || !path_exists_quiet(cache_path) { return .None }
+    if cache_path == "" { return .None }
     let owners = scan_owner_instances(instances)
     let roots = Vec.new<(str, str, u64)>()
     let live_roots = Vec.new<(str, str)>()
@@ -1575,54 +1784,31 @@ pub fn cached_quota_for_policy(instances: Vec<InstanceConfig>, cache_path: str, 
         Vec.new<FileEntry>()
     }
     let live_sig = if has_live_root { live_files_signature(live_files) } else { 0u64 }
-
-    let key = quota_projection_key(cache_path, instances)
     let mapping = if policy is .Some(p) { fnv1a_bytes(std.json.encode(p.account_pools)) } else { 0u64 }
     let projection = "$cache_path.pick"
     let expires = now + STALE_READING_S * 1000000000i64
-    if key != "" && !quota_cache_mode_is_loose(projection) {
+
+    if !path_exists_quiet(cache_path) {
+        if live_files.is_empty() { return .None }
+        return refresh_pick_quota_from_live(
+            instances, policy, cache_path, move live_files, now, expires, mapping, live_sig, projection,
+        )
+    }
+
+    let key = quota_projection_key(cache_path, instances)
+    if key != "" && !quota_cache_mode_is_loose(projection) && !live_files_have_racy_ctime(live_files, now) {
         let hit: Option<PickQuotaCache> = try {
             .Some(std.json.decode<PickQuotaCache>(std.sys.Fs.read_text(projection)?)?)
         } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None }
         if hit is .Some(c) {
-            if c.key == "v8/$key/$mapping/$live_sig" && c.created_ns <= now && now < c.expires_ns { return .Some(c.snapshot) }
+            if c.key == "v9/$key/$mapping/$live_sig" && c.created_ns <= now && now < c.expires_ns { return .Some(c.snapshot) }
         }
     }
     let files = read_quota_files(cache_path, 5u64, 7u64, true)
-    if has_live_root && cached_files_stale_for_live(files, live_files, live_roots, now, cutoff_5h_ns, cooldown_cutoff_ns) {
-        let scan_policy = policy.clone() ?? PolicyConfig {}
-        scan_policy.excluded_models.clear()
-        scan_policy.no_supersede = true
-        let refreshed = scan_quota(
-            instances,
-            5u64,
-            7u64,
-            .Some(scan_policy),
-            cache_path,
-            "",
-            .Some(live_files),
-            false,
+    if has_live_root && cached_files_stale_for_live(files, live_files, live_roots, now, cutoff_5h_ns, cutoff_7d_ns, cooldown_cutoff_ns) {
+        return refresh_pick_quota_from_live(
+            instances, policy, cache_path, move live_files, now, expires, mapping, live_sig, projection,
         )
-        if refreshed.entries.is_empty() { return .None }
-        let snapshot = quota_snapshot_from_report(refreshed)
-        let new_key = quota_projection_key(cache_path, instances)
-        if new_key != "" {
-            let fresh_exp = snapshot_expiry_bound(snapshot, now, expires)
-            for f in read_quota_files(cache_path, 5u64, 7u64, true) {
-                fresh_exp = quota_expiry(f, now, fresh_exp)
-            }
-            let data = PickQuotaCache {
-                key: "v8/$new_key/$mapping/$live_sig",
-                created_ns: now,
-                expires_ns: fresh_exp,
-                snapshot: snapshot.clone(),
-            }
-            let _ = try {
-                write_private_atomic(projection, std.json.encode(data))?
-                true
-            } catch { std.sys.IoError { .. } => false }
-        }
-        return .Some(snapshot)
     }
 
     let agg = Map.new<str, ModelQuotaAgg>()
@@ -1645,7 +1831,7 @@ pub fn cached_quota_for_policy(instances: Vec<InstanceConfig>, cache_path: str, 
     if agg.len() == 0u64 { return .None }
     let snapshot = QuotaSnapshot { entries: pooled_entries(agg, instances, policy, now) }
     if key != "" && key == quota_projection_key(cache_path, instances) {
-        let data = PickQuotaCache { key: "v8/$key/$mapping/$live_sig", created_ns: now, expires_ns: expires, snapshot: snapshot.clone() }
+        let data = PickQuotaCache { key: "v9/$key/$mapping/$live_sig", created_ns: now, expires_ns: expires, snapshot: snapshot.clone() }
         let _ = try {
             write_private_atomic(projection, std.json.encode(data))?
             true
@@ -1784,13 +1970,26 @@ pub fn scan_quota(
         let reuse_exact: bool = false
         let resume_entry: Option<CachedQuotaFile> = .None
         if cached_opt is .Some(prev) {
-            if cached_entry_can_reuse_exact(prev, fe, cur_mtime_sec, cutoff_5h_ns, cooldown_cutoff_ns) {
+            if cached_entry_can_reuse_exact(prev, fe, cur_mtime_sec, now_ns, cutoff_5h_ns, cutoff_7d_ns, cooldown_cutoff_ns) {
                 reuse_exact = true
                 merge_cached_file_into_agg(prev, fe.instance_id, fe.provider, rtags, cooldown_cutoff_ns, now_ns, mut agg)
                 next_cache_entries.push(move prev)
                 files_scanned = files_scanned + 1u64
                 cache_hits = cache_hits + 1u64
-            } else if cached_entry_can_try_resume(prev, fe, cutoff_5h_ns, cooldown_cutoff_ns) {
+            } else if cached_entry_can_revalidate_same_size(prev, fe, cur_mtime_sec, now_ns, cutoff_5h_ns, cutoff_7d_ns, cooldown_cutoff_ns) {
+                if verify_file_consumed_hash(fe.path, prev, mut buf) is .Some(new_ctime) {
+                    let updated = prev
+                    if new_ctime != updated.ctime_ns {
+                        updated.ctime_ns = new_ctime
+                        cache_dirty = true
+                    }
+                    reuse_exact = true
+                    merge_cached_file_into_agg(updated, fe.instance_id, fe.provider, rtags, cooldown_cutoff_ns, now_ns, mut agg)
+                    next_cache_entries.push(move updated)
+                    files_scanned = files_scanned + 1u64
+                    cache_hits = cache_hits + 1u64
+                }
+            } else if cached_entry_can_try_resume(prev, fe, now_ns, cutoff_5h_ns, cutoff_7d_ns, cooldown_cutoff_ns) {
                 resume_entry = .Some(move prev)
             }
         }
@@ -1963,13 +2162,21 @@ pub fn scan_quota_readonly_for_spin(
         let reuse_exact: bool = false
         let resume_entry: Option<CachedQuotaFile> = .None
         if cached_opt is .Some(prev) {
-            if cached_entry_can_reuse_exact(prev, fe, cur_mtime_sec, cutoff_5h_ns, cooldown_cutoff_ns) {
+            if cached_entry_can_reuse_exact(prev, fe, cur_mtime_sec, now_ns, cutoff_5h_ns, cutoff_7d_ns, cooldown_cutoff_ns) {
                 reuse_exact = true
                 if prev.last_any_429_ns >= cooldown_cutoff_ns {
                     raw_429_insts.insert(fkey.clone(), (fe.instance_id.clone(), prov_str.clone()))
                 }
                 merge_cached_file_into_agg(prev, fe.instance_id, fe.provider, rtags, cooldown_cutoff_ns, now_ns, mut agg)
-            } else if cached_entry_can_try_resume(prev, fe, cutoff_5h_ns, cooldown_cutoff_ns) {
+            } else if cached_entry_can_revalidate_same_size(prev, fe, cur_mtime_sec, now_ns, cutoff_5h_ns, cutoff_7d_ns, cooldown_cutoff_ns) {
+                if verify_file_consumed_hash(fe.path, prev, mut buf).is_some() {
+                    reuse_exact = true
+                    if prev.last_any_429_ns >= cooldown_cutoff_ns {
+                        raw_429_insts.insert(fkey.clone(), (fe.instance_id.clone(), prov_str.clone()))
+                    }
+                    merge_cached_file_into_agg(prev, fe.instance_id, fe.provider, rtags, cooldown_cutoff_ns, now_ns, mut agg)
+                }
+            } else if cached_entry_can_try_resume(prev, fe, now_ns, cutoff_5h_ns, cutoff_7d_ns, cooldown_cutoff_ns) {
                 resume_entry = .Some(move prev)
             }
         }

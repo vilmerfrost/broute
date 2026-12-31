@@ -656,22 +656,40 @@ priv fn handle_tracked(
         if !(cur.kind()? is .Object) {
             return .Some(mcp_jsonrpc_err("null", -32600i64, "Invalid Request"))
         }
+        // Validate full JSON syntax up front so malformed JSON always yields -32700.
+        let _ = cur.raw()?
 
         let has_id: bool = false
         let id_raw: [u8] = "null"
-        if cur.opt_field("id")? is .Some(id_cur) {
+        if cur.get_field("id")? is .Some(id_cur) {
             has_id = true
+            let ik = id_cur.kind()?
+            if !((ik is .Str) || (ik is .Number) || (ik is .Null)) {
+                return .Some(mcp_jsonrpc_err("null", -32600i64, "Invalid Request: id must be a string, number, or null"))
+            }
             id_raw = id_cur.raw()?
         }
 
-        let method: [u8] = match cur.opt_str_raw("method")? {
-            .Some(m) => m,
-            .None => "",
+        let ver_cur = match cur.get_field("jsonrpc")? {
+            .Some(vc) => vc,
+            .None => return .Some(mcp_jsonrpc_err(id_raw, -32600i64, "Invalid Request: missing jsonrpc")),
         }
-        if method.len() == 0u64 {
-            if !has_id { return .None }
-            return .Some(mcp_jsonrpc_err(id_raw, -32600i64, "Missing method"))
+        if !(ver_cur.kind()? is .Str) || ver_cur.as_str()? != "2.0" {
+            return .Some(mcp_jsonrpc_err(id_raw, -32600i64, "Invalid Request: jsonrpc must be \"2.0\""))
         }
+
+        let method_cur = match cur.get_field("method")? {
+            .Some(mc) => mc,
+            .None => return .Some(mcp_jsonrpc_err(id_raw, -32600i64, "Invalid Request: missing method")),
+        }
+        if !(method_cur.kind()? is .Str) {
+            return .Some(mcp_jsonrpc_err(id_raw, -32600i64, "Invalid Request: method must be a string"))
+        }
+        let method_str = method_cur.as_str()?
+        if method_str.len() == 0u64 {
+            return .Some(mcp_jsonrpc_err(id_raw, -32600i64, "Invalid Request: empty method"))
+        }
+        let method: [u8] = method_str
 
         // JSON-RPC 2.0 notifications carry no id and expect no response.
         if !has_id || bytes_starts_with(method, "notifications/") {

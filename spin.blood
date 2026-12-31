@@ -274,7 +274,7 @@ pub fn enrich_spin_report_for_instances_with_usage(
     let linked = link_shared_dir_instances(instances)
     let cache_path = default_quota_cache_path()
     let q = scan_quota_readonly_for_spin(linked, policy_opt, cache_path)
-    if q.is_none() {
+    if q.is_none() && cache_path != "" && path_exists_quiet(cache_path) {
         q = cached_quota_for_policy(linked, cache_path, policy_opt)
     }
     share_pool_quota(mut q, linked, policy_opt)
