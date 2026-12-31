@@ -782,9 +782,11 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
                 return 1u8
             }
         }
-    } else if live_quota {
+    } else if live_quota || !use_cache {
         // Keep pressure even when every billed model is hidden by the policy.
         // route_fleet still applies the full policy to candidates and fallbacks.
+        // When --no-quota-cache is passed, `cache` is "" so transcripts are scanned
+        // directly in memory without reading or writing quota-cache.json.
         let scan_policy = policy_opt.clone() ?? PolicyConfig {}
         scan_policy.excluded_models.clear()
         scan_policy.no_supersede = true
@@ -797,7 +799,7 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             local_hostname_label(),
             .None, true,
         )
-        .Some(quota_snapshot_from_report(qrep))
+        if qrep.entries.is_empty() { .None } else { .Some(quota_snapshot_from_report(qrep)) }
     } else {
         if policy_opt.is_none() { cached_pick_quota(insts, cache) }
         else { cached_quota_for_policy(insts, cache, policy_opt) }

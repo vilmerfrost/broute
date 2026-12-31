@@ -212,15 +212,24 @@ priv fn plan_quota_snapshot(
     live_quota: bool,
     host_label: str,
 ) -> Option<QuotaSnapshot> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    if live_quota {
+    let eff_cache = if use_cache { cache } else { "" }
+    if live_quota || !use_cache {
         let scan_policy = policy_opt.clone() ?? PolicyConfig {}
         scan_policy.excluded_models.clear()
         scan_policy.no_supersede = true
-        return .Some(quota_snapshot_from_report(
-            scan_quota(insts, 5u64, 7u64, .Some(scan_policy), cache, host_label, .None, true),
-        ))
+        let qrep = scan_quota(
+            insts,
+            5u64,
+            7u64,
+            .Some(scan_policy),
+            eff_cache,
+            host_label,
+            .Some(parallel_quota_files(insts, 5u64, 7u64)),
+            true,
+        )
+        if qrep.entries.is_empty() { return .None }
+        return .Some(quota_snapshot_from_report(qrep))
     }
-    if !use_cache { return .None }
     let scan_policy = policy_opt.clone() ?? PolicyConfig {}
     scan_policy.excluded_models.clear()
     scan_policy.no_supersede = true
@@ -229,7 +238,7 @@ priv fn plan_quota_snapshot(
         5u64,
         7u64,
         .Some(scan_policy),
-        cache,
+        eff_cache,
         host_label,
         .Some(parallel_quota_files(insts, 5u64, 7u64)),
         false,
@@ -237,8 +246,8 @@ priv fn plan_quota_snapshot(
     if !local.entries.is_empty() {
         return .Some(quota_snapshot_from_report(local))
     }
-    if policy_opt.is_none() { cached_pick_quota(insts, cache) }
-    else { cached_quota_for_policy(insts, cache, policy_opt) }
+    if policy_opt.is_none() { cached_pick_quota(insts, eff_cache) }
+    else { cached_quota_for_policy(insts, eff_cache, policy_opt) }
 }
 
 priv fn candidate_provider_id(instances: Vec<InstanceConfig>, quota: Option<QuotaSnapshot>, inst_id: str, provider: str) -> str {

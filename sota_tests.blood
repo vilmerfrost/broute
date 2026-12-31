@@ -5684,3 +5684,225 @@ test "cs7_p3_5_doctor_explicit_missing_usage_snapshot_or_matrix_exits_1" {
         assert m_err
     }
 }
+
+test "cs8_p1_1_incremental_scan_dedups_replayed_message_id_and_cap_fallback" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/cs8_r1_home")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/cs8_r1_cache")
+        let ts = ts_ago(std.time.wall_ns(), 30i64)
+        let insts: Vec<InstanceConfig> = [InstanceConfig { id: "a", provider: "claude", dir: "/cs8_r1_a" }]
+        let cache = default_quota_cache_path()
+
+        let b = std.bytes.Bytes.new()
+        for i in 1u64..6u64 {
+            b.push_str("{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"m${i}\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":80,\"output_tokens\":20},\"content\":[]}}\n")
+        }
+        let base_text = bytes_to_str(b)
+        write_fixture("/cs8_r1_a/run.jsonl", base_text)?
+
+        // 1. Cold cached scan: 5 distinct messages * 100 = 500 tokens.
+        let r0 = scan_quota(insts, 5u64, 7u64, .None, cache, "local", .None, false)
+        assert r0.total_tokens_5h == 500u64 && r0.cache_misses == 1u64
+        let disk0 = std.json.decode<QuotaCacheDisk>(std.sys.Fs.read_text(cache)?)?
+        assert disk0.schema_version == QUOTA_CACHE_SCHEMA_VERSION
+        assert disk0.files.len() == 1u64 && !disk0.files[0u64].dedup_capped && disk0.files[0u64].recent_msg_ids.len() == 5u64
+
+        // 2. Append replay of m1 (5 messages back, beyond old cap of 4): incremental scan stays 500!
+        let replay_m1 = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":80,\"output_tokens\":20},\"content\":[]}}\n"
+        append_fixture("/cs8_r1_a/run.jsonl", replay_m1)?
+        let r1 = scan_quota(insts, 5u64, 7u64, .None, cache, "local", .None, false)
+        let r1_nc = scan_quota(insts, 5u64, 7u64, .None, "", "local", .None, true)
+        assert r1.total_tokens_5h == 500u64 && r1_nc.total_tokens_5h == 500u64 && r1.cache_incremental == 1u64
+
+        // 3. Append another replay of m1 + new m6 (50 tokens) -> 550 == --no-cache.
+        let msg6 = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"m6\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":40,\"output_tokens\":10},\"content\":[]}}\n"
+        append_fixture("/cs8_r1_a/run.jsonl", "${replay_m1}${msg6}")?
+        let r2 = scan_quota(insts, 5u64, 7u64, .None, cache, "local", .None, false)
+        let r2_nc = scan_quota(insts, 5u64, 7u64, .None, "", "local", .None, true)
+        assert r2.total_tokens_5h == 550u64 && r2_nc.total_tokens_5h == 550u64 && r2.cache_incremental == 1u64
+
+        // 4. Cap overflow (`> 4096` distinct IDs) marks `dedup_capped = true` and falls back to full rescan on append!
+        let big = std.bytes.Bytes.with_capacity(655360u64)
+        let cap_n = QUOTA_CACHE_RECENT_MSG_IDS_CAP + 5u64
+        for i in 0u64..cap_n {
+            big.push_str("{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"big_${i}\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":1,\"output_tokens\":0},\"content\":[]}}\n")
+        }
+        let big_insts: Vec<InstanceConfig> = [InstanceConfig { id: "big", provider: "claude", dir: "/cs8_r1_big" }]
+        let big_cache = "/cs8_r1_cache/big-cache.json"
+        let big_text = bytes_to_str(big)
+        write_fixture("/cs8_r1_big/run.jsonl", big_text)?
+        let rb0 = scan_quota(big_insts, 5u64, 7u64, .None, big_cache, "local", .None, false)
+        assert rb0.total_tokens_5h == cap_n
+        let bdisk = std.json.decode<QuotaCacheDisk>(std.sys.Fs.read_text(big_cache)?)?
+        assert bdisk.files.len() == 1u64 && bdisk.files[0u64].dedup_capped
+
+        let replay_big0 = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"big_0\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":1,\"output_tokens\":0},\"content\":[]}}\n"
+        append_fixture("/cs8_r1_big/run.jsonl", replay_big0)?
+        let rb1 = scan_quota(big_insts, 5u64, 7u64, .None, big_cache, "local", .None, false)
+        let rb1_nc = scan_quota(big_insts, 5u64, 7u64, .None, "", "local", .None, true)
+        assert rb1.total_tokens_5h == cap_n && rb1_nc.total_tokens_5h == cap_n && rb1.cache_incremental == 0u64
+    }
+}
+
+test "cs8_p1_2_no_quota_cache_enforces_429_on_pick_and_plan_without_writing_cache" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/cs8_r2_home")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/cs8_r2_cache")
+        let ts = ts_ago(std.time.wall_ns(), 15i64)
+        let row429 = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"429 rate limit exceeded\",\"message\":{\"id\":\"rl1\",\"model\":\"claude-opus-5-6\",\"content\":[]}}\n"
+        let row_ok = "{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"ok1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5},\"content\":[]}}\n"
+        write_fixture("/cs8_r2_a/run.jsonl", row429)?
+        write_fixture("/cs8_r2_b/run.jsonl", row_ok)?
+        let qcache = default_quota_cache_path()
+        let qproj = "${qcache}.pick"
+
+        // 1. pick --no-quota-cache on rate-limited single account -> unavailable, zero cache files written.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--instance", "a:claude:/cs8_r2_a", "--lang", "blood", "--no-quota-cache", "--json"]) == 0u8
+        let p_nc = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert p_nc.status == "unavailable" && p_nc.model == ""
+        assert !(std.sys.Fs.exists(qcache) ?? false)
+        assert !(std.sys.Fs.exists(qproj) ?? false)
+
+        // 2. pick --no-quota-cache with rate-limited a + healthy b -> picks b, still zero cache files written.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--instance", "a:claude:/cs8_r2_a", "--instance", "b:claude:/cs8_r2_b", "--lang", "blood", "--no-quota-cache", "--json"]) == 0u8
+        let p_ab = std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert p_ab.instance_id == "b" && p_ab.model == "claude-opus-5-6"
+        assert !(std.sys.Fs.exists(qcache) ?? false)
+        assert !(std.sys.Fs.exists(qproj) ?? false)
+
+        // 3. plan --no-quota-cache enforces active 429 cooldown without writing cache files.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["plan", "--tasks", "build blood parser", "--instance", "a:claude:/cs8_r2_a", "--lang", "blood", "--no-quota-cache", "--json"]) == 0u8
+        let pl_nc = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pl_nc.assignments.len() == 1u64
+        assert pl_nc.assignments[0u64].builder.status == "unassigned" && pl_nc.assignments[0u64].builder.model == ""
+        assert !(std.sys.Fs.exists(qcache) ?? false)
+        assert !(std.sys.Fs.exists(qproj) ?? false)
+
+        // 4. plan --no-quota-cache with a (429) + b (ok) routes to b and still writes no cache files.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["plan", "--tasks", "build blood parser", "--instance", "a:claude:/cs8_r2_a", "--instance", "b:claude:/cs8_r2_b", "--lang", "blood", "--no-quota-cache", "--json"]) == 0u8
+        let pl_ab = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert pl_ab.assignments.len() == 1u64 && pl_ab.assignments[0u64].builder.instance_id == "b"
+        assert !(std.sys.Fs.exists(qcache) ?? false)
+        assert !(std.sys.Fs.exists(qproj) ?? false)
+    }
+}
+
+test "cs8_p2_3_paginated_read_calls_do_not_trigger_read_loop" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/cs8_r3_home")
+        let ts = ts_ago(std.time.wall_ns(), 30i64)
+
+        // 1. Paginated Read across distinct slices (offset 0, 200, 400, 600, limit 200) -> ZERO READ_LOOP alerts.
+        let paged = std.bytes.Bytes.new()
+        paged.push_str("{\"timestamp\":\"${ts}\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Implement auth middleware in a.ts\"}}\n")
+        for off in [0u64, 200u64, 400u64, 600u64] {
+            paged.push_str("{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"p_${off}\",\"model\":\"claude-opus-5-6\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_${off}\",\"name\":\"Read\",\"input\":{\"file_path\":\"a.ts\",\"offset\":${off},\"limit\":200}}]}}\n")
+        }
+        write_fixture("/cs8_r3_home/paged.jsonl", bytes_to_str(paged))?
+        let r_paged = run_spin_check_instances([], 0u64, "/cs8_r3_home/paged.jsonl", .None)
+        assert r_paged.alerts.is_empty()
+
+        // 2. Paginated Read using start_line/end_line -> ZERO READ_LOOP alerts.
+        let lined = std.bytes.Bytes.new()
+        lined.push_str("{\"timestamp\":\"${ts}\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Implement auth middleware in a.ts\"}}\n")
+        for i in 0u64..4u64 {
+            let s = i * 200u64 + 1u64
+            let e = (i + 1u64) * 200u64
+            lined.push_str("{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"l_${i}\",\"model\":\"claude-opus-5-6\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tl_${i}\",\"name\":\"Read\",\"input\":{\"file_path\":\"a.ts\",\"start_line\":${s},\"end_line\":${e}}}]}}\n")
+        }
+        write_fixture("/cs8_r3_home/lined.jsonl", bytes_to_str(lined))?
+        let r_lined = run_spin_check_instances([], 0u64, "/cs8_r3_home/lined.jsonl", .None)
+        assert r_lined.alerts.is_empty()
+
+        // 3. Re-reading the SAME slice (offset 200, limit 200) 4x STILL triggers READ_LOOP!
+        let stuck = std.bytes.Bytes.new()
+        stuck.push_str("{\"timestamp\":\"${ts}\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Implement auth middleware in a.ts\"}}\n")
+        for i in 0u64..4u64 {
+            stuck.push_str("{\"timestamp\":\"${ts}\",\"type\":\"assistant\",\"message\":{\"id\":\"s_${i}\",\"model\":\"claude-opus-5-6\",\"content\":[{\"type\":\"tool_use\",\"id\":\"ts_${i}\",\"name\":\"Read\",\"input\":{\"file_path\":\"a.ts\",\"offset\":200,\"limit\":200}}]}}\n")
+        }
+        write_fixture("/cs8_r3_home/stuck.jsonl", bytes_to_str(stuck))?
+        let r_stuck = run_spin_check_instances([], 0u64, "/cs8_r3_home/stuck.jsonl", .None)
+        let fired = for a in r_stuck.alerts {
+            if a.kind == "READ_LOOP" && a.spin_mode == "read_loop" { break true }
+        } else { false }
+        assert fired
+    }
+}
+
+test "cs8_p2_4_mcp_strict_trailing_garbage_params_type_and_id_notification" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/cs8_mcp_home")
+        let cfg = McpConfig { stats_path: "", alerts_dir: "", instances: Vec.new<InstanceConfig>(), has_explicit_instances: false, policy_path: "" }
+
+        // 1. Trailing non-whitespace garbage -> -32700 Parse error.
+        let .Some(r_trail) = handle_mcp_request(cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}x"#) else { assert false; return }
+        assert std.json.Cursor.new(r_trail).field("error")?.field("code")?.as_i64()? == -32700i64
+
+        // Trailing ASCII whitespace is still valid JSON.
+        let .Some(r_ws) = handle_mcp_request(cfg, .None, .None, "  {\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"ping\"} \t ") else { assert false; return }
+        assert std.json.Cursor.new(r_ws).opt_field("error")?.is_none()
+        assert std.json.Cursor.new(r_ws).field("id")?.as_i64()? == 10i64
+
+        // 2. Non-structured `params` (boolean, null, number, string) -> -32602 Invalid params.
+        for bad_params in [
+            r#"{"jsonrpc":"2.0","id":2,"method":"ping","params":false}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"ping","params":null}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"ping","params":42}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"ping","params":"bad"}"#,
+        ] {
+            let .Some(resp) = handle_mcp_request(cfg, .None, .None, bad_params) else { assert false; return }
+            assert std.json.Cursor.new(resp).field("error")?.field("code")?.as_i64()? == -32602i64
+            assert std.json.Cursor.new(resp).field("id")?.as_i64()? == 2i64
+        }
+
+        // Structured `params` (object or array) on ping succeeds.
+        for ok_params in [
+            r#"{"jsonrpc":"2.0","id":21,"method":"ping","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":22,"method":"ping","params":[]}"#,
+        ] {
+            let .Some(resp) = handle_mcp_request(cfg, .None, .None, ok_params) else { assert false; return }
+            assert std.json.Cursor.new(resp).opt_field("error")?.is_none()
+        }
+
+        // 3. ID-bearing notification (`notifications/*` with `id`) -> -32600 Invalid Request (not silently dropped!).
+        let .Some(r_notif) = handle_mcp_request(cfg, .None, .None, r#"{"jsonrpc":"2.0","id":3,"method":"notifications/initialized"}"#) else { assert false; return }
+        assert std.json.Cursor.new(r_notif).field("error")?.field("code")?.as_i64()? == -32600i64
+        assert std.json.Cursor.new(r_notif).field("id")?.as_i64()? == 3i64
+
+        // Notification without `id` still produces no response.
+        assert handle_mcp_request(cfg, .None, .None, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none()
+    }
+}
+
+test "cs8_p2_5_doctor_alerts_dir_regular_file_exits_1_with_error" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/cs8_doc_home")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cs8_doc_cfg")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/cs8_doc_cache")
+        write_fixture("/cs8_doc_home/README.md", "# not a dir\n")?
+        std.sys.Fs.make_dir_all("/cs8_doc_home/empty_alerts")?
+
+        // 1. Regular file passed to --alerts-dir -> exit 1 + spin_alerts status == "error".
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["doctor", "--alerts-dir", "/cs8_doc_home/README.md", "--json"]) == 1u8
+        let df = std.json.decode<DoctorReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert df.status == "error"
+        let alert_err = for c in df.checks {
+            if c.name == "spin_alerts" { break c.status == "error" }
+        } else { false }
+        assert alert_err
+
+        // 2. Real empty directory passed to --alerts-dir -> spin_alerts status == "ok".
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["doctor", "--alerts-dir", "/cs8_doc_home/empty_alerts", "--json"]) == 0u8
+        let dd = std.json.decode<DoctorReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        let alert_ok = for c in dd.checks {
+            if c.name == "spin_alerts" { break c.status == "ok" }
+        } else { false }
+        assert alert_ok
+    }
+}

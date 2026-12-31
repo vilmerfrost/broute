@@ -187,6 +187,42 @@ priv fn record_file_read(mut st: SessionState, path_raw: [u8]) {
     }
 }
 
+priv fn opt_read_scalar_raw(cur: std.json.Cursor, key: str) -> [u8] fails { std.json.Bad } {
+    if cur.opt_field(key)? is .Some(v) {
+        let k = v.kind()?
+        if k is .Str { return v.as_str_raw()? }
+        if k is .Number || k is .Bool { return v.raw()? }
+    }
+    ""
+}
+
+priv fn record_file_read_with_range(mut st: SessionState, path_raw: [u8], inp: std.json.Cursor) fails { std.json.Bad } {
+    if path_raw.len() == 0u64 || st.edited_files.len() > 0u64 { return }
+    let off = opt_read_scalar_raw(inp, "offset")?
+    let lim = opt_read_scalar_raw(inp, "limit")?
+    let sl = opt_read_scalar_raw(inp, "start_line")?
+    if sl.len() == 0u64 { sl = opt_read_scalar_raw(inp, "StartLine")? }
+    let el = opt_read_scalar_raw(inp, "end_line")?
+    if el.len() == 0u64 { el = opt_read_scalar_raw(inp, "EndLine")? }
+    if off.len() == 0u64 && lim.len() == 0u64 && sl.len() == 0u64 && el.len() == 0u64 {
+        record_file_read(mut st, path_raw)
+        return
+    }
+    let key = std.bytes.Bytes.with_capacity(path_raw.len() + off.len() + lim.len() + sl.len() + el.len() + 8u64)
+    key.push_bytes(path_raw)
+    key.push_byte(64u8)
+    key.push_bytes(off)
+    key.push_byte(58u8)
+    key.push_bytes(lim)
+    if sl.len() > 0u64 || el.len() > 0u64 {
+        key.push_byte(35u8)
+        key.push_bytes(sl)
+        key.push_byte(45u8)
+        key.push_bytes(el)
+    }
+    record_file_read(mut st, key.view_of())
+}
+
 @overflow(wrap)
 priv fn mix_edit_pair(file_h: u64, a: u64, b: u64) -> u64 {
     let h: u64 = (file_h ^ a) * 1099511628211u64
@@ -858,10 +894,15 @@ priv fn parse_claude_tool_use(mut st: SessionState, item: std.json.Cursor) fails
                     new_raw = nv
                 }
             } else if is_read {
-                if inp.opt_str_raw("file_path")? is .Some(p) {
-                    record_file_read(mut st, p)
+                let read_path: [u8] = if inp.opt_str_raw("file_path")? is .Some(p) {
+                    p
                 } else if inp.opt_str_raw("path")? is .Some(p) {
-                    record_file_read(mut st, p)
+                    p
+                } else {
+                    ""
+                }
+                if read_path.len() > 0u64 {
+                    record_file_read_with_range(mut st, read_path, inp)?
                 }
             } else if is_bash {
                 if inp.opt_str_raw("command")? is .Some(c) {

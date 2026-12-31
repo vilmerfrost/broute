@@ -1656,5 +1656,69 @@ set -e
 check_sql "json_extract(readfile('cs7_r5_u'),'$.status')='error' AND json_extract(readfile('cs7_r5_m'),'$.status')='error'"
 checks=$((checks + 1))
 
-printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3, QA Audit, Stress Test #4, QA-12, QA-13, Cold Stress #5, QA-14, Cold Stress #6, and Cold Stress #7 checks passed\n'
+# CS8-1 (P1 #1): Incremental scans deduplicate replayed message.id beyond 4 messages (500 -> 500 -> 500 == --no-cache).
+mkdir -p cs8_r1/a cs8_r1/cache
+cs8_ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+: >cs8_r1/a/run.jsonl
+for cs8_i in 1 2 3 4 5; do
+    printf '{"timestamp":"%s","type":"assistant","message":{"id":"m%s","model":"claude-opus-5-6","usage":{"input_tokens":80,"output_tokens":20},"content":[]}}\n' "$cs8_ts" "$cs8_i" >>cs8_r1/a/run.jsonl
+done
+XDG_CACHE_HOME="$root/cs8_r1/cache" "$bin" quota --instance "a:claude:$root/cs8_r1/a" --json >cs8_r1_q0
+printf '{"timestamp":"%s","type":"assistant","message":{"id":"m1","model":"claude-opus-5-6","usage":{"input_tokens":80,"output_tokens":20},"content":[]}}\n' "$cs8_ts" >>cs8_r1/a/run.jsonl
+XDG_CACHE_HOME="$root/cs8_r1/cache" "$bin" quota --instance "a:claude:$root/cs8_r1/a" --json >cs8_r1_q1
+XDG_CACHE_HOME="$root/cs8_r1/cache" "$bin" quota --no-cache --instance "a:claude:$root/cs8_r1/a" --json >cs8_r1_q1_nc
+printf '{"timestamp":"%s","type":"assistant","message":{"id":"m1","model":"claude-opus-5-6","usage":{"input_tokens":80,"output_tokens":20},"content":[]}}\n' "$cs8_ts" >>cs8_r1/a/run.jsonl
+XDG_CACHE_HOME="$root/cs8_r1/cache" "$bin" quota --instance "a:claude:$root/cs8_r1/a" --json >cs8_r1_q2
+check_sql "json_extract(readfile('cs8_r1_q0'),'$.total_tokens_5h')=500 AND json_extract(readfile('cs8_r1_q1'),'$.total_tokens_5h')=500 AND json_extract(readfile('cs8_r1_q1'),'$.cache_incremental')=1 AND json_extract(readfile('cs8_r1_q1_nc'),'$.total_tokens_5h')=500 AND json_extract(readfile('cs8_r1_q2'),'$.total_tokens_5h')=500 AND json_extract(readfile('cs8_r1_q2'),'$.cache_incremental')=1"
+checks=$((checks + 1))
+
+# CS8-2 (P1 #2): --no-quota-cache on pick and plan enforces active 429 cooldowns without reading/writing cache files.
+mkdir -p cs8_r2/a cs8_r2/cache
+printf '{"timestamp":"%s","type":"assistant","isApiErrorMessage":true,"error":"429 rate limit exceeded","message":{"id":"rl1","model":"claude-opus-5-6","content":[]}}\n' "$cs8_ts" >cs8_r2/a/run.jsonl
+XDG_CACHE_HOME="$root/cs8_r2/cache" "$bin" pick --instance "a:claude:$root/cs8_r2/a" --lang blood --json --no-quota-cache >cs8_r2_pick
+XDG_CACHE_HOME="$root/cs8_r2/cache" "$bin" plan --tasks "build blood parser" --instance "a:claude:$root/cs8_r2/a" --lang blood --json --no-quota-cache >cs8_r2_plan
+[ ! -e "$root/cs8_r2/cache/broute/quota-cache.json" ] && [ ! -e "$root/cs8_r2/cache/broute/quota-cache.json.pick" ] || { echo "CS8-2 unexpected cache file written under --no-quota-cache"; exit 1; }
+check_sql "json_extract(readfile('cs8_r2_pick'),'$.status')='unavailable' AND json_extract(readfile('cs8_r2_pick'),'$.model')='' AND json_extract(readfile('cs8_r2_plan'),'$.assignments[0].builder.status')='unassigned' AND json_extract(readfile('cs8_r2_plan'),'$.assignments[0].builder.model')=''"
+checks=$((checks + 1))
+
+# CS8-3 (P2 #3): Paginated Read (offset 0/200/400/600, limit 200) triggers no READ_LOOP; repeated same-slice Read still triggers READ_LOOP.
+mkdir -p cs8_r3
+printf '{"timestamp":"%s","type":"user","message":{"role":"user","content":"Implement auth middleware in a.ts"}}\n' "$cs8_ts" >cs8_r3/paged.jsonl
+for cs8_off in 0 200 400 600; do
+    printf '{"timestamp":"%s","type":"assistant","message":{"id":"p_%s","model":"claude-opus-5-6","content":[{"type":"tool_use","id":"tu_%s","name":"Read","input":{"file_path":"a.ts","offset":%s,"limit":200}}]}}\n' "$cs8_ts" "$cs8_off" "$cs8_off" "$cs8_off" >>cs8_r3/paged.jsonl
+done
+printf '{"timestamp":"%s","type":"user","message":{"role":"user","content":"Implement auth middleware in a.ts"}}\n' "$cs8_ts" >cs8_r3/stuck.jsonl
+for cs8_i in 1 2 3 4; do
+    printf '{"timestamp":"%s","type":"assistant","message":{"id":"s_%s","model":"claude-opus-5-6","content":[{"type":"tool_use","id":"ts_%s","name":"Read","input":{"file_path":"a.ts","offset":200,"limit":200}}]}}\n' "$cs8_ts" "$cs8_i" "$cs8_i" >>cs8_r3/stuck.jsonl
+done
+"$bin" spin-check --session "$root/cs8_r3/paged.jsonl" --hours 0 --json >cs8_r3_paged
+"$bin" spin-check --session "$root/cs8_r3/stuck.jsonl" --hours 0 --json >cs8_r3_stuck
+check_sql "json_array_length(readfile('cs8_r3_paged'),'$.alerts')=0 AND json_array_length(readfile('cs8_r3_stuck'),'$.alerts')>=1 AND json_extract(readfile('cs8_r3_stuck'),'$.alerts[0].kind')='READ_LOOP'"
+checks=$((checks + 1))
+
+# CS8-4 (P2 #4): Strict JSON-RPC 2.0 trailing-garbage (-32700), params type (-32602), and ID-bearing notification (-32600).
+printf '%s\n%s\n%s\n%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"ping"}x' \
+    '{"jsonrpc":"2.0","id":2,"method":"ping","params":false}' \
+    '{"jsonrpc":"2.0","id":3,"method":"notifications/initialized"}' \
+    '{"jsonrpc":"2.0","id":4,"method":"ping"}' \
+    | "$bin" mcp >cs8_r4_out
+sed -n '1p' cs8_r4_out >cs8_r4_1
+sed -n '2p' cs8_r4_out >cs8_r4_2
+sed -n '3p' cs8_r4_out >cs8_r4_3
+sed -n '4p' cs8_r4_out >cs8_r4_4
+check_sql "json_extract(readfile('cs8_r4_1'),'$.error.code')=-32700 AND json_extract(readfile('cs8_r4_2'),'$.error.code')=-32602 AND json_extract(readfile('cs8_r4_2'),'$.id')=2 AND json_extract(readfile('cs8_r4_3'),'$.error.code')=-32600 AND json_extract(readfile('cs8_r4_3'),'$.id')=3 AND json_extract(readfile('cs8_r4_4'),'$.error') IS NULL AND json_extract(readfile('cs8_r4_4'),'$.id')=4"
+checks=$((checks + 1))
+
+# CS8-5 (P2 #5): doctor --alerts-dir <regular-file> exits 1 with spin_alerts error.
+printf '# regular file\n' >cs8_r5_file.md
+set +e
+"$bin" doctor --alerts-dir "$root/cs8_r5_file.md" --json >cs8_r5_out
+cs8_rc=$?
+set -e
+[ "$cs8_rc" -eq 1 ] || { echo "CS8-5 expected exit 1, got $cs8_rc"; exit 1; }
+check_sql "json_extract(readfile('cs8_r5_out'),'$.status')='error' AND EXISTS (SELECT 1 FROM json_each(readfile('cs8_r5_out'),'$.checks') WHERE json_extract(value,'$.name')='spin_alerts' AND json_extract(value,'$.status')='error')"
+checks=$((checks + 1))
+
+printf 'SOTA doctor, explain, cross-audit, plan, matrix, MCP, all 10 audit regressions, all 4 stress-polish, Stress Test #2, Stress Test #3, QA Audit, Stress Test #4, QA-12, QA-13, Cold Stress #5, QA-14, Cold Stress #6, Cold Stress #7, and Cold Stress #8 checks passed\n'
 printf 'PASS %s release checks\n' "$checks"

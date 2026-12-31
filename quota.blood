@@ -52,6 +52,7 @@ priv struct FileQuotaState {
     pub primary_model: str,
     pub seen_msg_ids: Set<u64>,
     pub recent_msg_ids: Vec<u64>,
+    pub dedup_capped: bool = false,
     pub models_seen_5h: Set<str>,
     pub models_seen_7d: Set<str>,
     pub last_ts_ns: i64,
@@ -124,10 +125,10 @@ priv fn new_file_quota_state(
 priv fn record_seen_msg_id(mut fs: FileQuotaState, mh: u64) -> bool {
     let inserted = fs.seen_msg_ids.insert(mh)
     if inserted {
-        fs.recent_msg_ids.push(mh)
-        if fs.recent_msg_ids.len() > QUOTA_CACHE_RECENT_MSG_IDS_CAP * 2u64 {
-            let start = fs.recent_msg_ids.len() - QUOTA_CACHE_RECENT_MSG_IDS_CAP
-            fs.recent_msg_ids = fs.recent_msg_ids.slice(start, fs.recent_msg_ids.len())
+        if fs.recent_msg_ids.len() < QUOTA_CACHE_RECENT_MSG_IDS_CAP {
+            fs.recent_msg_ids.push(mh)
+        } else {
+            fs.dedup_capped = true
         }
     }
     inserted
@@ -979,6 +980,7 @@ priv fn restore_file_state_from_cache(
     fs.earliest_5h_epoch_s = cached.earliest_5h_epoch_s
     fs.earliest_7d_epoch_s = cached.earliest_7d_epoch_s
     fs.cooldown_until_epoch_s = cached.cooldown_until_epoch_s
+    fs.dedup_capped = cached.dedup_capped
     for mid in cached.recent_msg_ids {
         let _ = record_seen_msg_id(mut fs, mid)
     }
@@ -1054,9 +1056,11 @@ priv fn build_cached_file_entry(
         })
     })
     let keep_recent_ids: bool = cutoff_5h_ns <= 0i64 || fe.mtime_ns == 0i64 || fe.mtime_ns >= cutoff_5h_ns
+    let dedup_capped: bool = fs.dedup_capped || (!keep_recent_ids && !fs.recent_msg_ids.is_empty())
     let tail_ids: Vec<u64> = if !keep_recent_ids {
         Vec.new<u64>()
     } else if fs.recent_msg_ids.len() > QUOTA_CACHE_RECENT_MSG_IDS_CAP {
+        dedup_capped = true
         let start = fs.recent_msg_ids.len() - QUOTA_CACHE_RECENT_MSG_IDS_CAP
         fs.recent_msg_ids.slice(start, fs.recent_msg_ids.len())
     } else {
@@ -1081,6 +1085,7 @@ priv fn build_cached_file_entry(
         primary_model: fs.primary_model.clone(),
         last_ts_ns: fs.last_ts_ns,
         recent_msg_ids: tail_ids,
+        dedup_capped: dedup_capped,
         codex_has_turn_records: fs.codex_has_turn_records,
         codex_cum_in: fs.codex_cum_in,
         codex_cum_cached: fs.codex_cum_cached,
@@ -1287,6 +1292,7 @@ priv fn cached_entry_can_try_resume(
     has_429_ts
         && !stale_5h
         && !cached_entry_windows_expired(prev, now_ns, cutoff_5h_ns, cutoff_7d_ns)
+        && !prev.dedup_capped
         && prev.dev == fe.dev
         && prev.inode == fe.inode
         && fe.size > prev.byte_offset
@@ -1332,7 +1338,8 @@ priv fn scan_quota_file_cached(
     let consumed_hash: u64 = FNV1A_OFFSET_BASIS
     let (fs, local_agg) = match resume_opt {
         .Some(prev) => {
-            let identity_ok = prev.dev == eff_fe.dev
+            let identity_ok = !prev.dedup_capped
+                && prev.dev == eff_fe.dev
                 && prev.inode == eff_fe.inode
                 && eff_fe.size > prev.byte_offset
                 && prev.byte_offset > 0u64
@@ -1723,7 +1730,7 @@ priv fn refresh_pick_quota_from_live(
             fresh_exp = quota_expiry(f, now, fresh_exp)
         }
         let data = PickQuotaCache {
-            key: "v9/$new_key/$mapping/$live_sig",
+            key: "v10/$new_key/$mapping/$live_sig",
             created_ns: now,
             expires_ns: fresh_exp,
             snapshot: snapshot.clone(),
@@ -1801,7 +1808,7 @@ pub fn cached_quota_for_policy(instances: Vec<InstanceConfig>, cache_path: str, 
             .Some(std.json.decode<PickQuotaCache>(std.sys.Fs.read_text(projection)?)?)
         } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None }
         if hit is .Some(c) {
-            if c.key == "v9/$key/$mapping/$live_sig" && c.created_ns <= now && now < c.expires_ns { return .Some(c.snapshot) }
+            if c.key == "v10/$key/$mapping/$live_sig" && c.created_ns <= now && now < c.expires_ns { return .Some(c.snapshot) }
         }
     }
     let files = read_quota_files(cache_path, 5u64, 7u64, true)
@@ -1831,7 +1838,7 @@ pub fn cached_quota_for_policy(instances: Vec<InstanceConfig>, cache_path: str, 
     if agg.len() == 0u64 { return .None }
     let snapshot = QuotaSnapshot { entries: pooled_entries(agg, instances, policy, now) }
     if key != "" && key == quota_projection_key(cache_path, instances) {
-        let data = PickQuotaCache { key: "v9/$key/$mapping/$live_sig", created_ns: now, expires_ns: expires, snapshot: snapshot.clone() }
+        let data = PickQuotaCache { key: "v10/$key/$mapping/$live_sig", created_ns: now, expires_ns: expires, snapshot: snapshot.clone() }
         let _ = try {
             write_private_atomic(projection, std.json.encode(data))?
             true

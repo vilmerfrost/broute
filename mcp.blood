@@ -644,6 +644,28 @@ pub fn handle_mcp_request(
 // so validation errors and early JSON-RPC error replies count too.
 priv struct CallInfo { cmd: str = "", code: u8 = 1 }
 
+priv fn mcp_trim_ws(s: [u8]) -> [u8] {
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    while start < end {
+        let b = s[start]
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            start = start + 1u64
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = s[end - 1u64]
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    s[start..end]
+}
+
 priv fn handle_tracked(
     cfg: McpConfig,
     report_opt: Option<LearnReport>,
@@ -652,12 +674,20 @@ priv fn handle_tracked(
     mut info: CallInfo,
 ) -> Option<str> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     try {
-        let cur = std.json.Cursor.new(line)
+        let trimmed = mcp_trim_ws(line)
+        if trimmed.len() == 0u64 {
+            return .Some(mcp_jsonrpc_err("null", -32700i64, "Parse error"))
+        }
+        let cur = std.json.Cursor.new(trimmed)
+        // Validate full JSON syntax + reject trailing non-whitespace garbage up front
+        // so malformed JSON always yields -32700.
+        let raw_top = cur.raw()?
+        if raw_top.len() != trimmed.len() {
+            return .Some(mcp_jsonrpc_err("null", -32700i64, "Parse error"))
+        }
         if !(cur.kind()? is .Object) {
             return .Some(mcp_jsonrpc_err("null", -32600i64, "Invalid Request"))
         }
-        // Validate full JSON syntax up front so malformed JSON always yields -32700.
-        let _ = cur.raw()?
 
         let has_id: bool = false
         let id_raw: [u8] = "null"
@@ -692,8 +722,19 @@ priv fn handle_tracked(
         let method: [u8] = method_str
 
         // JSON-RPC 2.0 notifications carry no id and expect no response.
-        if !has_id || bytes_starts_with(method, "notifications/") {
+        if !has_id {
             return .None
+        }
+        // MCP notifications/* methods MUST NOT carry an id.
+        if bytes_starts_with(method, "notifications/") {
+            return .Some(mcp_jsonrpc_err(id_raw, -32600i64, "Invalid Request: notification must not include id"))
+        }
+        // JSON-RPC 2.0 params, when present, MUST be a structured value (object or array).
+        if cur.get_field("params")? is .Some(params_cur) {
+            let pk = params_cur.kind()?
+            if !((pk is .Object) || (pk is .Array)) {
+                return .Some(mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: params must be an object or array"))
+            }
         }
 
         if bytes_eq(method, "initialize") {

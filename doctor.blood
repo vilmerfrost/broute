@@ -470,6 +470,20 @@ priv fn check_spin_alerts_health(alerts_dir_flag: str) -> DoctorCheck needs { st
             detail: "watch alerts directory not yet populated",
         }
     }
+    let is_dir: bool = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))?.kind is std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !is_dir {
+        return DoctorCheck {
+            name: "spin_alerts",
+            status: "error",
+            summary: "alerts path is not a directory",
+            detail: "pass a valid directory to --alerts-dir or remove the conflicting file",
+            fix_cmd: "broute doctor --json",
+        }
+    }
     let alerts = read_alerts_from_dir(dir)
     if alerts.is_empty() {
         return DoctorCheck {

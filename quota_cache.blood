@@ -13,8 +13,8 @@ namespace broute
 // - Owner-only: the cache lists local transcript paths, so it and its staging file are mode `0600`.
 //   A looser cache from an older broute is rewritten as `0600` on the next run, even a warm one.
 
-pub const QUOTA_CACHE_SCHEMA_VERSION: u64 = 9u64
-pub const QUOTA_CACHE_RECENT_MSG_IDS_CAP: u64 = 4u64
+pub const QUOTA_CACHE_SCHEMA_VERSION: u64 = 10u64
+pub const QUOTA_CACHE_RECENT_MSG_IDS_CAP: u64 = 4096u64
 pub const QUOTA_CACHE_MODE: u32 = 0o600u32
 pub const QUOTA_PREFIX_HASH_CHUNK_BYTES: u64 = 65536u64
 
@@ -72,6 +72,7 @@ pub struct CachedQuotaFile {
     pub last_ts_ns: i64 = 0i64,
     @std.Json(omit_empty)
     pub recent_msg_ids: Vec<u64> = Vec.new<u64>(),
+    pub dedup_capped: bool = false,
     pub codex_has_turn_records: bool = false,
     pub codex_cum_in: u64 = 0u64,
     pub codex_cum_cached: u64 = 0u64,
@@ -128,10 +129,10 @@ pub fn load_quota_cache(
     out
 }
 
-// Picks can use legacy totals. Scans rebuild schemas 1 through 8 for weighted
+// Picks can use legacy totals. Scans rebuild schemas 1 through 9 for weighted
 // Claude usage, independent expiry of the two provider windows, raw 429 timestamps,
-// `(dev, inode, mtime_ns, ctime_ns)` identity, rolling-window expiry bounds, and
-// the full consumed-prefix hash over [0 .. byte_offset].
+// `(dev, inode, mtime_ns, ctime_ns)` identity, rolling-window expiry bounds,
+// full consumed-prefix hash over [0 .. byte_offset], and 4096-ID dedup retention.
 pub fn read_quota_files(cache_path: str, window_hours: u64, weekly_days: u64, legacy: bool)
     -> Vec<CachedQuotaFile> needs { std.sys.Fs } {
     let out = Vec.new<CachedQuotaFile>()
