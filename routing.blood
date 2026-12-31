@@ -8,6 +8,24 @@ pub struct RouteRequest {
     pub session: str = "",
     pub active_model: str = "",
     pub failures: u64 = 0u64,
+    pub cross_audit_of: str = "",
+}
+
+// Return true when two models belong to the same provider/model family so
+// cross-model QA never picks the same family that authored the code.
+pub fn same_model_family_group(a: str, b: str) -> bool {
+    let ba = base_model_name(a)
+    let bb = base_model_name(b)
+    if ba == "" || bb == "" { return false }
+    if ba == bb { return true }
+    let pa = model_provider(ba)
+    let pb = model_provider(bb)
+    if !(pa is Provider.Unknown) && !(pb is Provider.Unknown) {
+        return pa == pb
+    }
+    let fa = parse_model_family_version(ba)
+    let fb = parse_model_family_version(bb)
+    fa.valid && fb.valid && fa.family == fb.family
 }
 
 // Keep file evidence separate from prompt words. A path component such as

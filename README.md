@@ -19,11 +19,36 @@ broute 1.7.0 recommends a model, account and effort for a task. It runs locally 
 
 ```sh
 ./broute pick --task "optimize CPU and peak RSS" --json
-./broute pick --task "Change API access rules" --files A.vue,B.vue,C.vue,api.py,ci.yml --json
+./broute pick --task "Change API access rules" --files A.vue,B.vue,C.vue,api.py,ci.yml --explain
+./broute pick --cross-audit-of claude-opus-5-6 --task "Audit auth middleware" --explain
+./broute plan --tasks "auth api|ui table|sql index|parser fix" --with-qa
+./broute doctor --json
 ./broute pick --task "Build a parser in Blood" --json
 ./broute pick --task "Security review of access control" --role audit --lang ts --live-quota
 ./broute pick --task "Fix the Python importer" --session active.jsonl --json
 ```
+
+Use `--explain` (text or `--json`) for a full decision receipt: winning model/account/effort, confidence badge (`high` / `medium` / `low`), fallback ladder, `reasons[]` (`why`), `runner_up_deltas[]` explaining why runner-ups were not chosen, and runnable `Explore deeper:` (`follow_ups[]`) commands. Use `--cross-audit-of MODEL` (or `--qa-for MODEL`) to pick the highest-ranked reviewer from a different model family than the author.
+
+## Plan a parallel wave
+
+```sh
+./broute plan --tasks "auth middleware|billing webhook|sql migration|docs update" --with-qa
+./broute plan --task "fix parser" --task "audit rbac" --max-per-pool 1 --json
+./broute plan --file tasks.txt --with-qa --compact
+printf '%s\n' '["task one","task two"]' | ./broute plan --stdin --with-qa --json
+```
+
+`broute plan` balances parallel tasks across all healthy provider pools using empirical quality, live headroom and burn-rate risk so a multi-agent wave never dogpiles a single low-headroom pool. Add `--with-qa` to pair each builder with a cross-model QA reviewer from a different model family, and `--max-per-pool N` to cap concurrent assignments per pool.
+
+## Health check (`broute doctor`)
+
+```sh
+./broute doctor
+./broute doctor --json
+```
+
+`broute doctor` runs a fast read-only check across policy loading, discovered instances and `--instance-map`, read-only T3 SQLite/WAL readability via `bsqlite`, private `0600` quota cache status, `usage-snapshot.json` freshness (flagging snapshots older than 30 minutes and `unknown` pools with `broute quota --live`), skill matrix age and sample counts, and spin alerts. It works cleanly with zero configuration.
 
 The example with five files returns `"language":"vue"` and `"languages":["vue","python","yaml"]`. Extensions count once per file. Ties sort by language name. Code takes priority over docs, YAML, JSON and TOML for the primary language. `--lang` overrides that choice. Without recognized extensions, the picker matches whole words in the task.
 
@@ -54,7 +79,7 @@ Supply at least one of `task`, `role` or `lang` to `broute_pick`. The top level 
 
 MCP `live_quota` and `broute_quota` update the local transcript cache. Set `compact: true` on `broute_quota` to show one summary per pool. Only pools with different model readings expand their model lists.
 
-The MCP tool `broute_pick` accepts `role`, `lang`, `effort` and `session` and preserves an explicit model choice. Set `compact: true` to return up to three candidates and two fallbacks. `candidate_count` and `fallback_count` give the full totals. Start it with `broute mcp [--matrix PATH] [--policy PATH]`.
+The MCP tool `broute_pick` accepts `role`, `lang`, `effort`, `session`, `cross_audit_of` (or `qa_for`) and `explain`, and preserves an explicit model choice. Set `compact: true` to return up to three candidates and two fallbacks. `candidate_count` and `fallback_count` give the full totals. The MCP server also exposes `broute_plan` (multi-agent wave planner with optional `with_qa` and `max_per_pool`) and `broute_doctor` (read-only health check), and includes concise `follow_ups` arrays in tool outputs. Start it with `broute mcp [--matrix PATH] [--policy PATH]`.
 
 ## Policy lookup
 
@@ -108,7 +133,7 @@ JSON and TOML policies accept `latest_models` and `catalog_models` arrays. The o
 
 Sync and learn reload verified outcomes. They reuse decayed T3 totals and query new rows plus unfinished runs. A database replacement, a half-life change or changed normalized outcomes trigger a full scan. Delete the cached matrix after editing historical terminal rows in place.
 
-Use `matrix --compact --json` or `sync-telemetry --compact --json` to skip superseded, excluded, disallowed, `default` and `auto` rows and omit effort breakdowns. The saved matrix retains all evidence.
+Default `broute matrix` filters placeholder/synthetic rows (`auto`, `default`, `unknown`, empty) and superseded or excluded models, and includes recency weight and confidence tiers (`high` >= 25, `medium` >= 5, `low` < 5). Pass `--all` to inspect all rows, or filter with `--role ROLE`, `--lang LANG`, `--min-runs N` and `--top N`. Use `matrix --compact --json` or `sync-telemetry --compact --json` to omit effort breakdowns. The saved matrix retains all evidence.
 
 Learn also scans provider transcripts and exports the legacy clean-session report. Use `--stats` to supply that proxy for buckets without verified outcomes. A clean transcript ends without an unresolved tool error, compaction or spin.
 
@@ -157,7 +182,7 @@ A model with a recorded review decline cannot be the sole reviewer for a protect
 
 ## Account quota and burn rate
 
-Use `quota --compact` for one line per pool, with details when model limits differ. `quota --live --compact` omits successful probe lines. JSON retains all rows. `broute quota` reads local transcripts. It contacts another machine only when you pass `--remote`. A regular `pick` reads the default quota cache. The `quota_cache_age_s` field reports the age in seconds of the account reading behind `quota_headroom_pct`. Without a dated reading it reports the age of the cache file, or `null` without a cache. Verbose candidates report their own `quota_age_s`. A `refresh_quota` guardrail means the chosen snapshot reading is more than 30 minutes old, so run `broute quota --live`. Use `--no-quota-cache` to bypass cache reads and writes. Use `--live-quota` for a fresh transcript scan or `--quota-json` to route from a saved report.
+`quota --compact` prints a scannable dashboard with pool status, headroom %, 30-minute burn rate, time-to-exhaustion `eta_minutes`, burn-rate `risk` (`green` / `amber` / `red`), snapshot staleness (`snapshot_stale`, `snapshot_age_min`), an explicit warning + `broute quota --live` fix command whenever any pool is `unknown` or stale, and `Explore deeper:` follow-ups. `quota --live --compact` omits successful probe lines. JSON retains all rows and adds `risk`, `eta_minutes`, `snapshot_stale` and `snapshot_age_min` per pool. `broute quota` reads local transcripts. It contacts another machine only when you pass `--remote`. A regular `pick` reads the default quota cache. The `quota_cache_age_s` field reports the age in seconds of the account reading behind `quota_headroom_pct`. Without a dated reading it reports the age of the cache file, or `null` without a cache. Verbose candidates report their own `quota_age_s`. A `refresh_quota` guardrail means the chosen snapshot reading is more than 30 minutes old, so run `broute quota --live`. Use `--no-quota-cache` to bypass cache reads and writes. Use `--live-quota` for a fresh transcript scan or `--quota-json` to route from a saved report.
 
 ```sh
 ./broute quota --json
@@ -269,13 +294,16 @@ $ broute spin-check --session stuck.jsonl
 s-f43291c3 [TEST_THRASH] pytest failed 5x consecutively with unchanged error signature (model=claude-sonnet-5-6, bucket=tight_fix) -> reroute to gpt-6.3-astra
 ```
 
-| Alert | What the agent did |
-|---|---|
-| `REPEATED_TOOL_ERROR` | failed the same tool with matching arguments or error class 3 times in a row |
-| `TEST_THRASH` | ran the same test 3 times in a row and got the same error |
-| `ZERO_EDIT_BURN` | used about 40,000 tokens on a coding task without editing a file |
+| Alert | Spin mode | What the agent did |
+|---|---|---|
+| `REPEATED_TOOL_ERROR` | `failing_tool_loop` | failed the same tool with matching arguments or error class 3+ times in a row |
+| `TEST_THRASH` | `failing_tool_loop` | ran the same test 3+ times in a row and got the same error |
+| `EDIT_OSCILLATION` | `edit_oscillation` | edited the same file 4+ times without clean progress |
+| `CONTEXT_THRASH` | `context_thrash` | hit context limits or compactions 3+ times in one session |
+| `QUOTA_BACKOFF` | `quota_backoff` | hit 429 or rate-limit retries 3+ times in one session |
+| `ZERO_EDIT_BURN` / `READ_LOOP` | `read_loop` | burned >=40k tokens or reread the same file 4+ times on an implementation task without edits |
 
-At three consecutive identical failures, `action` is `pivot_diagnostic`. Change the diagnostic approach. At five it becomes `reroute`. Pass the same `--session` to pick to exclude that active model for this decision. A successful call or intervening edit resets the streak. `spin-check` reports historical peaks, while `watch` follows appended records and emits escalations. Alerts use session tags and omit prompts and arguments.
+Each alert emits a sanitized `signature`, a `spin_mode`, a concrete `recommended_action` (`pivot_diagnostic`, `escalate_model`, `switch_account`, `compact_context` or `pause_for_human`), and `recovery_detail` naming the next model or healthier pool. At three consecutive identical tool failures, `action` is `pivot_diagnostic`. At five it becomes `reroute` (`escalate_model`). Pass the same `--session` to pick to exclude that active model for this decision. A successful call or intervening edit resets the tool-error streak. `spin-check` reports historical peaks, while `watch` follows appended records and emits escalations. Alerts use session tags and omit prompts and arguments.
 
 ## Build
 

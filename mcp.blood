@@ -29,6 +29,7 @@ pub struct McpPickPayload {
     pub account_instance: str = "",
     pub fallback_model: str = "",
     pub confidence: str = "prior",
+    pub confidence_badge: str = "low",
     pub sample_n: u64 = 0u64,
     pub quality_score: f64 = 0.0,
     pub guardrails: Vec<str> = Vec.new<str>(),
@@ -52,6 +53,14 @@ pub struct McpPickPayload {
     pub fallbacks: Vec<str>,
     pub superseded_filtered: Vec<str> = Vec.new<str>(),
     pub reason: str,
+    @std.Json(omit_empty)
+    pub why: str = "",
+    @std.Json(omit_empty)
+    pub reasons: Vec<str> = Vec.new<str>(),
+    @std.Json(omit_empty)
+    pub runner_up_deltas: Vec<RunnerUpDelta> = Vec.new<RunnerUpDelta>(),
+    @std.Json(omit_empty)
+    pub follow_ups: Vec<str> = Vec.new<str>(),
     pub latency_us: u64,
     pub candidates: Vec<PickCandidate>,
 }
@@ -102,11 +111,13 @@ priv fn mcp_initialize_result() -> str {
 }
 
 priv fn mcp_tools_list_result() -> str {
-    let b = std.bytes.Bytes.with_capacity(2048u64)
+    let b = std.bytes.Bytes.with_capacity(3072u64)
     b.push_str("{\"tools\":[")
-    b.push_str("{\"name\":\"broute_pick\",\"description\":\"Supply task, role or lang. Advisory fleet qualification-before-quota model & instance picker with strict latest-model supersession. Honors BROUTE_OFF=1 and never overrides explicit user model choices.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"role\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"session\":{\"type\":\"string\"},\"task\":{\"type\":\"string\",\"description\":\"Task description to classify and route\"},\"files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"File extensions determine languages and primary code language\"},\"explicit_model\":{\"type\":\"string\",\"description\":\"If user explicitly chose a model, preserved without override\"},\"tag\":{\"type\":\"string\",\"description\":\"Optional role/fence tag filter (e.g. fenced, root, worker)\"},\"compact\":{\"type\":\"boolean\",\"description\":\"Limit candidates to three and fallbacks to two. Counts include all rows.\"},\"live_quota\":{\"type\":\"boolean\",\"description\":\"Scan live local transcripts across instances for 5h/7d quota pressure before picking\"},\"quota_json\":{\"type\":\"string\",\"description\":\"Optional path to quota snapshot JSON\"}}}},")
-    b.push_str("{\"name\":\"broute_spin_check\",\"description\":\"Detect spinning/stuck local agent sessions (REPEATED_TOOL_ERROR, ZERO_EDIT_BURN, TEST_THRASH) across multi-provider instances or read watch alerts. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"hours\":{\"type\":\"integer\",\"description\":\"Rolling lookback hours (default 24)\"},\"session\":{\"type\":\"string\",\"description\":\"Optional single session JSONL path\"},\"from_alerts_dir\":{\"type\":\"boolean\",\"description\":\"Read compact alerts from configured --alerts-dir\"}}}},")
-    b.push_str("{\"name\":\"broute_quota\",\"description\":\"Read-only empirical 5h/7d fleet quota headroom and 429 cooldown scanner across local multi-account provider instances (filters superseded models). Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"compact\":{\"type\":\"boolean\",\"description\":\"Summarize pools unless model readings differ\"},\"window_hours\":{\"type\":\"integer\",\"description\":\"Short rolling window in hours (default 5)\"},\"weekly_days\":{\"type\":\"integer\",\"description\":\"Weekly rolling window in days (default 7)\"}}}}")
+    b.push_str("{\"name\":\"broute_pick\",\"description\":\"Supply task, role, lang or cross_audit_of. Advisory fleet qualification-before-quota picker with decision receipts and cross-model QA support. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"role\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"},\"effort\":{\"type\":\"string\"},\"session\":{\"type\":\"string\"},\"task\":{\"type\":\"string\"},\"files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"explicit_model\":{\"type\":\"string\"},\"cross_audit_of\":{\"type\":\"string\",\"description\":\"Exclude this model's family to select a cross-model QA reviewer\"},\"explain\":{\"type\":\"boolean\",\"description\":\"Include reasons and runner_up_deltas\"},\"tag\":{\"type\":\"string\"},\"compact\":{\"type\":\"boolean\"},\"live_quota\":{\"type\":\"boolean\"},\"quota_json\":{\"type\":\"string\"}}}},")
+    b.push_str("{\"name\":\"broute_plan\",\"description\":\"Balance parallel multi-agent tasks across healthy provider pools with optional cross-model QA pairing. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"tasks\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"List of tasks in the parallel wave\"},\"with_qa\":{\"type\":\"boolean\",\"description\":\"Pair each builder with a different-family cross-model QA reviewer\"},\"max_per_pool\":{\"type\":\"integer\",\"description\":\"Optional max concurrent assignments per pool\"},\"role\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"},\"tag\":{\"type\":\"string\"},\"live_quota\":{\"type\":\"boolean\"},\"quota_json\":{\"type\":\"string\"}},\"required\":[\"tasks\"]}},")
+    b.push_str("{\"name\":\"broute_doctor\",\"description\":\"Read-only health check for policy, instances, T3 DB/WAL, quota cache, usage snapshot freshness, skill matrix and spin alerts.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"t3_db\":{\"type\":\"string\"},\"usage_snapshot\":{\"type\":\"string\"},\"alerts_dir\":{\"type\":\"string\"}}}},")
+    b.push_str("{\"name\":\"broute_spin_check\",\"description\":\"Detect spinning sessions (failing_tool_loop, edit_oscillation, context_thrash, quota_backoff, read_loop) with concrete recovery actions. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"hours\":{\"type\":\"integer\"},\"session\":{\"type\":\"string\"},\"from_alerts_dir\":{\"type\":\"boolean\"}}}},")
+    b.push_str("{\"name\":\"broute_quota\",\"description\":\"Read-only empirical 5h/7d fleet quota, burn-rate risk, ETA and staleness scanner across local accounts. Honors BROUTE_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"compact\":{\"type\":\"boolean\"},\"window_hours\":{\"type\":\"integer\"},\"weekly_days\":{\"type\":\"integer\"}}}}")
     b.push_str("]}")
     bytes_to_str(b)
 }
@@ -137,6 +148,7 @@ priv fn handle_tool_pick(
     let explicit_model: str = ""
     let tag: str = ""
     let compact = false
+    let explain = false
     let live_quota: bool = false
     let quota_json_path: str = ""
     let files: Vec<str> = Vec.new<str>()
@@ -147,10 +159,13 @@ priv fn handle_tool_pick(
             req.language = args.opt_str("lang")? ?? ""
             req.effort = args.opt_str("effort")? ?? ""
             req.session = args.opt_str("session")? ?? ""
+            if args.opt_str("cross_audit_of")? is .Some(ca) { req.cross_audit_of = ca.trim() }
+            else if args.opt_str("qa_for")? is .Some(qa) { req.cross_audit_of = qa.trim() }
             if args.opt_str("task")? is .Some(t) { task = t }
             if args.opt_str("explicit_model")? is .Some(em) { explicit_model = em.trim() }
             if args.opt_str("tag")? is .Some(tg) { tag = tg.trim() }
             compact = args.bool_or("compact", false)?
+            explain = args.bool_or("explain", false)?
             live_quota = args.bool_or("live_quota", false)?
             if args.opt_str("quota_json")? is .Some(qp) { quota_json_path = qp }
             if args.opt_field("files")? is .Some(fc_raw) {
@@ -187,8 +202,8 @@ priv fn handle_tool_pick(
         return mcp_tool_result(id_raw, std.json.encode(payload), false)
     }
 
-    if task == "" && req.role == "" && req.language == "" {
-        return mcp_jsonrpc_err(id_raw, -32602i64, "broute_pick requires task, role or lang")
+    if task == "" && req.role == "" && req.language == "" && req.cross_audit_of == "" {
+        return mcp_jsonrpc_err(id_raw, -32602i64, "broute_pick requires task, role, lang or cross_audit_of")
     }
 
     let quota_opt: Option<QuotaSnapshot> = if quota_json_path.len() > 0u64 {
@@ -239,6 +254,18 @@ priv fn handle_tool_pick(
         picked.reason
     }
 
+    let badge = confidence_badge(picked.confidence, picked.sample_n)
+    let fups = build_pick_follow_ups(picked, task)
+    let exp_why = ""
+    let exp_reasons = Vec.new<str>()
+    let exp_deltas = Vec.new<RunnerUpDelta>()
+    if explain {
+        let exp = build_pick_explain(picked, task, req.cross_audit_of)
+        exp_why = exp.why
+        exp_reasons = exp.reasons
+        exp_deltas = exp.runner_up_deltas
+    }
+
     let payload = McpPickPayload {
         disabled: false,
         advisory_only: true,
@@ -255,17 +282,133 @@ priv fn handle_tool_pick(
         recommended_effort: picked.recommended_effort,
         candidate_count: picked.candidates.len(), fallback_count: picked.fallbacks.len(),
         account_instance: picked.account_instance, fallback_model: picked.fallback_model,
-        confidence: picked.confidence, sample_n: picked.sample_n, quality_score: picked.quality_score,
+        confidence: picked.confidence, confidence_badge: badge, sample_n: picked.sample_n, quality_score: picked.quality_score,
         guardrails: picked.guardrails, elapsed_ms: timer.elapsed_ns().to_f64() / 1000000.0,
         bucket: picked.bucket,
         fallbacks: if compact && picked.fallbacks.len() > 2 { picked.fallbacks.slice(0, 2) } else { picked.fallbacks },
         superseded_filtered: picked.superseded_filtered,
         reason: eff_reason,
+        why: exp_why,
+        reasons: exp_reasons,
+        runner_up_deltas: exp_deltas,
+        follow_ups: fups,
         latency_us: picked.latency_us,
         candidates: if compact && picked.candidates.len() > 3 { picked.candidates.slice(0, 3) } else { picked.candidates },
     }
     info.code = 0
     mcp_tool_result(id_raw, std.json.encode(payload), false)
+}
+
+priv fn handle_tool_plan(
+    cfg: McpConfig,
+    policy_opt: Option<PolicyConfig>,
+    args_opt: Option<std.json.Cursor>,
+    id_raw: [u8],
+    mut info: CallInfo,
+) -> str needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+    if is_broute_off() {
+        let payload = McpDisabledPayload {
+            disabled: true,
+            reason: "routing disabled via BROUTE_OFF=1",
+        }
+        info.code = 0
+        return mcp_tool_result(id_raw, std.json.encode(payload), false)
+    }
+
+    let tasks = Vec.new<PlanTaskInput>()
+    let with_qa = false
+    let max_per_pool = 0u64
+    let role = ""
+    let lang = ""
+    let tag = ""
+    let live_quota = false
+    let quota_json_path = ""
+
+    if args_opt is .Some(args) {
+        if args.kind()? is .Object {
+            with_qa = args.bool_or("with_qa", false)?
+            max_per_pool = args.u64_or("max_per_pool", 0u64)?
+            role = args.opt_str("role")? ?? ""
+            lang = args.opt_str("lang")? ?? ""
+            tag = (args.opt_str("tag")? ?? "").trim()
+            live_quota = args.bool_or("live_quota", false)?
+            quota_json_path = args.opt_str("quota_json")? ?? ""
+            if args.opt_field("tasks")? is .Some(tc_raw) {
+                if tc_raw.kind()? is .Array {
+                    let tc = tc_raw
+                    while tc.next_elem()? is .Some(el) {
+                        if el.kind()? is .Str {
+                            let s = el.as_str()?.trim()
+                            if s != "" { tasks.push(PlanTaskInput { task: s }) }
+                        } else if el.kind()? is .Object {
+                            let item = el.decode<PlanTaskInput>()?
+                            if item.task.trim() != "" { tasks.push(move item) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if tasks.is_empty() {
+        return mcp_jsonrpc_err(id_raw, -32602i64, "broute_plan requires non-empty tasks array")
+    }
+
+    let quota_opt: Option<QuotaSnapshot> = if quota_json_path != "" {
+        try {
+            if policy_opt.is_none() { .Some(load_quota_snapshot(quota_json_path)?) }
+            else { .Some(load_mapped_quota(quota_json_path, policy_opt)?) }
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } =>
+                return mcp_jsonrpc_err(id_raw, -32602i64, "Cannot load quota_json")
+        }
+    } else if live_quota {
+        .Some(quota_snapshot_from_report(mcp_scan(cfg.instances, 5u64, 7u64, policy_opt)))
+    } else {
+        cached_quota_for_policy(cfg.instances, default_quota_cache_path(), policy_opt)
+    }
+    share_pool_quota(mut quota_opt, cfg.instances, policy_opt)
+
+    let matrix = try {
+        let m = read_matrix(cfg.matrix_path)?
+        merge_export(mut m, cache_file("outcomes-snapshot.json"), quality_policy(policy_opt))?
+        m
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } =>
+            return mcp_jsonrpc_err(id_raw, -32602i64, "Cannot load skill matrix")
+    }
+    let usage = load_usage_snapshot("", policy_opt)
+    let rep = run_wave_plan(
+        tasks, with_qa, max_per_pool, role, lang, tag,
+        quota_opt, policy_opt, clone_instances(cfg.instances), matrix, usage,
+    )
+    info.code = 0
+    mcp_tool_result(id_raw, std.json.encode(rep), false)
+}
+
+priv fn handle_tool_doctor(
+    cfg: McpConfig,
+    args_opt: Option<std.json.Cursor>,
+    id_raw: [u8],
+    mut info: CallInfo,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+    let opts = DoctorOptions {
+        policy_path: cfg.policy_path.clone(),
+        matrix_path: cfg.matrix_path.clone(),
+        alerts_dir: cfg.alerts_dir.clone(),
+        instances: clone_instances(cfg.instances),
+        has_explicit_sources: !cfg.instances.is_empty(),
+    }
+    if args_opt is .Some(args) {
+        if args.kind()? is .Object {
+            if args.opt_str("t3_db")? is .Some(v) { opts.t3_db_path = v }
+            if args.opt_str("usage_snapshot")? is .Some(v) { opts.usage_path = v }
+            if args.opt_str("alerts_dir")? is .Some(v) { opts.alerts_dir = v }
+        }
+    }
+    let rep = run_doctor(opts)
+    info.code = if rep.status == "error" { 1u8 } else { 0u8 }
+    mcp_tool_result(id_raw, std.json.encode(rep), false)
 }
 
 priv fn handle_tool_spin_check(
@@ -309,6 +452,11 @@ priv fn handle_tool_spin_check(
     }
 
     let rep = run_spin_check_instances(clone_instances(cfg.instances), hours, session, policy_opt)
+    let has_qb = for a in rep.alerts { if a.spin_mode == "quota_backoff" { break true } } else { false }
+    if has_qb {
+        let q = cached_quota_for_policy(cfg.instances, default_quota_cache_path(), policy_opt)
+        enrich_spin_report_pools(mut rep, q, load_usage_snapshot("", policy_opt))
+    }
     info.code = 0
     mcp_tool_result(id_raw, std.json.encode(rep), false)
 }
@@ -421,9 +569,14 @@ priv fn handle_tracked(
                     .None => "",
                 }
                 if bytes_eq(tname, "broute_pick") { info.cmd = "mcp-pick" }
+                if bytes_eq(tname, "broute_plan") { info.cmd = "mcp-plan" }
+                if bytes_eq(tname, "broute_doctor") { info.cmd = "mcp-doctor" }
                 if bytes_eq(tname, "broute_spin_check") { info.cmd = "mcp-spin-check" }
                 if bytes_eq(tname, "broute_quota") { info.cmd = "mcp-quota" }
                 let args_opt = params.opt_field("arguments")?
+                if bytes_eq(tname, "broute_doctor") {
+                    return .Some(handle_tool_doctor(cfg, args_opt, id_raw, mut info)?)
+                }
                 // Embedded callers can supply a policy. The stdio server passes
                 // None so even a newly created default file takes effect here.
                 let policy = if policy_opt.is_some() { policy_opt.clone() } else {
@@ -434,6 +587,9 @@ priv fn handle_tracked(
                 }
                 if bytes_eq(tname, "broute_pick") {
                     return .Some(handle_tool_pick(cfg, report_opt, policy, args_opt, id_raw, mut info)?)
+                }
+                if bytes_eq(tname, "broute_plan") {
+                    return .Some(handle_tool_plan(cfg, policy, args_opt, id_raw, mut info)?)
                 }
                 if bytes_eq(tname, "broute_spin_check") {
                     return .Some(handle_tool_spin_check(cfg, policy, args_opt, id_raw, mut info)?)

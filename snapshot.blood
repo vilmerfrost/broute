@@ -106,6 +106,20 @@ pub fn sync_skills(opts: SyncOptions, q: QualityPolicy) -> SkillMatrix
     matrix
 }
 
+pub struct MatrixFilter {
+    pub show_all: bool = false,
+    pub compact: bool = false,
+    pub role: str = "",
+    pub lang: str = "",
+    pub min_runs: u64 = 0u64,
+    pub top: u64 = 0u64,
+}
+
+pub fn is_synthetic_model(model: str) -> bool {
+    let low = ascii_lower_str(model.trim())
+    low == "" || low == "auto" || low == "default" || low == "unknown" || low == "<synthetic>" || low == "none"
+}
+
 @derive(std.Json)
 pub struct ScoreLine {
     pub role: str,
@@ -114,6 +128,8 @@ pub struct ScoreLine {
     pub quality_score: f64,
     pub sample_n: u64,
     pub confidence: str,
+    pub confidence_tier: str = "low",
+    pub recency_weight: f64 = 0.0,
     pub declines: u64,
     pub efforts: Vec<str>,
     pub by_effort: Vec<EffortStats>,
@@ -135,6 +151,8 @@ priv struct ActiveScore {
     quality_score: f64,
     sample_n: u64,
     confidence: str,
+    confidence_tier: str = "low",
+    recency_weight: f64 = 0.0,
     runs: u64,
     declines: u64,
 }
@@ -149,22 +167,41 @@ priv struct SyncSummary {
 }
 
 priv fn active_scores(matrix: SkillMatrix, policy: Option<PolicyConfig>) -> Vec<ActiveScore> {
+    active_scores_filtered(matrix, policy, MatrixFilter { compact: true })
+}
+
+priv fn active_scores_filtered(matrix: SkillMatrix, policy: Option<PolicyConfig>, filter: MatrixFilter) -> Vec<ActiveScore> {
+    let f = filter
+    f.compact = true
     let rows = Vec.new<ActiveScore>()
-    for r in move score_lines(matrix, policy, true) {
-        rows.push(ActiveScore { role: r.role, language: r.language, model: r.model, quality_score: r.quality_score,
-            sample_n: r.sample_n, confidence: r.confidence, runs: r.runs, declines: r.declines })
+    for r in move score_lines_filtered(matrix, policy, f) {
+        rows.push(ActiveScore {
+            role: r.role, language: r.language, model: r.model, quality_score: r.quality_score,
+            sample_n: r.sample_n, confidence: r.confidence, confidence_tier: r.confidence_tier,
+            recency_weight: r.recency_weight, runs: r.runs, declines: r.declines,
+        })
     }
     rows
 }
 
 priv fn score_lines(matrix: SkillMatrix, policy: Option<PolicyConfig>, compact: bool) -> Vec<ScoreLine> {
+    score_lines_filtered(matrix, policy, MatrixFilter { compact: compact })
+}
+
+pub fn score_lines_filtered(matrix: SkillMatrix, policy: Option<PolicyConfig>, filter: MatrixFilter) -> Vec<ScoreLine> {
     let q = quality_policy(policy)
     let scores = Vec.new<ScoreLine>()
     let observed = Vec.new<str>()
     for r in matrix.rows { observed.push(r.model.clone()) }
     let idx = build_supersession_index(policy, observed)
+    let want_role = if filter.role != "" { canonical_role(filter.role) } else { "" }
+    let want_lang = if filter.lang != "" { skill_language(filter.lang) } else { "" }
     for r in matrix.rows {
-        if compact && (r.model == "default" || r.model == "auto" || !is_model_eligible(idx, r.model)) { continue }
+        if !filter.show_all && (is_synthetic_model(r.model) || !is_model_eligible(idx, r.model)) { continue }
+        if want_role != "" && r.role != want_role { continue }
+        if want_lang != "" && r.language != want_lang { continue }
+        let evidence_n = std.num.max(r.runs, r.sample_n)
+        if filter.min_runs > 0u64 && evidence_n < filter.min_runs { continue }
         let bucket = if review_role(r.role) { TaskBucket.ReviewAudit }
             else if r.role == "debug" { TaskBucket.OpsDebug }
             else if r.role == "docs" || r.language == "docs" { TaskBucket.DocsLint }
@@ -176,13 +213,16 @@ priv fn score_lines(matrix: SkillMatrix, policy: Option<PolicyConfig>, compact: 
         while tier < models.len() && models[tier] != r.model { tier = tier + 1u64 }
         let est = estimate_skill(matrix, r.role, r.language, r.model, tier, q)
         let runs = std.num.max(1u64, r.runs).to_f64()
+        let eff_n = std.num.max(est.n, r.runs)
         scores.push(ScoreLine {
-            by_effort: if compact { [] } else { r.by_effort.clone() },
+            by_effort: if filter.compact { [] } else { r.by_effort.clone() },
             completion_rate: round3(r.completed.to_f64() / runs),
             failure_rate: round3(r.failed.to_f64() / runs),
             cancellation_rate: round3(r.cancelled.to_f64() / runs),
             role: r.role.clone(), language: r.language.clone(), model: r.model.clone(),
             sample_n: est.n, quality_score: round3(est.score), confidence: skill_confidence(est, q.min_samples),
+            confidence_tier: confidence_tier_name(eff_n),
+            recency_weight: round2(r.mass + r.run_mass),
             declines: r.declines, efforts: r.efforts.clone(), runs: r.runs, completed: r.completed,
             failed: r.failed, cancelled: r.cancelled, duration_s: round2(r.duration_s),
         })
@@ -192,17 +232,31 @@ priv fn score_lines(matrix: SkillMatrix, policy: Option<PolicyConfig>, compact: 
         if a.language != b.language { return std.bytes.cmp(a.language, b.language) }
         if a.quality_score > b.quality_score { return .Less }
         if a.quality_score < b.quality_score { return .Greater }
+        if a.recency_weight > b.recency_weight { return .Less }
+        if a.recency_weight < b.recency_weight { return .Greater }
         std.bytes.cmp(a.model, b.model)
     })
+    if filter.top > 0u64 && scores.len() > filter.top {
+        return scores.slice(0u64, filter.top)
+    }
     scores
 }
 
 pub fn scoreboard(matrix: SkillMatrix, policy: Option<PolicyConfig>, json: bool) -> str {
-    let scores = score_lines(matrix, policy, false)
+    scoreboard_filtered(matrix, policy, MatrixFilter {}, json)
+}
+
+pub fn scoreboard_filtered(matrix: SkillMatrix, policy: Option<PolicyConfig>, filter: MatrixFilter, json: bool) -> str {
+    let total_rows = matrix.rows.len()
+    let scores = score_lines_filtered(matrix, policy, filter)
     if json { return "${std.json.encode(scores)}\n" }
-    let result = "ROLE\tLANGUAGE\tMODEL\tQUALITY\tN\tCONFIDENCE\tT3 RUNS\n"
+    let result = "ROLE\tLANGUAGE\tMODEL\tQUALITY\tN\tTIER\tCONFIDENCE\tRECENCY\tT3 RUNS\n"
     for r in scores {
-        result.push("${r.role}\t${r.language}\t${r.model}\t${r.quality_score}\t${r.sample_n}\t${r.confidence}\t${r.runs}\n")
+        result.push("${r.role}\t${r.language}\t${r.model}\t${r.quality_score}\t${r.sample_n}\t${r.confidence_tier}\t${r.confidence}\t${r.recency_weight}\t${r.runs}\n")
+    }
+    if !filter.show_all && total_rows > scores.len() {
+        let hidden = total_rows - scores.len()
+        result.push("\n(${hidden} row(s) filtered; pass --all to inspect synthetic/superseded models)\n")
     }
     result
 }

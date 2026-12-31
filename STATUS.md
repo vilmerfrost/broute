@@ -6,6 +6,13 @@
 ## 1.7.0
 
 - `btelemetry` 0.4.0 records `ok` or `error` with optional session and worktree labels.
+- Added `broute doctor [--json]` read-only health check across policy, instances, T3 SQLite/WAL, quota cache, usage snapshot freshness, skill matrix and spin alerts.
+- Upgraded `broute pick` with `--explain` decision receipts (`confidence_badge`, `why`, `reasons[]`, `runner_up_deltas[]`, `follow_ups[]`), `--cross-audit-of` / `--qa-for` cross-family QA routing, and `Explore deeper:` commands while keeping default compact JSON within 750 bytes.
+- Added `broute plan` multi-agent wave & cross-model QA fleet planner (`--tasks`, repeatable `--task`, `--file`, `--stdin`, `--with-qa`, `--max-per-pool`, `--compact`, `--json`) balancing tasks across healthy pools by quality, headroom and burn risk.
+- Upgraded `broute quota` / `status` with per-pool burn-rate `risk` (`green`/`amber`/`red`), `eta_minutes`, `snapshot_stale`, `snapshot_age_min` and scannable `--compact` warnings.
+- Upgraded `broute spin-check` with 5 spin modes (`failing_tool_loop`, `edit_oscillation`, `context_thrash`, `quota_backoff`, `read_loop`), sanitized signatures and concrete recovery actions (`escalate_model`, `switch_account`, `compact_context`, `pause_for_human`).
+- Filtered synthetic/superseded rows out of default `broute matrix` with `--all`, `--role`, `--lang`, `--min-runs`, `--top`, recency weight and confidence tiers (`high`/`medium`/`low`).
+- Expanded `broute mcp` with `broute_plan`, `broute_doctor`, `broute_pick` `explain` / `cross_audit_of`, and `follow_ups[]`.
 
 ## 1.6.0
 

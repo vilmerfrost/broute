@@ -355,12 +355,15 @@ pub fn route_fleet(
         else if lang == "ui" || lang == "vue" || lang == "tsx" || lang == "greenfield" || has_jsx(files)
             || bytes_contains_ci(" $task ", " ui ") { bucket = TaskBucket.MultiFileImpl }
     }
-    let role = if asked == "" { infer_role(task, bucket) } else { asked }
+    let role = if asked != "" { asked }
+        else if request.cross_audit_of != "" { "reviewer" }
+        else { infer_role(task, bucket) }
     if review_role(role) { bucket = TaskBucket.ReviewAudit }
     let protected_review = restricted_review(role, task, lang, q)
     let effort = choose_effort(role, task, request.effort, q)
     let guards = Vec.new<str>()
     if (role == "worker" || role == "subworker") && effort == "high" { guards.push("effort_capped_high") }
+    if request.cross_audit_of != "" { guards.push("cross_audit_of:${request.cross_audit_of}") }
     if request.failures >= 5u64 { guards.push("reroute") }
     else if request.failures >= 3u64 { guards.push("pivot_diagnostic") }
     let bname = bucket_name(bucket)
@@ -423,7 +426,8 @@ pub fn route_fleet(
         let est = estimate_skill(matrix, role, lang, model, tier_idx, q)
         let declined = protected_review && est.declined
         if declined && !guards.contains("no_sole_security_review") { guards.push("no_sole_security_review") }
-        let blocked = declined || (request.failures >= 5u64 && request.active_model == model)
+        let same_author = request.cross_audit_of != "" && same_model_family_group(model, request.cross_audit_of)
+        let blocked = declined || same_author || (request.failures >= 5u64 && request.active_model == model)
         // Older transcript reports lack verified gates. Use clean completion
         // only as a smoothed fallback when the outcome bucket is empty.
         if est.n == 0u64 || est.proxy {
@@ -665,8 +669,17 @@ priv fn pick_text(res: PickResult, verbose: bool) -> str {
     }
 
     if res.guardrails.len() > 0u64 { out.push_str("guardrails: ${std.text.join(res.guardrails, ", ")}\n") }
+    let badge = confidence_badge(res.confidence, res.sample_n)
+    out.push_str("confidence: ${badge} (${res.confidence}, n=${res.sample_n})\n")
     out.push_str("reason: ")
     out.push_str(res.reason)
     out.push_byte(10u8)
+    let fups = build_pick_follow_ups(res, "")
+    if !fups.is_empty() {
+        out.push_str("Explore deeper:\n")
+        for cmd in fups {
+            out.push_str("  $cmd\n")
+        }
+    }
     bytes_to_str(out)
 }

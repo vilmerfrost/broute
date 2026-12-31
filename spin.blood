@@ -29,8 +29,53 @@ pub fn command_signature(name: [u8], args: [u8]) -> u64 {
 }
 
 pub fn spin_action(kind: SpinKind, metric: u64) -> str {
-    if kind is SpinKind.ZeroEditBurn || metric >= 5u64 { return "reroute" }
-    "pivot_diagnostic"
+    match kind {
+        SpinKind.ZeroEditBurn | SpinKind.ReadLoop | SpinKind.EditOscillation => "reroute",
+        SpinKind.ContextThrash => "compact_context",
+        SpinKind.QuotaBackoff => "switch_account",
+        SpinKind.RepeatedToolError | SpinKind.TestThrash => if metric >= 5u64 { "reroute" } else { "pivot_diagnostic" },
+    }
+}
+
+pub fn spin_recommended_action(kind: SpinKind, metric: u64, fallback: str, healthier_pool: str) -> (str, str) {
+    match kind {
+        SpinKind.RepeatedToolError | SpinKind.TestThrash => {
+            if metric >= 8u64 || (metric >= 5u64 && fallback == "") {
+                ("pause_for_human", "pause_for_human -> repeated failing loop (${metric}x) needs human review")
+            } else if metric >= 5u64 {
+                ("escalate_model", "escalate_model -> ${fallback} (via broute pick)")
+            } else {
+                let next_hint = if fallback != "" { " before escalating to ${fallback}" } else { "" }
+                ("pivot_diagnostic", "pivot_diagnostic -> change diagnostic approach${next_hint}")
+            }
+        },
+        SpinKind.EditOscillation => {
+            if fallback != "" {
+                ("escalate_model", "escalate_model -> ${fallback} (repeatedly editing same file ${metric}x)")
+            } else {
+                ("pause_for_human", "pause_for_human -> edit oscillation (${metric}x) needs human guidance")
+            }
+        },
+        SpinKind.ContextThrash => {
+            ("compact_context", "compact_context -> compact thread or hand off to a fresh session (${metric}x context limits)")
+        },
+        SpinKind.QuotaBackoff => {
+            if healthier_pool != "" {
+                ("switch_account", "switch_account -> ${healthier_pool}")
+            } else if fallback != "" {
+                ("switch_account", "switch_account -> move to a healthier pool or fallback ${fallback}")
+            } else {
+                ("switch_account", "switch_account -> run broute quota --compact to choose a healthier pool")
+            }
+        },
+        SpinKind.ZeroEditBurn | SpinKind.ReadLoop => {
+            if fallback != "" {
+                ("escalate_model", "escalate_model -> ${fallback} (high read/token burn with 0 edits)")
+            } else {
+                ("pause_for_human", "pause_for_human -> read loop without edits; narrow scope or ask human")
+            }
+        },
+    }
 }
 
 pub fn build_spin_diagnosis(
@@ -41,7 +86,7 @@ pub fn build_spin_diagnosis(
     bucket: str,
     fallback: str,
 ) -> str {
-    let advice = if spin_action(kind, metric) == "reroute" { "reroute to ${fallback}" } else { "pivot_diagnostic" }
+    let advice = if spin_action(kind, metric) == "reroute" { "reroute to ${fallback}" } else { spin_action(kind, metric) }
     match kind {
         SpinKind.RepeatedToolError =>
             "[REPEATED_TOOL_ERROR] ${tool} failed ${metric}x consecutively with no file edit (model=${model}, bucket=${bucket}) -> ${advice}",
@@ -49,6 +94,14 @@ pub fn build_spin_diagnosis(
             "[ZERO_EDIT_BURN] burned ${metric} tokens with 0 file edits on ${bucket} (model=${model}) -> ${advice}",
         SpinKind.TestThrash =>
             "[TEST_THRASH] ${tool} failed ${metric}x consecutively with unchanged error signature (model=${model}, bucket=${bucket}) -> ${advice}",
+        SpinKind.EditOscillation =>
+            "[EDIT_OSCILLATION] edited the same file ${metric}x without clean progress (model=${model}, bucket=${bucket}) -> ${advice}",
+        SpinKind.ContextThrash =>
+            "[CONTEXT_THRASH] hit context limit/compaction ${metric}x in one session (model=${model}, bucket=${bucket}) -> compact_context",
+        SpinKind.QuotaBackoff =>
+            "[QUOTA_BACKOFF] hit 429/rate-limit backoff ${metric}x in one session (model=${model}, bucket=${bucket}) -> switch_account",
+        SpinKind.ReadLoop =>
+            "[READ_LOOP] reread the same file ${metric}x with 0 file edits (model=${model}, bucket=${bucket}) -> ${advice}",
     }
 }
 
@@ -66,8 +119,12 @@ priv fn append_session_alerts(
 
     for hit in sum.spins {
         let diag = build_spin_diagnosis(hit.kind, hit.tool, hit.metric, sum.model, bname, fallback)
+        let (rec_action, rec_detail) = spin_recommended_action(hit.kind, hit.metric, fallback, "")
+        let sig = if hit.signature != "" { hit.signature.clone() } else { "${spin_mode_name(hit.kind)}:${hit.tool}:${hit.metric}" }
         alerts.push(SpinAlert {
             kind: spin_kind_name(hit.kind),
+            spin_mode: spin_mode_name(hit.kind),
+            signature: sig,
             instance_id: sum.instance_id.clone(),
             provider: pname.clone(),
             model: sum.model.clone(),
@@ -76,9 +133,49 @@ priv fn append_session_alerts(
             metric: hit.metric,
             tool: hit.tool.clone(),
             action: spin_action(hit.kind, hit.metric),
+            recommended_action: rec_action,
+            recovery_detail: rec_detail,
             diagnosis: diag,
             suggested_fallback: fallback.clone(),
         })
+    }
+}
+
+// Upgrade quota_backoff alerts with the healthiest known sibling pool from local quota/usage cache.
+pub fn enrich_spin_report_pools(mut rep: SpinReport, quota: Option<QuotaSnapshot>, usage: UsageSnapshot) {
+    let best_pool = ""
+    let best_pct = -1.0
+    if quota is .Some(snap) {
+        for e in snap.entries {
+            if e.cooldown_active || e.rate_limited { continue }
+            let st = quota_status(e.quota_source, e.headroom_pct, e.cooldown_active)
+            if st == "ok" && e.headroom_pct > best_pct {
+                best_pct = e.headroom_pct
+                best_pool = pool_label(e)
+            }
+        }
+    }
+    if best_pool == "" && usage.schema == 1u64 {
+        for a in usage.accounts {
+            if a.status != "ok" || a.windows.is_empty() { continue }
+            let max_used = 0.0
+            for w in a.windows {
+                if w.used_percent is .Some(u) && u > max_used { max_used = u }
+            }
+            let h = 100.0 - max_used
+            if h > best_pct {
+                best_pct = h
+                best_pool = a.id.clone()
+            }
+        }
+    }
+    if best_pool != "" {
+        let pool_desc = "${best_pool} (${fmt_fixed1(best_pct)}% headroom)"
+        for i in 0u64..rep.alerts.len() {
+            if rep.alerts[i].spin_mode == "quota_backoff" {
+                rep.alerts[i].recovery_detail = "switch_account -> ${pool_desc}"
+            }
+        }
     }
 }
 
@@ -145,12 +242,22 @@ pub fn run_spin_check_instances(
     }
 
     let elapsed_ms: f64 = round2(timer.elapsed_ns().to_f64() / 1000000.0)
+    let follow_ups = Vec.new<str>()
+    if alerts.len() > 0u64 {
+        follow_ups.push("broute pick --role worker --explain")
+        follow_ups.push("broute quota --compact")
+        follow_ups.push("broute doctor")
+    } else {
+        follow_ups.push("broute quota --compact")
+        follow_ups.push("broute doctor")
+    }
     SpinReport {
         hours: hours,
         files_scanned: files_scanned,
         bytes_scanned: bytes_scanned,
         elapsed_ms: elapsed_ms,
         alerts: alerts,
+        follow_ups: follow_ups,
     }
 }
 
@@ -180,6 +287,15 @@ pub fn format_spin_report(rep: SpinReport) -> str {
             out.push_str(" ")
             out.push_str(a.diagnosis)
             out.push_byte(10u8)
+            if a.spin_mode != "" || a.recovery_detail != "" {
+                out.push_str("  mode=${a.spin_mode}  sig=${a.signature}  next: ${a.recovery_detail}\n")
+            }
+        }
+    }
+    if !rep.follow_ups.is_empty() {
+        out.push_str("Explore deeper:\n")
+        for cmd in rep.follow_ups {
+            out.push_str("  $cmd\n")
         }
     }
     bytes_to_str(out)

@@ -81,6 +81,10 @@ pub enum SpinKind {
     RepeatedToolError,
     ZeroEditBurn,
     TestThrash,
+    EditOscillation,
+    ContextThrash,
+    QuotaBackoff,
+    ReadLoop,
 }
 
 pub fn spin_kind_name(k: SpinKind) -> str {
@@ -88,6 +92,20 @@ pub fn spin_kind_name(k: SpinKind) -> str {
         SpinKind.RepeatedToolError => "REPEATED_TOOL_ERROR",
         SpinKind.ZeroEditBurn => "ZERO_EDIT_BURN",
         SpinKind.TestThrash => "TEST_THRASH",
+        SpinKind.EditOscillation => "EDIT_OSCILLATION",
+        SpinKind.ContextThrash => "CONTEXT_THRASH",
+        SpinKind.QuotaBackoff => "QUOTA_BACKOFF",
+        SpinKind.ReadLoop => "READ_LOOP",
+    }
+}
+
+pub fn spin_mode_name(k: SpinKind) -> str {
+    match k {
+        SpinKind.RepeatedToolError | SpinKind.TestThrash => "failing_tool_loop",
+        SpinKind.EditOscillation => "edit_oscillation",
+        SpinKind.ContextThrash => "context_thrash",
+        SpinKind.QuotaBackoff => "quota_backoff",
+        SpinKind.ZeroEditBurn | SpinKind.ReadLoop => "read_loop",
     }
 }
 
@@ -125,6 +143,8 @@ pub struct BucketModelStat {
     pub rate_limit_hits: u64,
     pub spin_sessions: u64,
     pub spin_count: u64,
+    pub recency_clean_rate: f64 = 0.0,
+    pub confidence_tier: str = "low",
     pub superseded: bool = false,
     pub superseded_by: str = "",
 }
@@ -144,6 +164,8 @@ pub struct LearnReport {
 @derive(std.Eq, std.Json)
 pub struct SpinAlert {
     pub kind: str,
+    pub spin_mode: str = "",
+    pub signature: str = "",
     pub instance_id: str = "",
     pub provider: str,
     pub model: str,
@@ -152,6 +174,8 @@ pub struct SpinAlert {
     pub metric: u64,
     pub tool: str,
     pub action: str = "",
+    pub recommended_action: str = "",
+    pub recovery_detail: str = "",
     pub diagnosis: str,
     pub suggested_fallback: str,
 }
@@ -163,6 +187,8 @@ pub struct SpinReport {
     pub bytes_scanned: u64,
     pub elapsed_ms: f64,
     pub alerts: Vec<SpinAlert>,
+    @std.Json(omit_empty)
+    pub follow_ups: Vec<str> = Vec.new<str>(),
 }
 
 @derive(std.Eq, std.Json)
@@ -233,18 +259,24 @@ pub struct QuotaReport {
     pub total_recent_429: u64 = 0u64,
     pub total_context_limit_hits: u64 = 0u64,
     pub elapsed_ms: f64,
+    pub snapshot_stale: bool = false,
+    pub snapshot_age_min: Option<i64> = .None,
     @std.Json(omit_empty)
     pub entries: Vec<QuotaEntry> = Vec.new<QuotaEntry>(),
     pub accounts: Vec<QuotaAccount> = Vec.new<QuotaAccount>(),
     @std.Json(omit_empty)
     pub filter_reasons: Vec<str> = Vec.new<str>(),
     pub superseded_filtered: Vec<str> = Vec.new<str>(),
+    @std.Json(omit_empty)
+    pub follow_ups: Vec<str> = Vec.new<str>(),
 }
 
 @derive(std.Eq, std.Json)
 pub struct WatchAlert {
     pub timestamp: str,
     pub kind: str,
+    pub spin_mode: str = "",
+    pub signature: str = "",
     pub instance_id: str = "",
     pub provider: str,
     pub model: str,
@@ -253,6 +285,8 @@ pub struct WatchAlert {
     pub metric: u64,
     pub tool: str,
     pub action: str = "",
+    pub recommended_action: str = "",
+    pub recovery_detail: str = "",
     pub diagnosis: str,
     pub suggested_fallback: str,
 }
@@ -376,6 +410,7 @@ pub struct SpinHit {
     pub kind: SpinKind,
     pub metric: u64,
     pub tool: str,
+    pub signature: str = "",
 }
 
 pub struct SessionSummary {

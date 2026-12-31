@@ -11,8 +11,10 @@ pub fn version() -> str {
 priv fn usage_text() -> str {
     let help = r#"Use this instead of guessing models/accounts
   broute pick --task 'review a change' --json
+  broute pick --task 'build parser' --explain
+  broute plan --tasks 'api auth|ui form|sql index' --with-qa
+  broute doctor --json
   broute quota --live
-  broute pick --role perf --json
   broute models list --json
   broute matrix --compact --json
 
@@ -20,34 +22,41 @@ Common      --json  --policy PATH  --instances PATH  --instance ID:PROVIDER:PATH
 Routing     --pin-model ID  --allow-model ID  --exclude-model PATTERN  --no-supersede
 Sources     --claude-dir PATH  --codex-dir PATH  --instance-map PATH  --usage-snapshot PATH
 
-pick        --task TEXT | --role ROLE | --lang LANG
-            [--effort LEVEL] [--files A,B] [--tag TAG] [--session PATH] [--stats PATH]
-            [--verbose|--candidates] [--matrix PATH] [--outcomes PATH] [--no-auto-learn]
-            [--quota-json PATH|--live-quota] [--no-quota-cache]
+pick        --task TEXT | --role ROLE | --lang LANG | --cross-audit-of MODEL
+            [--explain] [--qa-for MODEL] [--effort LEVEL] [--files A,B] [--tag TAG]
+            [--session PATH] [--stats PATH] [--verbose|--candidates] [--matrix PATH]
+            [--outcomes PATH] [--no-auto-learn] [--quota-json PATH|--live-quota]
+            [--no-quota-cache]
             --files counts extensions. Two code languages or access rules imply multi-file work.
-            Text shows two fallbacks. --verbose expands lists. JSON includes language and languages.
-            perf aliases: optimize, optimise, optimization, performance (roles ignore case)
+            --explain prints decision receipts, runner-up deltas and Explore deeper commands.
+            --cross-audit-of/--qa-for picks a different-family cross-model QA reviewer.
+plan        --tasks 'A|B|...' | --task TEXT... | --file PATH | --stdin
+            [--with-qa] [--max-per-pool N] [--role ROLE] [--lang LANG] [--tag TAG]
+            [--compact] [--json] [--quota-json PATH|--live-quota] [--usage-snapshot PATH]
+doctor      [--json] [--policy PATH] [--instance-map PATH] [--usage-snapshot PATH]
+            [--matrix PATH] [--t3-db PATH] [--alerts-dir PATH]
 models      list [--usage-snapshot PATH] | add MODEL | pin MODEL | unpin MODEL
             [--policy PATH] [--json]  Example: broute models add gemini-5-neon
 quota       [--compact] [--live] [--out PATH] [--cache PATH|--no-cache] [--window-hours 5]
             [--weekly-days 7] [--merge-quota A,B] [--remote HOST]... [--include-excluded]
 status      alias for quota
-watch       [--policy PATH] [--live] [--out PATH] [--interval-ms 1000] [--max-cycles N] [--once] [--alerts-dir PATH]
+watch       [--policy PATH] [--live] [--out PATH] [--interval-ms 1000] [--max-cycles N]
+            [--once] [--alerts-dir PATH]
 spin-check  [--policy PATH] [--session PATH] [--hours N]
 learn       [--policy PATH] [--days N] [--limit N] [--out PATH] and sync-telemetry options
 sync-telemetry [--compact] [--policy PATH] [--t3-db PATH|--no-t3] [--outcomes-jsonl PATH|-]
             [--cache PATH] [--matrix PATH]
-            Reads T3 in process with read-only bsqlite, including committed WAL rows. Missing files are skipped.
-torture-check --all   Run the release checks from the checkout (requires sh and sqlite3 for fixtures).
-matrix      [--compact] [--policy PATH] [--matrix PATH] [--outcomes PATH] [--no-auto-learn]
+            Reads T3 in process with read-only bsqlite, including committed WAL rows.
+torture-check --all   Run the release checks from the checkout (requires sh and sqlite3).
+matrix      [--compact] [--all] [--role ROLE] [--lang LANG] [--min-runs N] [--top N]
+            [--policy PATH] [--matrix PATH] [--outcomes PATH] [--no-auto-learn]
 mcp         [--policy PATH] [--matrix PATH] [--stats PATH] [--alerts-dir PATH]
 
-Policy      --policy PATH overrides policy.json, then policy.toml in $XDG_CONFIG_HOME/broute or ~/.config/broute.
+Policy      --policy PATH overrides policy.json, then policy.toml in ~/.config/broute.
             MCP reads the policy on each tool call.
 
-Unknown quota never lowers model quality. Run quota --live to refresh readings older than 30 minutes.
-Use quota --compact for account summaries. JSON keeps all rows.
-Use matrix or sync-telemetry with --compact --json for active models without effort breakdowns.
+Unknown quota never lowers model quality. Run quota --live to refresh readings older than 30m.
+Use quota --compact for burn-rate risk, ETA and pool summaries. JSON keeps all rows.
 "#
     "${help}broute $VERSION\n"
 }
@@ -433,6 +442,12 @@ priv fn cmd_spin_check(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
     }
 
     let rep = run_spin_check_instances(insts, hours, session_path, policy_opt)
+    let has_qb = for a in rep.alerts { if a.spin_mode == "quota_backoff" { break true } } else { false }
+    if has_qb {
+        let q = cached_quota_for_policy(insts, default_quota_cache_path(), policy_opt)
+        let u = load_usage_snapshot("", policy_opt)
+        enrich_spin_report_pools(mut rep, q, u)
+    }
     if as_json {
         let pretty: str = pretty_json(std.json.encode(rep))
         return write_stdout("${pretty}\n")
@@ -445,6 +460,7 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     let timer = std.time.Timer.start()
     let req = RouteRequest {}
     let verbose = false
+    let explain = false
     let auto_learn = true
     let outcomes = ""
     let use_cache = true
@@ -479,6 +495,12 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             usage_path = v
         } else if a == "--json" {
             as_json = true
+        } else if a == "--explain" {
+            explain = true
+        } else if take_opt_val(args, mut i, "--cross-audit-of") is .Some(v) {
+            req.cross_audit_of = v.trim()
+        } else if take_opt_val(args, mut i, "--qa-for") is .Some(v) {
+            req.cross_audit_of = v.trim()
         } else if take_opt_val(args, mut i, "--role") is .Some(v) {
             req.role = v
         } else if take_opt_val(args, mut i, "--lang") is .Some(v) {
@@ -556,6 +578,11 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
 
     if is_broute_off() {
         let res = pick_model(.None, task, Vec.new<str>(), .None, .None)
+        if explain {
+            let exp = build_pick_explain(res, task, req.cross_audit_of)
+            if as_json { return write_stdout("${std.json.encode(exp)}\n") }
+            return write_stdout(format_pick_explain_text(exp))
+        }
         if as_json {
             let json = pick_json(move res, verbose)
             return write_stdout("$json\n")
@@ -563,8 +590,8 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         return write_stdout(format_pick_result(res))
     }
 
-    if task == "" && req.role == "" && req.language == "" {
-        write_stderr("broute pick: specify --task, --role or --lang")
+    if task == "" && req.role == "" && req.language == "" && req.cross_audit_of == "" {
+        write_stderr("broute pick: specify --task, --role, --lang or --cross-audit-of")
         return 2u8
     }
 
@@ -663,6 +690,13 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     if res.quota_cache_age_s.is_none() { res.quota_cache_age_s = cache_age_seconds(cache) }
     res.latency_us = timer.elapsed_ns() / 1000u64
     res.elapsed_ms = res.latency_us.to_f64() / 1000.0
+    if explain {
+        let exp = build_pick_explain(res, task, req.cross_audit_of)
+        if as_json {
+            return write_stdout("${std.json.encode(exp)}\n")
+        }
+        return write_stdout(format_pick_explain_text(exp))
+    }
     if as_json {
         let json = pick_json(move res, verbose)
         return write_stdout("$json\n")
@@ -1064,19 +1098,289 @@ priv fn cmd_mcp(args: Vec<str>, serve: McpConfig -> u8) -> u8 needs { std.sys.En
     serve(cfg)
 }
 
+priv fn cmd_doctor(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let opts = DoctorOptions {}
+    let claude_dir: str = ""
+    let codex_dir: str = ""
+    let instances_file: str = ""
+    let explicit_specs: Vec<str> = Vec.new<str>()
+    let as_json: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            return write_stdout(usage_text())
+        } else if a == "--json" {
+            as_json = true
+        } else if take_opt_val(args, mut i, "--policy") is .Some(v) {
+            opts.policy_path = v
+        } else if take_opt_val(args, mut i, "--instance-map") is .Some(v) {
+            opts.instance_map_path = v
+        } else if take_opt_val(args, mut i, "--usage-snapshot") is .Some(v) {
+            opts.usage_path = v
+        } else if take_opt_val(args, mut i, "--matrix") is .Some(v) {
+            opts.matrix_path = v
+        } else if take_opt_val(args, mut i, "--t3-db") is .Some(v) {
+            opts.t3_db_path = v
+        } else if take_opt_val(args, mut i, "--alerts-dir") is .Some(v) {
+            opts.alerts_dir = v
+        } else if take_opt_val(args, mut i, "--instance") is .Some(v) {
+            explicit_specs.push(v)
+            opts.has_explicit_sources = true
+        } else if take_opt_val(args, mut i, "--instances") is .Some(v) {
+            instances_file = v
+            opts.has_explicit_sources = true
+        } else if take_opt_val(args, mut i, "--claude-dir") is .Some(v) {
+            claude_dir = v
+            opts.has_explicit_sources = true
+        } else if take_opt_val(args, mut i, "--codex-dir") is .Some(v) {
+            codex_dir = v
+            opts.has_explicit_sources = true
+        } else {
+            write_stderr("broute doctor: unknown argument: ${a}")
+            return 2u8
+        }
+        i = i + 1u64
+    }
+
+    if opts.has_explicit_sources {
+        let .Some(v) = resolve_cli_instances("doctor", instances_file, explicit_specs, claude_dir, codex_dir, true) else {
+            return 1u8
+        }
+        opts.instances = v
+    }
+
+    let rep = run_doctor(opts)
+    let code = if rep.status == "error" { 1u8 } else { 0u8 }
+    let wcode = if as_json {
+        write_stdout("${pretty_json(std.json.encode(rep))}\n")
+    } else {
+        write_stdout(format_doctor_report(rep))
+    }
+    if wcode != 0u8 { return wcode }
+    code
+}
+
+priv fn cmd_plan(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let tasks = Vec.new<PlanTaskInput>()
+    let file_path = ""
+    let read_stdin = false
+    let with_qa = false
+    let max_per_pool = 0u64
+    let default_role = ""
+    let default_lang = ""
+    let tag = ""
+    let compact = false
+    let as_json = false
+    let usage_path = ""
+    let quota_path = ""
+    let live_quota = false
+    let use_cache = true
+    let matrix_path = ""
+    let outcomes = ""
+    let auto_learn = true
+    let policy_path = ""
+    let instance_map_path = ""
+    let claude_dir = ""
+    let codex_dir = ""
+    let instances_file = ""
+    let explicit_specs = Vec.new<str>()
+    let has_explicit_sources = false
+    let pin_models = Vec.new<str>()
+    let allow_models = Vec.new<str>()
+    let exclusions = Vec.new<str>()
+    let no_supersede = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            return write_stdout(usage_text())
+        } else if a == "--json" {
+            as_json = true
+        } else if a == "--compact" {
+            compact = true
+        } else if a == "--with-qa" {
+            with_qa = true
+        } else if a == "--stdin" {
+            read_stdin = true
+        } else if a == "--live-quota" {
+            live_quota = true
+        } else if a == "--no-quota-cache" {
+            use_cache = false
+        } else if a == "--no-auto-learn" {
+            auto_learn = false
+        } else if a == "--no-supersede" {
+            no_supersede = true
+        } else if take_opt_val(args, mut i, "--tasks") is .Some(v) {
+            for part in v.split("|") {
+                let t = part.trim()
+                if t != "" { tasks.push(PlanTaskInput { task: t }) }
+            }
+        } else if take_opt_val(args, mut i, "--task") is .Some(v) {
+            let t = v.trim()
+            if t != "" { tasks.push(PlanTaskInput { task: t }) }
+        } else if take_opt_val(args, mut i, "--file") is .Some(v) {
+            file_path = v
+        } else if take_opt_val(args, mut i, "--max-per-pool") is .Some(v) {
+            max_per_pool = try { std.num.parse_u64(v)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    write_stderr("broute plan: invalid --max-per-pool value: ${v}")
+                    return 2u8
+                }
+            }
+        } else if take_opt_val(args, mut i, "--role") is .Some(v) {
+            default_role = v
+        } else if take_opt_val(args, mut i, "--lang") is .Some(v) {
+            default_lang = v
+        } else if take_opt_val(args, mut i, "--tag") is .Some(v) {
+            tag = v.trim()
+        } else if take_opt_val(args, mut i, "--usage-snapshot") is .Some(v) {
+            usage_path = v
+        } else if take_opt_val(args, mut i, "--quota-json") is .Some(v) {
+            quota_path = v
+        } else if take_opt_val(args, mut i, "--matrix") is .Some(v) {
+            matrix_path = v
+        } else if take_opt_val(args, mut i, "--outcomes") is .Some(v) {
+            outcomes = v
+        } else if take_opt_val(args, mut i, "--policy") is .Some(v) {
+            policy_path = v
+        } else if take_opt_val(args, mut i, "--instance-map") is .Some(v) {
+            instance_map_path = v
+        } else if take_opt_val(args, mut i, "--pin-model") is .Some(v) {
+            pin_models.push(v)
+        } else if take_opt_val(args, mut i, "--allow-model") is .Some(v) {
+            allow_models.push(v)
+        } else if take_opt_val(args, mut i, "--exclude-model") is .Some(v) {
+            exclusions.push(v)
+        } else if take_opt_val(args, mut i, "--instance") is .Some(v) {
+            explicit_specs.push(v)
+            has_explicit_sources = true
+        } else if take_opt_val(args, mut i, "--instances") is .Some(v) {
+            instances_file = v
+            has_explicit_sources = true
+        } else if take_opt_val(args, mut i, "--claude-dir") is .Some(v) {
+            claude_dir = v
+            has_explicit_sources = true
+        } else if take_opt_val(args, mut i, "--codex-dir") is .Some(v) {
+            codex_dir = v
+            has_explicit_sources = true
+        } else {
+            write_stderr("broute plan: unknown argument: ${a}")
+            return 2u8
+        }
+        i = i + 1u64
+    }
+
+    if file_path != "" {
+        let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(file_path)?) } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None
+        }
+        let .Some(raw) = raw_opt else {
+            write_stderr("broute plan: cannot read --file ${file_path}")
+            return 1u8
+        }
+        for item in parse_plan_tasks_text(raw) { tasks.push(item.clone()) }
+    }
+    if read_stdin {
+        let raw_opt: Option<str> = try { .Some(std.sys.Stdio.read_all_bytes(16777216u64)?.to_str()?) } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None
+        }
+        if raw_opt is .Some(raw) {
+            for item in parse_plan_tasks_text(raw) { tasks.push(item.clone()) }
+        }
+    }
+    if tasks.is_empty() {
+        write_stderr("broute plan: provide tasks via --tasks, --task, --file or --stdin")
+        return 2u8
+    }
+
+    let policy_opt: Option<PolicyConfig> = match load_opt_policy("plan", policy_path) {
+        .Some(p) => apply_exclusions(apply_cli_policy_overrides(p, pin_models, allow_models, no_supersede), exclusions),
+        .None => return 1u8,
+    }
+    let inst_map_opt: Option<Map<str, str>> = match load_opt_instance_map("plan", instance_map_path) {
+        .Some(m) => m,
+        .None => return 1u8,
+    }
+    let insts: Vec<InstanceConfig> = if has_explicit_sources || quota_path == "" || tag != "" {
+        match resolve_cli_instances("plan", instances_file, explicit_specs, claude_dir, codex_dir, has_explicit_sources) {
+            .Some(v) => annotate_instance_labels(v, inst_map_opt, !has_explicit_sources),
+            .None => return 1u8,
+        }
+    } else { Vec.new<InstanceConfig>() }
+
+    let cache = if use_cache && quota_path == "" { default_quota_cache_path() } else { "" }
+    let quota_opt: Option<QuotaSnapshot> = if quota_path != "" {
+        try { .Some(load_mapped_quota(quota_path, policy_opt)?) } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+                write_stderr("broute plan: failed to load --quota-json from ${quota_path}")
+                return 1u8
+            }
+        }
+    } else if live_quota {
+        let scan_policy = policy_opt.clone() ?? PolicyConfig {}
+        scan_policy.excluded_models.clear()
+        scan_policy.no_supersede = true
+        .Some(quota_snapshot_from_report(scan_quota(insts, 5u64, 7u64, .Some(scan_policy), cache, local_hostname_label(), .None, true)))
+    } else {
+        if policy_opt.is_none() { cached_pick_quota(insts, cache) }
+        else { cached_quota_for_policy(insts, cache, policy_opt) }
+    }
+    if policy_opt.is_none() { share_launcher_quota(mut quota_opt, insts) }
+    else { share_pool_quota(mut quota_opt, insts, policy_opt) }
+
+    let usage = load_usage_snapshot(usage_path, policy_opt)
+    let first_use = auto_learn && matrix_path == "" && !(std.sys.Fs.exists(matrix_file("")) ?? false)
+    let matrix = try { routing_matrix(matrix_path, first_use, outcomes, policy_opt)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+            write_stderr("broute plan: cannot load skill matrix or outcomes")
+            return 1u8
+        }
+    }
+
+    let rep = run_wave_plan(
+        tasks, with_qa, max_per_pool, default_role, default_lang, tag,
+        quota_opt, policy_opt, insts, matrix, usage,
+    )
+    if as_json {
+        return write_stdout("${pretty_json(std.json.encode(rep))}\n")
+    }
+    write_stdout(format_plan_report(rep, compact))
+}
+
 priv fn cmd_matrix(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let auto_learn = true
     let outcomes = ""
     let path = ""
     let policy = ""
-    let compact = false
+    let filter = MatrixFilter {}
     let json = false
     let i = 1u64
     while i < args.len() {
         if args[i] == "--json" { json = true }
         else if args[i] == "--help" { return write_stdout(usage_text()) }
-        else if args[i] == "--compact" { compact = true }
+        else if args[i] == "--compact" { filter.compact = true }
+        else if args[i] == "--all" { filter.show_all = true }
         else if args[i] == "--no-auto-learn" { auto_learn = false }
+        else if take_opt_val(args, mut i, "--role") is .Some(v) { filter.role = v }
+        else if take_opt_val(args, mut i, "--lang") is .Some(v) { filter.lang = v }
+        else if take_opt_val(args, mut i, "--min-runs") is .Some(v) {
+            filter.min_runs = try { std.num.parse_u64(v)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    write_stderr("broute matrix: invalid --min-runs value: ${v}")
+                    return 2u8
+                }
+            }
+        } else if take_opt_val(args, mut i, "--top") is .Some(v) {
+            filter.top = try { std.num.parse_u64(v)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    write_stderr("broute matrix: invalid --top value: ${v}")
+                    return 2u8
+                }
+            }
+        }
         else if take_opt_val(args, mut i, "--outcomes") is .Some(v) { outcomes = v }
         else if take_opt_val(args, mut i, "--matrix") is .Some(v) { path = v }
         else if take_opt_val(args, mut i, "--policy") is .Some(v) { policy = v }
@@ -1086,8 +1390,10 @@ priv fn cmd_matrix(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
     let .Some(cfg) = load_opt_policy("matrix", policy) else { return 1u8 }
     try {
         let matrix = routing_matrix(path, auto_learn, outcomes, cfg)?
-        if compact && json { write_stdout("${std.json.encode(active_scores(matrix, cfg))}\n") }
-        else { write_stdout(scoreboard(matrix, cfg, json)) }
+        let is_default = !filter.show_all && !filter.compact && filter.role == "" && filter.lang == "" && filter.min_runs == 0u64 && filter.top == 0u64
+        if filter.compact && json { write_stdout("${std.json.encode(active_scores_filtered(matrix, cfg, filter))}\n") }
+        else if is_default { write_stdout(scoreboard(matrix, cfg, json)) }
+        else { write_stdout(scoreboard_filtered(matrix, cfg, filter, json)) }
     } catch {
         std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
             write_stderr("broute matrix: cannot load skill matrix or outcomes")
@@ -1108,7 +1414,8 @@ priv fn known_option(arg: str) -> bool {
             "--live-quota" | "--instance-map" | "--stats" | "--task" | "--files" | "--tag" |
             "--quota-json" | "--window-hours" | "--weekly-days" | "--compact" | "--live" | "--no-cache" |
             "--include-excluded" | "--remote" | "--merge-quota" | "--once" | "--alerts-dir" | "--interval-ms" |
-            "--max-cycles" | "--version" => true,
+            "--max-cycles" | "--version" | "--explain" | "--cross-audit-of" | "--qa-for" | "--tasks" |
+            "--file" | "--stdin" | "--with-qa" | "--max-per-pool" | "--all" | "--min-runs" | "--top" => true,
         _ => false,
     }
 }
@@ -1116,6 +1423,8 @@ priv fn known_option(arg: str) -> bool {
 priv fn usage_example(cmd: str) -> str {
     match cmd {
         "pick" => "pick --task code --json",
+        "plan" => "plan --tasks 'task1|task2' --with-qa",
+        "doctor" => "doctor --json",
         "quota" | "status" => "$cmd --compact",
         "models" => "models list --json",
         "sync-telemetry" | "matrix" => "$cmd --compact --json",
@@ -1145,22 +1454,28 @@ priv fn cli_early_exit(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio } {
         if a == "--help" || a == "-h" { return .Some(write_stdout(usage_text())) }
         if !a.starts_with("--") { continue }
         let k = if a.contains("=") { a.split("=")[0].clone() } else { a.clone() }
-        if k != "--instance" && k != "--allow-model" && k != "--pin-model" && k != "--exclude-model"
-            && k != "--remote" && k != "--merge-quota" && !seen.insert(k.clone()) {
+        let repeatable = k == "--instance" || k == "--allow-model" || k == "--pin-model"
+            || k == "--exclude-model" || k == "--remote" || k == "--merge-quota"
+            || (cmd == "plan" && k == "--task")
+        if !repeatable && !seen.insert(k.clone()) {
             write_stderr("broute $cmd: repeated option $k")
             return .Some(2u8)
         }
-        if cmd == "pick" && a == "--task" && i + 1 < args.len() && !args[i+1].is_empty() && !known_option(args[i+1]) {
-            skip = i + 1
-            continue
+        if (cmd == "pick" && a == "--task") || (cmd == "plan" && (a == "--task" || a == "--tasks")) {
+            if i + 1 < args.len() && !args[i+1].is_empty() && !known_option(args[i+1]) {
+                skip = i + 1
+                continue
+            }
         }
         if cmd == "pick" && (a == "--files=" || (a == "--files" && i + 1 < args.len() && args[i+1].is_empty())) {
             continue
         }
-        if a == "${k}=" || (a == k && k != "--json" && k != "--verbose" && k != "--candidates" && k != "--compact"
-            && k != "--live" && k != "--live-quota" && k != "--no-quota-cache" && k != "--no-auto-learn"
-            && k != "--no-cache" && k != "--no-t3" && k != "--no-supersede" && k != "--include-excluded"
-            && k != "--once" && !(cmd == "torture-check" && k == "--all") && (i + 1 >= args.len() || args[i+1].starts_with("--") || args[i+1].is_empty())) {
+        let is_bool = k == "--json" || k == "--verbose" || k == "--candidates" || k == "--compact"
+            || k == "--live" || k == "--live-quota" || k == "--no-quota-cache" || k == "--no-auto-learn"
+            || k == "--no-cache" || k == "--no-t3" || k == "--no-supersede" || k == "--include-excluded"
+            || k == "--once" || k == "--explain" || k == "--with-qa" || k == "--stdin"
+            || ((cmd == "torture-check" || cmd == "matrix") && k == "--all")
+        if a == "${k}=" || (a == k && !is_bool && (i + 1 >= args.len() || args[i+1].starts_with("--") || args[i+1].is_empty())) {
             write_stderr("broute $cmd: unknown flag or missing value for $k")
             return .Some(2u8)
         }
@@ -1204,6 +1519,8 @@ pub fn dispatch_cli(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, 
         }
         return release_checks()
     }
+    if cmd == "doctor" { return cmd_doctor(args) }
+    if cmd == "plan" { return cmd_plan(args) }
     if cmd == "models" { return cmd_models(args) }
     if cmd == "matrix" { return cmd_matrix(args) }
     if cmd == "learn" || cmd == "sync-telemetry" {
@@ -1258,7 +1575,7 @@ priv fn telemetry_cmd(args: Vec<str>) -> str {
     let first = args[0]
     if first == "-h" || first == "--help" || first == "help" { return "help" }
     if first == "-V" || first == "--version" || first == "version" { return "version" }
-    for known in ["pick", "quota", "status", "watch", "spin-check", "learn", "sync-telemetry", "matrix", "mcp", "models", "torture-check"] {
+    for known in ["pick", "plan", "doctor", "quota", "status", "watch", "spin-check", "learn", "sync-telemetry", "matrix", "mcp", "models", "torture-check"] {
         if first == known { return known.clone() }
     }
     ""

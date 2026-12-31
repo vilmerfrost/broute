@@ -1,0 +1,445 @@
+namespace broute
+
+// Comprehensive unit & adversarial tests for SOTA features:
+// 1. broute doctor (zero-config, healthy T3 WAL, stale snapshot, corrupt inputs)
+// 2. broute pick --explain decision receipts & --cross-audit-of / --qa-for
+// 3. broute plan --with-qa multi-pool balancing & all input modes
+// 4. broute quota burn-rate ETA, risk (green/amber/red), staleness & warnings
+// 5. broute spin-check 5 spin modes, sanitized signatures & recovery actions
+// 6. broute matrix filtering (--all/--role/--lang/--min-runs/--top) & recency tiers
+// 7. broute mcp new tools (broute_plan, broute_doctor, broute_pick explain/cross_audit_of)
+
+test "sota_doctor_zero_config_and_healthy_t3_wal_and_stale_snapshot" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("broute-doctor")?
+        defer tmp.close()?
+        let home = tmp.path()
+        let prev_home = std.sys.Env.var("HOME") ?? ""
+        let prev_cfg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+        let prev_cache = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+        defer {
+            // Tests isolate state via DoctorOptions / TempDir; restore if needed.
+            let _ = prev_home
+            let _ = prev_cfg
+            let _ = prev_cache
+        }
+
+        // 1. Zero-config clean directory: must warn cleanly (never crash or error).
+        let zero = run_doctor(DoctorOptions {
+            t3_db_path: "${home}/missing.sqlite",
+            usage_path: "${home}/missing-usage.json",
+            matrix_path: "${home}/missing-matrix.json",
+            alerts_dir: "${home}/missing-alerts",
+            has_explicit_sources: true,
+        })
+        assert zero.status == "warn"
+        assert zero.checks.len() == 7u64
+        assert zero.follow_ups.contains("broute quota --live")
+        let zero_txt = format_doctor_report(zero)
+        assert zero_txt.contains("[WARN]") && zero_txt.contains("Explore deeper:")
+        assert !zero_txt.contains(home)
+
+        // 2. Healthy T3 WAL DB + fresh snapshot + fresh matrix + valid policy.
+        let db_path = "${home}/statev2.sqlite"
+        let seed = std.sys.command("sqlite3")
+        seed.args = ["-init", "/dev/null", db_path.clone(), r#"
+PRAGMA journal_mode=WAL;
+CREATE TABLE orchestration_v2_projection_runs(thread_id,status,requested_at,completed_at,payload_json);
+INSERT INTO orchestration_v2_projection_runs VALUES ('t1','completed','2026-12-28T10:00:00Z','2026-12-28T10:01:00Z','{"model":"gpt-6.3-astra"}');
+"#]
+        let _ = std.sys.Process.run(seed)?
+        let db_before = std.sys.Fs.read(db_path)?
+
+        let pol_path = "${home}/policy.json"
+        write_fixture(pol_path, r#"{"rules":[{"bucket":"tight_fix","qualified_models":["gpt-6.3-astra"]}]}"#)?
+
+        let now_s = format_ns_rfc3339(std.time.wall_ns())
+        let usage_path = "${home}/usage.json"
+        write_fixture(usage_path, "{\"schema\":1,\"collected_at\":\"$now_s\",\"accounts\":[{\"id\":\"codex\",\"provider\":\"codex\",\"status\":\"ok\",\"windows\":[{\"kind\":\"session\",\"used_percent\":15}]}]}")?
+
+        let matrix_path = "${home}/matrix.json"
+        write_private_atomic(matrix_path, std.json.encode(SkillMatrix { outcomes: 10u64, t3_runs: 1u64 }))?
+
+        let healthy = run_doctor(DoctorOptions {
+            policy_path: pol_path.clone(),
+            t3_db_path: db_path.clone(),
+            usage_path: usage_path.clone(),
+            matrix_path: matrix_path.clone(),
+            alerts_dir: "${home}/alerts",
+            instances: [InstanceConfig { id: "codex", provider: "codex", dir: "${home}/logs" }],
+            has_explicit_sources: true,
+        })
+        assert std.sys.Fs.read(db_path)? == db_before
+        let found_t3_ok = false
+        let found_usage_ok = false
+        let found_matrix_ok = false
+        for c in healthy.checks {
+            if c.name == "t3_db" { assert c.status == "ok" && c.summary.contains("1 run rows"); found_t3_ok = true }
+            if c.name == "usage_snapshot" { assert c.status == "ok"; found_usage_ok = true }
+            if c.name == "skill_matrix" { assert c.status == "ok" && c.summary.contains("10 outcomes"); found_matrix_ok = true }
+        }
+        assert found_t3_ok && found_usage_ok && found_matrix_ok
+
+        // 3. Stale snapshot (> 30 min old) must flag warn + broute quota --live.
+        let old_s = format_ns_rfc3339(std.time.wall_ns() - 3600000000000i64)
+        write_fixture(usage_path, "{\"schema\":1,\"collected_at\":\"$old_s\",\"accounts\":[{\"id\":\"codex\",\"provider\":\"codex\",\"status\":\"ok\",\"windows\":[{\"kind\":\"session\",\"used_percent\":15}]}]}")?
+        let stale_rep = run_doctor(DoctorOptions {
+            policy_path: pol_path.clone(),
+            t3_db_path: db_path.clone(),
+            usage_path: usage_path.clone(),
+            matrix_path: matrix_path.clone(),
+            instances: [InstanceConfig { id: "codex", provider: "codex", dir: "${home}/logs" }],
+            has_explicit_sources: true,
+        })
+        let flagged_stale = for c in stale_rep.checks {
+            if c.name == "usage_snapshot" { break c.status == "warn" && c.summary.contains("stale") && c.fix_cmd == "broute quota --live" }
+        } else { false }
+        assert flagged_stale
+
+        // 4. Corrupt explicit policy produces error status.
+        let bad_pol = "${home}/bad.json"
+        write_fixture(bad_pol, "{broken")?
+        let err_rep = run_doctor(DoctorOptions { policy_path: bad_pol })
+        assert err_rep.status == "error"
+    }
+}
+
+test "sota_pick_explain_decision_receipt_and_cross_audit_family_exclusion" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        let fleet: Vec<InstanceConfig> = [
+            InstanceConfig { id: "claude-1", provider: "claude", dir: "/c1" },
+            InstanceConfig { id: "codex-1", provider: "codex", dir: "/x1" },
+            InstanceConfig { id: "ag-1", provider: "antigravity", dir: "/a1" },
+        ]
+        let snap = QuotaSnapshot { entries: [
+            QuotaEntry { instance_id: "claude-1", provider: "claude", model: "claude-opus-5-6", quota_source: "snapshot", headroom_pct: 82.0, burn_tokens_per_min: 1200.0 },
+            QuotaEntry { instance_id: "codex-1", provider: "codex", model: "gpt-6.3-astra", quota_source: "snapshot", headroom_pct: 64.0, burn_tokens_per_min: 800.0 },
+            QuotaEntry { instance_id: "ag-1", provider: "antigravity", model: "gemini-4-neon", quota_source: "snapshot", headroom_pct: 91.0, burn_tokens_per_min: 100.0 },
+        ] }
+
+        // 1. Cross-audit of Claude Opus on security_review must NEVER pick any Claude model!
+        let qa_cl = route_fleet(
+            .None, "Security review of auth", [], .Some(snap.clone()), .None, clone_instances(fleet), "",
+            SkillMatrix {}, RouteRequest { role: "security_review", cross_audit_of: "claude-opus-5-6" },
+        )
+        assert qa_cl.model != ""
+        assert !same_model_family_group(qa_cl.model, "claude-opus-5-6")
+        assert !same_model_family_group(qa_cl.model, "claude-sonnet-5-6")
+        assert qa_cl.guardrails.contains("cross_audit_of:claude-opus-5-6")
+
+        // 2. Cross-audit of Codex Astra must NEVER pick any GPT/Codex model!
+        let qa_gpt = route_fleet(
+            .None, "Review Python API fix", [], .Some(snap.clone()), .None, clone_instances(fleet), "",
+            SkillMatrix {}, RouteRequest { cross_audit_of: "gpt-6.3-astra" },
+        )
+        assert qa_gpt.role == "reviewer"
+        assert qa_gpt.model != ""
+        assert !same_model_family_group(qa_gpt.model, "gpt-6.3-astra")
+        assert !same_model_family_group(qa_gpt.model, "gpt-6.2-sol")
+
+        // 3. Decision receipt (--explain) includes reasons, runner_up_deltas & follow_ups.
+        let exp = build_pick_explain(qa_cl, "Security review of auth", "claude-opus-5-6")
+        assert exp.model == qa_cl.model
+        assert exp.confidence_badge == "low"
+        assert !exp.reasons.is_empty() && !exp.why.is_empty()
+        assert !exp.runner_up_deltas.is_empty()
+        assert !exp.follow_ups.is_empty()
+        let saw_family_exclusion = for d in exp.runner_up_deltas {
+            if d.why_not.contains("same model family") { break true }
+        } else { false }
+        assert saw_family_exclusion
+        let txt = format_pick_explain_text(exp)
+        assert txt.contains("DECISION:") && txt.contains("WHY:") && txt.contains("RUNNER-UPS:") && txt.contains("Explore deeper:")
+
+        // 4. CLI round-trip for --explain --json and --qa-for.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--qa-for", "claude-opus-5-6", "--task", "audit parser", "--explain", "--json"]) == 0u8
+        let decoded = std.json.decode<PickExplainPayload>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert decoded.model != "" && !same_model_family_group(decoded.model, "claude-opus-5-6")
+        assert !decoded.reasons.is_empty() && !decoded.follow_ups.is_empty()
+    }
+}
+
+test "sota_plan_wave_multi_pool_balancing_and_cross_model_qa" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        let fleet: Vec<InstanceConfig> = [
+            InstanceConfig { id: "codex-low", provider: "codex", dir: "/x" },
+            InstanceConfig { id: "claude-hi", provider: "claude", dir: "/c" },
+            InstanceConfig { id: "ag-hi", provider: "antigravity", dir: "/a" },
+        ]
+        let snap = QuotaSnapshot { entries: [
+            QuotaEntry { instance_id: "codex-low", provider: "codex", model: "gpt-6.3-astra", quota_source: "snapshot", headroom_pct: 18.0, burn_tokens_per_min: 12000.0 },
+            QuotaEntry { instance_id: "claude-hi", provider: "claude", model: "claude-opus-5-6", quota_source: "snapshot", headroom_pct: 88.0, burn_tokens_per_min: 1000.0 },
+            QuotaEntry { instance_id: "ag-hi", provider: "antigravity", model: "gemini-4-neon", quota_source: "snapshot", headroom_pct: 92.0, burn_tokens_per_min: 500.0 },
+        ] }
+        let tasks: Vec<PlanTaskInput> = [
+            PlanTaskInput { task: "fix auth handler in python" },
+            PlanTaskInput { task: "fix billing retry in python" },
+            PlanTaskInput { task: "fix sql query in python" },
+            PlanTaskInput { task: "fix cache key in python" },
+            PlanTaskInput { task: "fix parser edge case in python" },
+        ]
+        let rep = run_wave_plan(
+            tasks, true, 0u64, "", "", "", .Some(snap.clone()), .None, clone_instances(fleet), SkillMatrix {}, UsageSnapshot {},
+        )
+        assert rep.total_tasks == 5u64
+        assert rep.assignments.len() == 5u64
+        assert rep.pools.len() >= 2u64
+        assert !rep.follow_ups.is_empty()
+
+        // Verify cross-model QA invariant: NEVER same model family as builder!
+        let low_builders = 0u64
+        for a in rep.assignments {
+            assert a.builder.model != ""
+            let .Some(qa) = a.qa else { assert false; return }
+            assert qa.model != ""
+            assert !same_model_family_group(a.builder.model, qa.model)
+            if a.builder.shared_pool == "codex-low" { low_builders = low_builders + 1u64 }
+        }
+        // Low-headroom pool (18%) must NOT be dogpiled with all 5 builders!
+        assert low_builders <= 2u64
+
+        // Verify --max-per-pool 1 spreads builders cleanly across pools.
+        let capped_tasks: Vec<PlanTaskInput> = [
+            PlanTaskInput { task: "fix a.py" },
+            PlanTaskInput { task: "fix b.py" },
+            PlanTaskInput { task: "fix c.py" },
+        ]
+        let capped = run_wave_plan(
+            capped_tasks, false, 1u64, "", "", "", .Some(snap), .None, clone_instances(fleet), SkillMatrix {}, UsageSnapshot {},
+        )
+        let used_pools = Set.new<str>()
+        for a in capped.assignments { used_pools.insert(a.builder.shared_pool.clone()) }
+        assert used_pools.len() == 3u64
+
+        // Verify table & compact formatting + parse_plan_tasks_text JSON & line modes.
+        let tbl = format_plan_report(rep, false)
+        assert tbl.contains("CROSS-QA") && tbl.contains("POOL LOAD:") && tbl.contains("Explore deeper:")
+        assert format_plan_report(rep, true).contains("| QA:")
+        assert parse_plan_tasks_text("[\"one\",\"two\"]").len() == 2u64
+        assert parse_plan_tasks_text("# comment\nfirst task\n\nsecond task\n").len() == 2u64
+
+        // Verify CLI --tasks and repeatable --task and --stdin.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["plan", "--tasks", "fix a.py|build b.blood", "--with-qa", "--json"]) == 0u8
+        let cli_plan = std.json.decode<PlanReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert cli_plan.total_tasks == 2u64 && cli_plan.with_qa
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["plan", "--task", "task one", "--task", "task two", "--compact"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("2 task(s)")
+    }
+}
+
+test "sota_quota_burn_rate_eta_risk_and_staleness_dashboard" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1700003600000000000i64 })
+        let now_ns = std.time.wall_ns()
+        let stale_ns = now_ns - 2400000000000i64 // 40 min old (> 30 min)
+        let rep = QuotaReport {
+            version: VERSION,
+            window_hours: 5u64,
+            weekly_days: 7u64,
+            generated_at: format_ns_rfc3339(now_ns),
+            files_scanned: 3u64,
+            bytes_scanned: 1024u64,
+            elapsed_ms: 1.0,
+            entries: [
+                // Red risk: 12% headroom with high burn -> ETA ~20m (< 30m)
+                QuotaEntry {
+                    instance_id: "hot-pool", provider: "claude", model: "claude-opus-5-6",
+                    quota_source: "snapshot", headroom_pct: 12.0, reading_ns: now_ns,
+                    account_tokens_5h: 8800000u64, burn_tokens_per_min: 60000.0,
+                },
+                // Green risk + stale reading (40 min old)
+                QuotaEntry {
+                    instance_id: "stale-pool", provider: "codex", model: "gpt-6.3-astra",
+                    quota_source: "snapshot", headroom_pct: 80.0, reading_ns: stale_ns,
+                    account_tokens_5h: 2000000u64, burn_tokens_per_min: 5000.0,
+                },
+                // Unknown pool
+                QuotaEntry {
+                    instance_id: "unk-pool", provider: "muse", model: "muse-ember-1.1",
+                    quota_source: "estimate", headroom_pct: 100.0,
+                },
+            ],
+        }
+        let encoded = quota_json(rep.clone())
+        let decoded = std.json.decode<QuotaReport>(encoded)?
+        assert decoded.snapshot_stale
+        assert (decoded.snapshot_age_min ?? 0i64) == 40i64
+        assert decoded.follow_ups.contains("broute quota --live")
+        assert decoded.accounts.len() == 3u64
+
+        let hot = decoded.accounts[0u64]
+        assert hot.risk == "red"
+        assert hot.eta_minutes is .Some(e) && e > 15.0 && e < 25.0
+
+        let stale = decoded.accounts[1u64]
+        assert stale.risk == "green" && stale.snapshot_stale && (stale.snapshot_age_min ?? 0i64) == 40i64
+        assert stale.eta_minutes is .Some(e2) && e2 > 1000.0
+
+        let unk = decoded.accounts[2u64]
+        assert unk.status == "unknown" && unk.eta_minutes.is_none()
+
+        let dash = compact_quota(rep)
+        assert dash.contains("risk[green=") && dash.contains("eta=") && dash.contains("WARN:") && dash.contains("broute quota --live")
+        assert dash.contains("Explore deeper:")
+    }
+}
+
+test "sota_spin_check_five_modes_and_concrete_recovery_actions" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        // 1. edit_oscillation: editing the same file 4x with tool error
+        let osc = std.bytes.Bytes.with_capacity(2048u64)
+        osc.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Fix parser bug\"}}\n")
+        for i in 1u64..5u64 {
+            osc.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"eo_${i}\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":400,\"output_tokens\":100},\"content\":[{\"type\":\"tool_use\",\"id\":\"e_${i}\",\"name\":\"Edit\",\"input\":{\"file_path\":\"src/parser.py\"}},{\"type\":\"tool_use\",\"id\":\"b_${i}\",\"name\":\"Bash\",\"input\":{\"command\":\"pytest -k case_${i}\"}}]}}\n")
+            osc.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"b_${i}\",\"is_error\":true,\"content\":\"AssertionError\"}]}}\n")
+        }
+        write_fixture("/spin_sota/edit_osc.jsonl", bytes_to_str(osc))?
+        let r_osc = run_spin_check_instances([], 0u64, "/spin_sota/edit_osc.jsonl", .None)
+        let has_osc = for a in r_osc.alerts {
+            if a.spin_mode == "edit_oscillation" { break a.recommended_action == "escalate_model" && a.signature.starts_with("edit_osc:") }
+        } else { false }
+        assert has_osc
+
+        // 2. context_thrash: 3x compact_boundary
+        let ctx = std.bytes.Bytes.with_capacity(1024u64)
+        ctx.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Refactor engine\"}}\n")
+        ctx.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"c1\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":100},\"content\":[]}}\n")
+        for _i in 0u64..3u64 {
+            ctx.push_str("{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"content\":\"compacted\"}\n")
+        }
+        write_fixture("/spin_sota/ctx.jsonl", bytes_to_str(ctx))?
+        let r_ctx = run_spin_check_instances([], 0u64, "/spin_sota/ctx.jsonl", .None)
+        let has_ctx = for a in r_ctx.alerts {
+            if a.spin_mode == "context_thrash" { break a.recommended_action == "compact_context" && a.signature == "context:3x_limit" }
+        } else { false }
+        assert has_ctx
+
+        // 3. quota_backoff: 3x 429 rate_limit errors + pool enrichment
+        let qb = std.bytes.Bytes.with_capacity(1024u64)
+        qb.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Run suite\"}}\n")
+        for i in 1u64..4u64 {
+            qb.push_str("{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit_error 429\",\"message\":{\"id\":\"q_${i}\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":200,\"output_tokens\":20},\"content\":[]}}\n")
+        }
+        write_fixture("/spin_sota/qb.jsonl", bytes_to_str(qb))?
+        let r_qb = run_spin_check_instances([], 0u64, "/spin_sota/qb.jsonl", .None)
+        let snap = QuotaSnapshot { entries: [
+            QuotaEntry { instance_id: "claude-2", provider: "claude", model: "claude-opus-5-6", quota_source: "snapshot", headroom_pct: 84.0 },
+        ] }
+        enrich_spin_report_pools(mut r_qb, .Some(snap), UsageSnapshot {})
+        let has_qb = for a in r_qb.alerts {
+            if a.spin_mode == "quota_backoff" { break a.recommended_action == "switch_account" && a.recovery_detail.contains("claude-2") }
+        } else { false }
+        assert has_qb
+
+        // 4. read_loop: rereading same file 4x with 0 edits on impl task (no false alarm on review!)
+        let rl = std.bytes.Bytes.with_capacity(2048u64)
+        rl.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Implement retry logic in worker.py\"}}\n")
+        for i in 1u64..5u64 {
+            rl.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"rl_${i}\",\"model\":\"gpt-6.3-astra\",\"usage\":{\"input_tokens\":500,\"output_tokens\":100},\"content\":[{\"type\":\"tool_use\",\"id\":\"rd_${i}\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/worker.py\"}}]}}\n")
+            rl.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"rd_${i}\",\"is_error\":false,\"content\":\"code\"}]}}\n")
+        }
+        write_fixture("/spin_sota/read_loop.jsonl", bytes_to_str(rl))?
+        let r_rl = run_spin_check_instances([], 0u64, "/spin_sota/read_loop.jsonl", .None)
+        let has_rl = for a in r_rl.alerts {
+            if a.spin_mode == "read_loop" { break a.recommended_action == "escalate_model" && a.signature.starts_with("read_loop:") }
+        } else { false }
+        assert has_rl
+
+        // Read-only review rereading same file 5x must NOT fire read_loop!
+        let rev = bytes_to_str(rl).replace("Implement retry logic in worker.py", "Review and audit worker.py read-only")
+        write_fixture("/spin_sota/review_reads.jsonl", rev)?
+        let r_rev = run_spin_check_instances([], 0u64, "/spin_sota/review_reads.jsonl", .None)
+        assert r_rev.alerts.is_empty()
+
+        // 5. failing_tool_loop >= 8x escalates to pause_for_human
+        let loop8 = std.bytes.Bytes.with_capacity(4096u64)
+        loop8.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Fix build\"}}\n")
+        for i in 1u64..9u64 {
+            loop8.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"l8_${i}\",\"model\":\"gpt-6.3-astra\",\"usage\":{\"input_tokens\":300,\"output_tokens\":50},\"content\":[{\"type\":\"tool_use\",\"id\":\"t8_${i}\",\"name\":\"Bash\",\"input\":{\"command\":\"cargo build\"}}]}}\n")
+            loop8.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t8_${i}\",\"is_error\":true,\"content\":\"compile fail\"}]}}\n")
+        }
+        write_fixture("/spin_sota/loop8.jsonl", bytes_to_str(loop8))?
+        let r_8 = run_spin_check_instances([], 0u64, "/spin_sota/loop8.jsonl", .None)
+        assert r_8.alerts[0u64].spin_mode == "failing_tool_loop"
+        assert r_8.alerts[0u64].recommended_action == "pause_for_human"
+        assert format_spin_report(r_8).contains("Explore deeper:")
+    }
+}
+
+test "sota_matrix_signal_clean_filters_and_confidence_tiers" {
+    let m = SkillMatrix {}
+    m.rows.push(SkillRow { role: "worker", language: "python", model: "auto", runs: 500u64, completed: 490u64 })
+    m.rows.push(SkillRow { role: "worker", language: "python", model: "default", runs: 400u64, completed: 390u64 })
+    m.rows.push(SkillRow { role: "worker", language: "python", model: "unknown", runs: 300u64, completed: 290u64 })
+    m.rows.push(SkillRow { role: "worker", language: "python", model: "", runs: 200u64, completed: 190u64 })
+    m.rows.push(SkillRow { role: "worker", language: "python", model: "claude-opus-5-5", runs: 15000u64, completed: 14900u64, run_mass: 10.0, run_success: 9.0 })
+    m.rows.push(SkillRow { role: "worker", language: "python", model: "gpt-6.3-astra", runs: 30u64, completed: 29u64, run_mass: 28.0, run_success: 27.0 })
+    m.rows.push(SkillRow { role: "worker", language: "python", model: "claude-opus-5-6", runs: 8u64, completed: 7u64, run_mass: 8.0, run_success: 7.0 })
+    m.rows.push(SkillRow { role: "reviewer", language: "blood", model: "gemini-4-neon", runs: 2u64, completed: 2u64, run_mass: 2.0, run_success: 2.0 })
+
+    // Default matrix hides auto, default, unknown, empty, and superseded claude-opus-5-5!
+    let clean = score_lines_filtered(m, .None, MatrixFilter {})
+    assert clean.len() == 3u64
+    for r in clean {
+        assert !is_synthetic_model(r.model) && r.model != "claude-opus-5-5"
+        if r.model == "gpt-6.3-astra" { assert r.confidence_tier == "high" && r.recency_weight == 28.0 }
+        if r.model == "claude-opus-5-6" { assert r.confidence_tier == "medium" }
+        if r.model == "gemini-4-neon" { assert r.confidence_tier == "low" }
+    }
+
+    // --all shows every row
+    let all = score_lines_filtered(m, .None, MatrixFilter { show_all: true })
+    assert all.len() == 8u64
+
+    // --role, --lang, --min-runs, --top filters
+    let filtered = score_lines_filtered(m, .None, MatrixFilter { role: "worker", lang: "py", min_runs: 10u64, top: 1u64 })
+    assert filtered.len() == 1u64 && filtered[0u64].model == "gpt-6.3-astra"
+
+    let tbl = scoreboard_filtered(m, .None, MatrixFilter {}, false)
+    assert tbl.contains("TIER") && tbl.contains("RECENCY") && tbl.contains("pass --all")
+}
+
+test "sota_mcp_exposes_plan_doctor_and_explain_cross_audit" {
+    provide { std.tasks.PoolTasks, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Env.Test.set("HOME", "/mcp_sota")
+        let cfg = McpConfig {
+            stats_path: "", alerts_dir: "", policy_path: "",
+            instances: [
+                InstanceConfig { id: "claude-1", provider: "claude", dir: "/c1" },
+                InstanceConfig { id: "codex-1", provider: "codex", dir: "/x1" },
+            ],
+        }
+        // 1. tools/list stays compact and exposes all 5 tools.
+        let list_raw = handle_mcp_request(cfg, .None, .None, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#) ?? ""
+        assert list_raw.len() < 3200u64
+        for tool in ["broute_pick", "broute_plan", "broute_doctor", "broute_spin_check", "broute_quota"] {
+            assert list_raw.contains(tool)
+        }
+
+        // 2. broute_pick with explain + cross_audit_of
+        let pick_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"broute_pick","arguments":{"task":"Audit security","cross_audit_of":"claude-opus-5-6","explain":true}}}"#
+        let pick_txt = extract_mcp_tool_text(handle_mcp_request(cfg, .None, .None, pick_req) ?? "")?
+        let pick_res = std.json.decode<McpPickPayload>(pick_txt)?
+        assert !same_model_family_group(pick_res.model, "claude-opus-5-6")
+        assert !pick_res.reasons.is_empty() && !pick_res.runner_up_deltas.is_empty() && !pick_res.follow_ups.is_empty()
+
+        // 3. broute_plan with with_qa
+        let plan_req = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["build auth","fix parser"],"with_qa":true}}}"#
+        let plan_txt = extract_mcp_tool_text(handle_mcp_request(cfg, .None, .None, plan_req) ?? "")?
+        let plan_res = std.json.decode<PlanReport>(plan_txt)?
+        assert plan_res.total_tasks == 2u64 && plan_res.with_qa && !plan_res.follow_ups.is_empty()
+        for a in plan_res.assignments {
+            assert a.qa is .Some(q) && !same_model_family_group(a.builder.model, q.model)
+        }
+
+        // 4. broute_doctor
+        let doc_req = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"broute_doctor","arguments":{}}}"#
+        let doc_txt = extract_mcp_tool_text(handle_mcp_request(cfg, .None, .None, doc_req) ?? "")?
+        let doc_res = std.json.decode<DoctorReport>(doc_txt)?
+        assert doc_res.checks.len() == 7u64 && !doc_res.follow_ups.is_empty()
+    }
+}

@@ -40,13 +40,16 @@ pub struct SessionState {
     pub prompt_impl: bool,
     pub prompt_multi: bool,
     pub compacted: bool,
+    pub compaction_count: u64 = 0u64,
     pub rate_limit_hits: u64,
     pub last_tool_errored: bool,
+    pub had_any_tool_error: bool = false,
     pub pending_tools: Map<u64, PendingTool>,
     pub fifo_pending_tools: Vec<PendingTool>,
     pub fifo_head: u64,
     // Spin signature 1: REPEATED_TOOL_ERROR (>= 3 consecutive failures of same tool/cmd with no intervening file edit)
     pub last_err_tool_sig: u64,
+    pub last_err_sig_hash: u64 = 0u64,
     pub consec_tool_errors: u64,
     pub max_consec_tool_errors: u64,
     pub repeat_err_tool_label: str,
@@ -64,6 +67,13 @@ pub struct SessionState {
     pub max_consec_test_thrash: u64,
     pub test_thrash_label: str,
     pub test_thrash_fired: bool,
+    // Spin modes 4 & 5: edit_oscillation & read_loop
+    pub file_edit_counts: Map<u64, u64> = Map.new<u64, u64>(),
+    pub max_same_file_edits: u64 = 0u64,
+    pub edit_osc_hash: u64 = 0u64,
+    pub file_read_counts: Map<u64, u64> = Map.new<u64, u64>(),
+    pub max_same_file_reads: u64 = 0u64,
+    pub read_loop_hash: u64 = 0u64,
     pub spin_count: u64,
     pub spins: Vec<SpinHit>,
     pub bytes_scanned: u64,
@@ -149,9 +159,31 @@ priv fn is_blood_path(p: [u8]) -> bool {
     bytes_ends_with_ci(p, ".blood") || bytes_contains_ci(p, "package.blood")
 }
 
+priv fn record_compaction(mut st: SessionState) {
+    st.compacted = true
+    st.compaction_count = st.compaction_count + 1u64
+}
+
+priv fn record_file_read(mut st: SessionState, path_raw: [u8]) {
+    if path_raw.len() == 0u64 || st.edited_files.len() > 0u64 { return }
+    let h: u64 = fnv1a_bytes(path_raw)
+    let count: u64 = (st.file_read_counts.lookup(h) ?? 0u64) + 1u64
+    st.file_read_counts.insert(h, count)
+    if count > st.max_same_file_reads {
+        st.max_same_file_reads = count
+        st.read_loop_hash = h
+    }
+}
+
 priv fn record_file_edit(mut st: SessionState, path_raw: [u8]) {
     if path_raw.len() == 0u64 { return }
     let h: u64 = fnv1a_bytes(path_raw)
+    let edit_cnt: u64 = (st.file_edit_counts.lookup(h) ?? 0u64) + 1u64
+    st.file_edit_counts.insert(h, edit_cnt)
+    if edit_cnt > st.max_same_file_edits {
+        st.max_same_file_edits = edit_cnt
+        st.edit_osc_hash = h
+    }
     let inserted: bool = st.edited_files.insert(move h)
     if inserted {
         if is_blood_path(path_raw) {
@@ -378,6 +410,7 @@ priv fn apply_tool_outcome_resolved(
 
     if !is_test { st.consec_test_thrash = 0u64 }
     if is_error {
+        st.had_any_tool_error = true
         // Signature 1: REPEATED_TOOL_ERROR
         let eff_sig = if tool_sig != 0u64 { tool_sig } else { fnv1a_bytes(tool_label) ^ fnv1a_error_sig(err_body) }
         if eff_sig == st.last_err_tool_sig {
@@ -389,6 +422,7 @@ priv fn apply_tool_outcome_resolved(
         if st.consec_tool_errors > st.max_consec_tool_errors {
             st.max_consec_tool_errors = st.consec_tool_errors
             st.repeat_err_tool_label = tool_label.clone()
+            st.last_err_sig_hash = eff_sig
         }
         if st.consec_tool_errors == REPEATED_ERROR_THRESHOLD || st.consec_tool_errors == 5u64 {
             st.streak_event = st.streak_event + 1u64
@@ -671,6 +705,12 @@ priv fn parse_claude_tool_use(mut st: SessionState, item: std.json.Cursor) fails
                 } else if inp.opt_str_raw("notebook_path")? is .Some(p) {
                     file_raw = p
                 }
+            } else if is_read {
+                if inp.opt_str_raw("file_path")? is .Some(p) {
+                    record_file_read(mut st, p)
+                } else if inp.opt_str_raw("path")? is .Some(p) {
+                    record_file_read(mut st, p)
+                }
             } else if is_bash {
                 if inp.opt_str_raw("command")? is .Some(c) {
                     cmd_raw = c
@@ -843,7 +883,7 @@ priv fn parse_codex_payload(mut st: SessionState, top_type: [u8], payload: std.j
             .None => "",
         }
         if bytes_eq(ptype, "context_compacted") || bytes_eq(ptype, "compacted") {
-            st.compacted = true
+            record_compaction(mut st)
         } else if bytes_eq(ptype, "task_started") {
             if st.turns == 0u64 { st.turns = 1u64 }
         } else if bytes_eq(ptype, "token_count") {
@@ -890,7 +930,7 @@ priv fn parse_codex_payload(mut st: SessionState, top_type: [u8], payload: std.j
                 || bytes_contains_ci(err_msg, "context window")
                 || bytes_contains_ci(err_msg, "compacted")
             {
-                st.compacted = true
+                record_compaction(mut st)
             }
         }
         return
@@ -953,6 +993,9 @@ priv fn parse_codex_payload(mut st: SessionState, top_type: [u8], payload: std.j
             }
             if bytes_contains(name_raw, "read") || bytes_contains(name_raw, "search") || bytes_contains(name_raw, "grep") {
                 st.read_ops = st.read_ops + 1u64
+                if bytes_contains(name_raw, "read") && input_raw.len() > 0u64 {
+                    record_file_read(mut st, input_raw)
+                }
             }
             if bytes_contains(name_raw, "delegate_task") || bytes_contains(name_raw, "t3_thread_") {
                 st.coord_ops = st.coord_ops + 1u64
@@ -1158,7 +1201,7 @@ priv fn parse_antigravity_line(mut st: SessionState, top_type: [u8], cur: std.js
         return
     }
     if bytes_eq(top_type, "CHECKPOINT") {
-        st.compacted = true
+        record_compaction(mut st)
         if cur.opt_field("input_tokens")? is .Some(v) {
             if v.kind()? is .Number { st.input_tokens = st.input_tokens + v.as_u64()? }
         }
@@ -1187,7 +1230,7 @@ priv fn parse_antigravity_line(mut st: SessionState, top_type: [u8], cur: std.js
             st.rate_limit_hits = st.rate_limit_hits + 1u64
         }
         if bytes_contains_ci(err_raw, "context_length") || bytes_contains_ci(err_raw, "context window") {
-            st.compacted = true
+            record_compaction(mut st)
         }
     }
 }
@@ -1245,13 +1288,13 @@ priv fn parse_muse_record_line(mut st: SessionState, ptype: [u8], cur: std.json.
                     }
                 }
             } else if bytes_eq(ekind, "compacted") || bytes_eq(ekind, "context_compacted") {
-                st.compacted = true
+                record_compaction(mut st)
             } else if bytes_eq(ekind, "error") || bytes_eq(ekind, "failed") || bytes_eq(ekind, "rate_limit") {
                 if bytes_contains_ci(line, "429") || bytes_contains_ci(line, "rate_limit") || bytes_contains_ci(line, "rate limit") {
                     st.rate_limit_hits = st.rate_limit_hits + 1u64
                 }
                 if bytes_contains_ci(line, "context_length") || bytes_contains_ci(line, "context window") {
-                    st.compacted = true
+                    record_compaction(mut st)
                 }
             }
         }
@@ -1425,7 +1468,7 @@ priv fn parse_generic_provider_line(mut st: SessionState, top_type: [u8], cur: s
             st.rate_limit_hits = st.rate_limit_hits + 1u64
         }
         if bytes_contains_ci(line, "context_length") || bytes_contains_ci(line, "context window") {
-            st.compacted = true
+            record_compaction(mut st)
         }
     }
 }
@@ -1512,7 +1555,7 @@ pub fn process_jsonl_line(mut st: SessionState, line: [u8]) {
             if bytes_contains_ci(err_field, "context_length")
                 || bytes_contains_ci(err_field, "prompt is too long")
             {
-                st.compacted = true
+                record_compaction(mut st)
             }
         }
 
@@ -1530,14 +1573,14 @@ pub fn process_jsonl_line(mut st: SessionState, line: [u8]) {
                 .None => "",
             }
             if bytes_eq(subtype, "compact_boundary") || bytes_eq(subtype, "microcompact_boundary") {
-                st.compacted = true
+                record_compaction(mut st)
             } else if bytes_eq(subtype, "api_error") {
                 if bytes_contains_ci(line, "429") || bytes_contains_ci(line, "rate_limit") || bytes_contains_ci(line, "overloaded") {
                     st.rate_limit_hits = st.rate_limit_hits + 1u64
                 }
             }
         } else if bytes_eq(top_type, "compacted") {
-            st.compacted = true
+            record_compaction(mut st)
         } else if bytes_eq(top_type, "session_start")
             || bytes_eq(top_type, "message")
             || bytes_eq(top_type, "turn")
@@ -1643,10 +1686,13 @@ priv fn finalize_session(move st: SessionState) -> SessionSummary {
 
     // Collect crisp SpinHit records for spin-check.
     if st.repeat_err_fired && (!st.test_thrash_fired || st.max_consec_tool_errors > st.max_consec_test_thrash) {
+        let lbl = if st.repeat_err_tool_label.len() > 0u64 { st.repeat_err_tool_label.clone() } else { "tool" }
+        let sig = "tool:${lbl}#${hex_tag(st.last_err_sig_hash)}"
         st.spins.push(SpinHit {
             kind: SpinKind.RepeatedToolError,
             metric: st.max_consec_tool_errors,
-            tool: if st.repeat_err_tool_label.len() > 0u64 { st.repeat_err_tool_label.clone() } else { "tool" },
+            tool: lbl,
+            signature: sig,
         })
     }
     if st.zero_edit_fired {
@@ -1654,13 +1700,63 @@ priv fn finalize_session(move st: SessionState) -> SessionSummary {
             kind: SpinKind.ZeroEditBurn,
             metric: burn_tokens,
             tool: "no-edits",
+            signature: "burn:${burn_tokens}_tok_0_edits",
         })
     }
     if st.test_thrash_fired {
+        let lbl = if st.test_thrash_label.len() > 0u64 { st.test_thrash_label.clone() } else { "test" }
+        let sig = "test:${lbl}#${hex_tag(st.last_test_err_sig)}"
         st.spins.push(SpinHit {
             kind: SpinKind.TestThrash,
             metric: st.max_consec_test_thrash,
-            tool: if st.test_thrash_label.len() > 0u64 { st.test_thrash_label.clone() } else { "test" },
+            tool: lbl,
+            signature: sig,
+        })
+    }
+    // Spin mode: edit_oscillation (repeated edits to the same file without clean progress).
+    if st.max_same_file_edits >= 4u64 && (st.had_any_tool_error || st.max_same_file_edits >= 6u64) {
+        st.spin_count = st.spin_count + 1u64
+        st.spins.push(SpinHit {
+            kind: SpinKind.EditOscillation,
+            metric: st.max_same_file_edits,
+            tool: "Edit",
+            signature: "edit_osc:${hex_tag(st.edit_osc_hash)}:${st.max_same_file_edits}x",
+        })
+    }
+    // Spin mode: context_thrash (repeated context compactions / context limits).
+    if st.compaction_count >= 3u64 {
+        st.spin_count = st.spin_count + 1u64
+        st.spins.push(SpinHit {
+            kind: SpinKind.ContextThrash,
+            metric: st.compaction_count,
+            tool: "context",
+            signature: "context:${st.compaction_count}x_limit",
+        })
+    }
+    // Spin mode: quota_backoff (repeated 429 / rate-limit retries).
+    if st.rate_limit_hits >= 3u64 {
+        st.spin_count = st.spin_count + 1u64
+        st.spins.push(SpinHit {
+            kind: SpinKind.QuotaBackoff,
+            metric: st.rate_limit_hits,
+            tool: "rate_limit",
+            signature: "quota:${st.rate_limit_hits}x_429",
+        })
+    }
+    // Spin mode: read_loop (rereading the same file repeatedly without edits on an impl task).
+    let is_impl_for_read: bool = st.coord_ops == 0u64
+        && !st.prompt_review
+        && ((bucket is TaskBucket.MultiFileImpl)
+            || (bucket is TaskBucket.TightFix)
+            || (bucket is TaskBucket.BloodPkg)
+            || st.prompt_impl)
+    if !st.zero_edit_fired && is_impl_for_read && st.edited_files.len() == 0u64 && st.max_same_file_reads >= 4u64 {
+        st.spin_count = st.spin_count + 1u64
+        st.spins.push(SpinHit {
+            kind: SpinKind.ReadLoop,
+            metric: st.max_same_file_reads,
+            tool: "Read",
+            signature: "read_loop:${hex_tag(st.read_loop_hash)}:${st.max_same_file_reads}x",
         })
     }
 
@@ -2044,6 +2140,14 @@ priv struct AggRow {
     pub rate_limit_hits: u64,
     pub spin_sessions: u64,
     pub spin_count: u64,
+    pub weighted_sessions: f64 = 0.0,
+    pub weighted_clean: f64 = 0.0,
+}
+
+pub fn confidence_tier_name(runs: u64) -> str {
+    if runs >= 25u64 { return "high" }
+    if runs >= 5u64 { return "medium" }
+    "low"
 }
 
 pub fn run_learn_instances(
@@ -2054,6 +2158,7 @@ pub fn run_learn_instances(
 ) -> LearnReport needs { std.sys.Fs, std.sys.Clock } {
     let timer = std.time.Timer.start()
     let now_ns: i64 = std.time.wall_ns()
+    let half_life: f64 = quality_policy(policy_opt).half_life_days
     let cutoff_ns: i64 = if days > 0u64 {
         let span: i64 = days.to_i64() * 86400i64 * 1000000000i64
         if now_ns > span { now_ns - span } else { 0i64 }
@@ -2103,6 +2208,8 @@ pub fn run_learn_instances(
                 observed_models.push(s.model.clone())
                 let bname = bucket_name(s.bucket)
                 let key = "${bname}\t${s.model}"
+                let w: f64 = if fe.mtime_ns > 0i64 { evidence_weight(now_ns, fe.mtime_ns, half_life) } else { 1.0 }
+                let wc: f64 = if s.clean_completion { w } else { 0.0 }
                 let row: AggRow = match agg.remove(key) {
                     .Some(prev) => AggRow {
                         bucket: prev.bucket,
@@ -2117,6 +2224,8 @@ pub fn run_learn_instances(
                         rate_limit_hits: prev.rate_limit_hits + s.rate_limit_hits,
                         spin_sessions: prev.spin_sessions + if s.spin_count > 0u64 { 1u64 } else { 0u64 },
                         spin_count: prev.spin_count + s.spin_count,
+                        weighted_sessions: prev.weighted_sessions + w,
+                        weighted_clean: prev.weighted_clean + wc,
                     },
                     .None => AggRow {
                         bucket: bname,
@@ -2131,6 +2240,8 @@ pub fn run_learn_instances(
                         rate_limit_hits: s.rate_limit_hits,
                         spin_sessions: if s.spin_count > 0u64 { 1u64 } else { 0u64 },
                         spin_count: s.spin_count,
+                        weighted_sessions: w,
+                        weighted_clean: wc,
                     },
                 }
                 agg.insert(move key, move row)
@@ -2143,6 +2254,7 @@ pub fn run_learn_instances(
     let stats: Vec<BucketModelStat> = Vec.new<BucketModelStat>()
     agg.for_each(|_k: str, r: AggRow| {
         let denom: f64 = if r.sessions > 0u64 { r.sessions.to_f64() } else { 1.0 }
+        let w_denom: f64 = if r.weighted_sessions > 0.0 { r.weighted_sessions } else { 1.0 }
         let avg_in: u64 = if r.sessions > 0u64 { r.total_input_tokens / r.sessions } else { 0u64 }
         let avg_out: u64 = if r.sessions > 0u64 { r.total_output_tokens / r.sessions } else { 0u64 }
         let (is_sup, sup_by): (bool, str) = match superseded_by_of(sup_idx, r.model) {
@@ -2165,6 +2277,8 @@ pub fn run_learn_instances(
             rate_limit_hits: r.rate_limit_hits,
             spin_sessions: r.spin_sessions,
             spin_count: r.spin_count,
+            recency_clean_rate: round3(r.weighted_clean / w_denom),
+            confidence_tier: confidence_tier_name(r.sessions),
             superseded: is_sup,
             superseded_by: sup_by,
         })

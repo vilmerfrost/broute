@@ -43,7 +43,7 @@ check_sql "json_extract(readfile('out'),'$.language')='general' AND json_extract
 check_sql "json_extract(readfile('out'),'$.bucket')='multi_file_impl'"
 expect_usage pick pick --task --json
 expect_usage pick pick --task "--bogus title" --files "" --files ""
-for name in models quota sync-telemetry matrix watch spin-check learn mcp; do
+for name in models quota sync-telemetry matrix watch spin-check learn mcp doctor plan; do
     expect_usage "$name" "$name" --bogus
 done
 printf 'CLI routing and diagnostics passed\n'
@@ -137,4 +137,33 @@ for order in estimate,snapshot snapshot,estimate; do
     "$bin" quota --merge-quota "$order" --json >merged
     check_sql "json_extract(readfile('merged'),'$.accounts[0].quota_source')='snapshot' AND json_extract(readfile('merged'),'$.accounts[0].headroom_pct')=40"
 done
+
+# SOTA release checks: doctor, pick --explain & --cross-audit-of, plan --with-qa,
+# quota burn-rate risk/staleness, spin-check modes, matrix filters, and MCP tools.
+"$bin" doctor --json >doc
+check_sql "json_array_length(readfile('doc'),'$.checks')=7 AND json_array_length(readfile('doc'),'$.follow_ups')>=2"
+# With only Claude enabled in settings.json, cross-audit of Claude must refuse Claude.
+"$bin" pick --task "Audit auth rules" --cross-audit-of claude-opus-5-6 --explain --json >exp_refuse
+check_sql "json_extract(readfile('exp_refuse'),'$.model')='' AND json_array_length(readfile('exp_refuse'),'$.runner_up_deltas')>=1"
+# With both Claude and Codex enabled, cross-audit picks Codex and plan --with-qa pairs across families.
+cat >.t3/userdata/settings.json <<'JSON'
+{"providerInstances":{"writer-fenced":{"driver":"claudeAgent","config":{"homePath":"~/.claude"}},"codex-fenced":{"driver":"codex","config":{"homePath":"~/.codex"}}}}
+JSON
+rm -f .codex/sessions/log.jsonl cache/broute/quota-cache.json cache/broute/quota-cache.json.pick
+"$bin" pick --task "Audit auth rules" --cross-audit-of claude-opus-5-6 --explain --json >exp
+check_sql "json_extract(readfile('exp'),'$.model')!='' AND instr(json_extract(readfile('exp'),'$.model'),'claude')=0 AND json_array_length(readfile('exp'),'$.reasons')>=2 AND json_array_length(readfile('exp'),'$.runner_up_deltas')>=1 AND json_array_length(readfile('exp'),'$.follow_ups')>=3"
+"$bin" plan --tasks "auth api|sql query|ui form" --with-qa --json >plan
+check_sql "json_extract(readfile('plan'),'$.total_tasks')=3 AND json_extract(readfile('plan'),'$.with_qa')=1 AND json_extract(readfile('plan'),'$.assignments[0].qa.model')!=''"
+"$bin" matrix --all --json >mat_all
+"$bin" matrix --role worker --top 1 --json >mat_top
+check_sql "json_array_length(readfile('mat_all'))>=1 AND json_array_length(readfile('mat_top'))<=1"
+printf '%s\n' '{"jsonrpc":"2.0","id":10,"method":"tools/list"}' | "$bin" mcp >mcp_list
+check_sql "instr(readfile('mcp_list'),'broute_plan')>0 AND instr(readfile('mcp_list'),'broute_doctor')>0"
+printf '%s\n' '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"broute_doctor","arguments":{}}}' | "$bin" mcp >mcp_doc_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('mcp_doc_raw'),'$.result.content[0].text');" >mcp_doc
+check_sql "json_array_length(readfile('mcp_doc'),'$.checks')=7"
+printf '%s\n' '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"broute_plan","arguments":{"tasks":["fix parser","add tests"],"with_qa":true}}}' | "$bin" mcp >mcp_plan_raw
+sqlite3 -init /dev/null :memory: "SELECT json_extract(readfile('mcp_plan_raw'),'$.result.content[0].text');" >mcp_plan
+check_sql "json_extract(readfile('mcp_plan'),'$.total_tasks')=2 AND json_extract(readfile('mcp_plan'),'$.assignments[0].qa.model')!=''"
+printf 'SOTA doctor, explain, cross-audit, plan, matrix and MCP checks passed\n'
 printf 'PASS %s release checks\n' "$checks"

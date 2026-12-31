@@ -1,0 +1,456 @@
+namespace broute
+
+// Multi-agent wave & cross-model QA fleet planner (`broute plan`).
+// Balances parallel tasks across all healthy provider pools using empirical quality,
+// live headroom, and burn-rate risk so a multi-agent wave never dogpiles one pool.
+
+@derive(std.Eq, std.Json)
+pub struct PlanTaskInput {
+    pub task: str,
+    pub role: str = "",
+    pub lang: str = "",
+    pub files: Vec<str> = Vec.new<str>(),
+}
+
+@derive(std.Eq, std.Json)
+pub struct PlanRoleAssignment {
+    pub model: str,
+    pub instance_id: str = "",
+    pub provider_instance_id: str = "",
+    pub provider: str = "",
+    pub shared_pool: str = "",
+    pub effort: str = "",
+    pub quality_score: f64 = 0.0,
+    pub confidence: str = "prior",
+    pub confidence_badge: str = "low",
+    pub headroom_pct: Option<f64> = .None,
+    pub risk: str = "green",
+}
+
+@derive(std.Eq, std.Json)
+pub struct PlanAssignment {
+    pub index: u64,
+    pub task: str,
+    pub bucket: str,
+    pub role: str,
+    pub language: str,
+    pub builder: PlanRoleAssignment,
+    pub qa: Option<PlanRoleAssignment> = .None,
+    @std.Json(omit_empty)
+    pub note: str = "",
+}
+
+@derive(std.Eq, std.Json)
+pub struct PlanPoolSummary {
+    pub shared_pool: str,
+    pub provider: str,
+    pub headroom_pct: Option<f64> = .None,
+    pub burn_tokens_per_min: f64 = 0.0,
+    pub risk: str = "green",
+    pub eta_minutes: Option<f64> = .None,
+    pub assigned_builders: u64 = 0u64,
+    pub assigned_qa: u64 = 0u64,
+    pub projected_headroom_pct: Option<f64> = .None,
+}
+
+@derive(std.Eq, std.Json)
+pub struct PlanReport {
+    pub version: str,
+    pub with_qa: bool,
+    pub max_per_pool: u64,
+    pub total_tasks: u64,
+    pub elapsed_ms: f64,
+    pub assignments: Vec<PlanAssignment>,
+    pub pools: Vec<PlanPoolSummary>,
+    @std.Json(omit_empty)
+    pub follow_ups: Vec<str> = Vec.new<str>(),
+}
+
+pub fn parse_plan_tasks_text(raw: str) -> Vec<PlanTaskInput> {
+    let trimmed = raw.trim()
+    if trimmed == "" { return Vec.new<PlanTaskInput>() }
+    if trimmed.starts_with("[") {
+        let rich: Option<Vec<PlanTaskInput>> = try { .Some(std.json.decode<Vec<PlanTaskInput>>(trimmed)?) } catch {
+            std.json.Bad { .. } => .None
+        }
+        if rich is .Some(items) && !items.is_empty() { return items }
+        let plain: Option<Vec<str>> = try { .Some(std.json.decode<Vec<str>>(trimmed)?) } catch {
+            std.json.Bad { .. } => .None
+        }
+        if plain is .Some(items) {
+            let out = Vec.new<PlanTaskInput>()
+            for t in items {
+                let s = t.trim()
+                if s != "" { out.push(PlanTaskInput { task: s }) }
+            }
+            return out
+        }
+    }
+    let out = Vec.new<PlanTaskInput>()
+    for line in raw.lines() {
+        let s = line.trim()
+        if s == "" || s.starts_with("#") { continue }
+        out.push(PlanTaskInput { task: s })
+    }
+    out
+}
+
+priv fn effective_pool_key(c: PickCandidate) -> str {
+    if c.shared_pool != "" { return c.shared_pool.clone() }
+    if c.instance_id != "" { return c.instance_id.clone() }
+    if c.provider != "" { return c.provider.clone() }
+    "model:${base_model_name(c.model)}"
+}
+
+priv fn candidate_burn(quota: Option<QuotaSnapshot>, c: PickCandidate) -> (f64, u64) {
+    let .Some(snap) = quota else { return (0.0, 0u64) }
+    for e in snap.entries {
+        if c.instance_id != "" && e.instance_id == c.instance_id {
+            return (e.burn_tokens_per_min, e.account_tokens_5h)
+        }
+        if c.instance_id == "" && base_model_name(e.model) == base_model_name(c.model) {
+            return (e.burn_tokens_per_min, e.account_tokens_5h)
+        }
+    }
+    (0.0, 0u64)
+}
+
+priv fn candidate_provider_id(instances: Vec<InstanceConfig>, quota: Option<QuotaSnapshot>, inst_id: str) -> str {
+    for inst in instances {
+        if inst.id == inst_id && inst.provider_instance_id != "" {
+            return inst.provider_instance_id.clone()
+        }
+    }
+    if quota is .Some(snap) {
+        for e in snap.entries {
+            if e.instance_id == inst_id && e.provider_instance_id != "" {
+                return e.provider_instance_id.clone()
+            }
+        }
+    }
+    inst_id.clone()
+}
+
+priv fn wave_candidate_score(
+    c: PickCandidate,
+    load: u64,
+    burn: f64,
+    risk: str,
+) -> f64 {
+    let base: f64 = c.score
+    // Progressive load penalty spreads parallel waves across healthy sibling & peer pools.
+    let load_pen: f64 = load.to_f64() * 0.08
+    let pressure_pen: f64 = 0.0
+    if c.quota_headroom_pct is .Some(h) {
+        let step: f64 = if risk == "red" || risk == "amber" { 15.0 } else { 12.0 }
+        let proj: f64 = std.num.max(0.0, h - load.to_f64() * step)
+        if proj < 15.0 { pressure_pen = 0.20 }
+        else if proj < 30.0 { pressure_pen = 0.10 }
+        else if proj < 50.0 { pressure_pen = 0.03 }
+    }
+    let burn_pen = if burn >= 40000.0 { 0.06 } else if burn >= 15000.0 { 0.02 } else { 0.0 }
+    base - load_pen - pressure_pen - burn_pen
+}
+
+priv fn pick_wave_slot(
+    candidates: Vec<PickCandidate>,
+    pool_loads: Map<str, u64>,
+    quota: Option<QuotaSnapshot>,
+    max_per_pool: u64,
+    exclude_family_of: str,
+) -> (Option<PickCandidate>, str) {
+    let eligible = Vec.new<PickCandidate>()
+    for c in candidates {
+        if c.blocked || c.cooldown_active { continue }
+        if exclude_family_of != "" && same_model_family_group(c.model, exclude_family_of) { continue }
+        eligible.push(c.clone())
+    }
+    if eligible.is_empty() { return (.None, "no eligible candidate available") }
+
+    let under_cap = Vec.new<PickCandidate>()
+    if max_per_pool > 0u64 {
+        for c in eligible {
+            let load = pool_loads.lookup(effective_pool_key(c)) ?? 0u64
+            if load < max_per_pool { under_cap.push(c.clone()) }
+        }
+    }
+    let note = ""
+    let pool_set = if max_per_pool > 0u64 && !under_cap.is_empty() {
+        under_cap
+    } else {
+        if max_per_pool > 0u64 { note = "all pools reached --max-per-pool; overflowed to best available" }
+        eligible
+    }
+
+    let best_idx = 0u64
+    let best_val = -1000.0
+    let best_load = 999999u64
+    let i = 0u64
+    while i < pool_set.len() {
+        let c = pool_set[i]
+        let pk = effective_pool_key(c)
+        let load = pool_loads.lookup(pk) ?? 0u64
+        let (burn, tok5) = candidate_burn(quota, c)
+        let cap5 = model_soft_caps(c.model).0
+        let eta = compute_pool_eta_minutes(c.quota_headroom_pct, burn, tok5, cap5, c.cooldown_active)
+        let risk = compute_pool_risk(c.status, c.quota_headroom_pct, eta, c.resets_in_min, c.recent_429, burn)
+        let val = wave_candidate_score(c, load, burn, risk)
+        if i == 0u64 || val > best_val + 0.0001 || (val >= best_val - 0.0001 && load < best_load) {
+            best_idx = i
+            best_val = val
+            best_load = load
+        }
+        i = i + 1u64
+    }
+    (.Some(pool_set[best_idx].clone()), note)
+}
+
+priv fn record_pool_use(
+    mut pools: Vec<PlanPoolSummary>,
+    mut pool_idx: Map<str, u64>,
+    mut pool_loads: Map<str, u64>,
+    c: PickCandidate,
+    quota: Option<QuotaSnapshot>,
+    is_qa: bool,
+) -> str {
+    let pk = effective_pool_key(c)
+    let next_load = (pool_loads.lookup(pk) ?? 0u64) + 1u64
+    pool_loads.insert(pk.clone(), next_load)
+    let (burn, tok5) = candidate_burn(quota, c)
+    let cap5 = model_soft_caps(c.model).0
+    let eta = compute_pool_eta_minutes(c.quota_headroom_pct, burn, tok5, cap5, c.cooldown_active)
+    let risk = compute_pool_risk(c.status, c.quota_headroom_pct, eta, c.resets_in_min, c.recent_429, burn)
+    let idx = pool_idx.lookup(pk) ?? pools.len()
+    if idx == pools.len() {
+        pool_idx.insert(pk.clone(), idx)
+        pools.push(PlanPoolSummary {
+            shared_pool: pk.clone(),
+            provider: c.provider.clone(),
+            headroom_pct: c.quota_headroom_pct,
+            burn_tokens_per_min: burn,
+            risk: risk.clone(),
+            eta_minutes: eta,
+        })
+    }
+    if is_qa {
+        pools[idx].assigned_qa = pools[idx].assigned_qa + 1u64
+    } else {
+        pools[idx].assigned_builders = pools[idx].assigned_builders + 1u64
+    }
+    let total_load = pools[idx].assigned_builders + pools[idx].assigned_qa
+    if pools[idx].headroom_pct is .Some(h) {
+        let step = if risk == "red" || risk == "amber" { 15.0 } else { 12.0 }
+        pools[idx].projected_headroom_pct = .Some(round1(std.num.max(0.0, h - total_load.to_f64() * step)))
+    }
+    risk
+}
+
+pub fn run_wave_plan(
+    tasks: Vec<PlanTaskInput>,
+    with_qa: bool,
+    max_per_pool: u64,
+    default_role: str,
+    default_lang: str,
+    required_tag: str,
+    quota: Option<QuotaSnapshot>,
+    policy: Option<PolicyConfig>,
+    instances: Vec<InstanceConfig>,
+    matrix: SkillMatrix,
+    usage: UsageSnapshot,
+) -> PlanReport needs { std.sys.Env, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let pool_loads = Map.new<str, u64>()
+    let pool_idx = Map.new<str, u64>()
+    let pools = Vec.new<PlanPoolSummary>()
+    let assignments = Vec.new<PlanAssignment>()
+
+    for i in 0u64..tasks.len() {
+        let t = tasks[i]
+        let req = RouteRequest {
+            usage: usage.clone(),
+            role: if t.role != "" { t.role.clone() } else { default_role.clone() },
+            language: if t.lang != "" { t.lang.clone() } else { default_lang.clone() },
+        }
+        let picked = route_fleet(
+            .None,
+            t.task,
+            t.files,
+            quota,
+            policy,
+            clone_instances(instances),
+            required_tag,
+            matrix,
+            req,
+        )
+        let (chosen_opt, note) = pick_wave_slot(picked.candidates, pool_loads, quota, max_per_pool, "")
+        let builder = match chosen_opt {
+            .Some(c) => {
+                let risk = record_pool_use(mut pools, mut pool_idx, mut pool_loads, c, quota, false)
+                PlanRoleAssignment {
+                    model: c.model.clone(),
+                    instance_id: c.instance_id.clone(),
+                    provider_instance_id: candidate_provider_id(instances, quota, c.instance_id),
+                    provider: c.provider.clone(),
+                    shared_pool: effective_pool_key(c),
+                    effort: picked.recommended_effort.clone(),
+                    quality_score: c.score,
+                    confidence: picked.confidence.clone(),
+                    confidence_badge: confidence_badge(picked.confidence, c.sessions),
+                    headroom_pct: c.quota_headroom_pct,
+                    risk: risk,
+                }
+            },
+            .None => PlanRoleAssignment {
+                model: "",
+                effort: picked.recommended_effort.clone(),
+                risk: "red",
+            },
+        }
+
+        let qa_assign: Option<PlanRoleAssignment> = if with_qa && builder.model != "" {
+            let is_sec = bytes_contains_ci(t.task, "security")
+                || bytes_contains_ci(t.task, "auth")
+                || bytes_contains_ci(t.task, "access control")
+                || bytes_contains_ci(t.task, "permission")
+            let qa_req = RouteRequest {
+                usage: usage.clone(),
+                role: if is_sec { "security_review" } else { "reviewer" },
+                language: picked.language.clone(),
+                cross_audit_of: builder.model.clone(),
+            }
+            let qa_pick = route_fleet(
+                .None,
+                t.task,
+                t.files,
+                quota,
+                policy,
+                clone_instances(instances),
+                required_tag,
+                matrix,
+                qa_req,
+            )
+            let (qa_opt, _qa_note) = pick_wave_slot(qa_pick.candidates, pool_loads, quota, max_per_pool, builder.model)
+            match qa_opt {
+                .Some(qc) => {
+                    let qrisk = record_pool_use(mut pools, mut pool_idx, mut pool_loads, qc, quota, true)
+                    .Some(PlanRoleAssignment {
+                        model: qc.model.clone(),
+                        instance_id: qc.instance_id.clone(),
+                        provider_instance_id: candidate_provider_id(instances, quota, qc.instance_id),
+                        provider: qc.provider.clone(),
+                        shared_pool: effective_pool_key(qc),
+                        effort: qa_pick.recommended_effort.clone(),
+                        quality_score: qc.score,
+                        confidence: qa_pick.confidence.clone(),
+                        confidence_badge: confidence_badge(qa_pick.confidence, qc.sessions),
+                        headroom_pct: qc.quota_headroom_pct,
+                        risk: qrisk,
+                    })
+                },
+                .None => .None,
+            }
+        } else { .None }
+
+        assignments.push(PlanAssignment {
+            index: i + 1u64,
+            task: t.task.clone(),
+            bucket: picked.bucket.clone(),
+            role: picked.role.clone(),
+            language: picked.language.clone(),
+            builder: builder,
+            qa: qa_assign,
+            note: note,
+        })
+    }
+
+    pools.sort_by(|a: PlanPoolSummary, b: PlanPoolSummary| -> std.Ordering {
+        std.bytes.cmp(a.shared_pool, b.shared_pool)
+    })
+    let follow_ups: Vec<str> = [
+        "broute quota --compact",
+        "broute doctor",
+        "broute spin-check --hours 2",
+    ]
+    let elapsed_ms = round2(timer.elapsed_ns().to_f64() / 1000000.0)
+    PlanReport {
+        version: VERSION,
+        with_qa: with_qa,
+        max_per_pool: max_per_pool,
+        total_tasks: assignments.len(),
+        elapsed_ms: elapsed_ms,
+        assignments: assignments,
+        pools: pools,
+        follow_ups: follow_ups,
+    }
+}
+
+priv fn truncate_label(s: str, max_len: u64) -> str {
+    if s.len() <= max_len || max_len < 4u64 { return s.clone() }
+    let cut = s.floor_char_boundary(max_len - 3u64)
+    "${s[0u64..cut]}..."
+}
+
+pub fn format_plan_report(rep: PlanReport, compact: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    let qa_tag = if rep.with_qa { " + cross-model QA" } else { "" }
+    let cap_tag = if rep.max_per_pool > 0u64 { "  max/pool=${rep.max_per_pool}" } else { "" }
+    out.push_str("broute plan — ${rep.total_tasks} task(s)${qa_tag}${cap_tag} across ${rep.pools.len()} pool(s) (${fmt_fixed2(rep.elapsed_ms)} ms)\n\n")
+    if compact {
+        for a in rep.assignments {
+            let b = a.builder
+            let b_slot = if b.shared_pool != "" { "${b.model}@${b.shared_pool}" } else { b.model.clone() }
+            let line = "#${a.index} ${truncate_label(a.task, 36u64)} -> ${b_slot} (${b.effort})"
+            if a.qa is .Some(q) {
+                let q_slot = if q.shared_pool != "" { "${q.model}@${q.shared_pool}" } else { q.model.clone() }
+                line.push("  | QA: ${q_slot} (${q.effort})")
+            }
+            out.push_str("${line}\n")
+        }
+    } else {
+        out.push_str(pad_right("#", 4u64))
+        out.push_str(pad_right("TASK", 32u64))
+        out.push_str(pad_right("BUILDER", 34u64))
+        out.push_str(pad_right("EFFORT", 8u64))
+        if rep.with_qa {
+            out.push_str(pad_right("CROSS-QA", 34u64))
+        }
+        out.push_str("POOL_RISK\n")
+        for a in rep.assignments {
+            let b = a.builder
+            let b_slot = if b.model == "" { "(unavailable)" }
+                else if b.shared_pool != "" { "${b.model} (${b.shared_pool})" }
+                else { b.model.clone() }
+            out.push_str(pad_right("${a.index}", 4u64))
+            out.push_str(pad_right(truncate_label(a.task, 30u64), 32u64))
+            out.push_str(pad_right(truncate_label(b_slot, 32u64), 34u64))
+            out.push_str(pad_right(b.effort, 8u64))
+            if rep.with_qa {
+                let q_slot = if a.qa is .Some(q) {
+                    if q.shared_pool != "" { "${q.model} (${q.shared_pool})" } else { q.model.clone() }
+                } else { "(none)" }
+                out.push_str(pad_right(truncate_label(q_slot, 32u64), 34u64))
+            }
+            let h = if b.headroom_pct is .Some(v) { "${fmt_fixed1(v)}%" } else { "unknown" }
+            out.push_str("${b.risk} (${h})\n")
+            if a.note != "" {
+                out.push_str("    note: ${a.note}\n")
+            }
+        }
+        if !rep.pools.is_empty() {
+            out.push_str("\nPOOL LOAD:\n")
+            for p in rep.pools {
+                let h = if p.headroom_pct is .Some(v) { "${fmt_fixed1(v)}%" } else { "unknown" }
+                let proj = if p.projected_headroom_pct is .Some(v) { " -> ~${fmt_fixed1(v)}%" } else { "" }
+                let eta = fmt_eta_short(p.eta_minutes)
+                out.push_str("  ${pad_right(p.shared_pool, 20u64)} builders=${p.assigned_builders}  qa=${p.assigned_qa}  headroom=${h}${proj}  eta=${eta}  risk=${p.risk}\n")
+            }
+        }
+    }
+    if !rep.follow_ups.is_empty() {
+        out.push_str("Explore deeper:\n")
+        for cmd in rep.follow_ups {
+            out.push_str("  ${cmd}\n")
+        }
+    }
+    bytes_to_str(out)
+}

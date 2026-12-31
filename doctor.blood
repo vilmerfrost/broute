@@ -1,0 +1,427 @@
+namespace broute
+
+// Fast, read-only health check (`broute doctor [--json]`).
+// Inspects policy, instances/instance-map, T3 DB/WAL readability, quota cache,
+// usage-snapshot freshness, skill matrix, and spin alerts without writing any files
+// or assuming personal paths exist.
+
+pub struct DoctorOptions {
+    pub policy_path: str = "",
+    pub instance_map_path: str = "",
+    pub usage_path: str = "",
+    pub matrix_path: str = "",
+    pub t3_db_path: str = "",
+    pub alerts_dir: str = "",
+    pub instances: Vec<InstanceConfig> = Vec.new<InstanceConfig>(),
+    pub has_explicit_sources: bool = false,
+}
+
+@derive(std.Eq, std.Json)
+pub struct DoctorCheck {
+    pub name: str,
+    pub status: str,
+    pub summary: str,
+    pub detail: str,
+    @std.Json(omit_empty)
+    pub fix_cmd: str = "",
+}
+
+@derive(std.Eq, std.Json)
+pub struct DoctorReport {
+    pub version: str,
+    pub status: str,
+    pub elapsed_ms: f64,
+    pub checks: Vec<DoctorCheck>,
+    pub warnings: Vec<str>,
+    pub follow_ups: Vec<str>,
+}
+
+priv fn check_policy_health(explicit: str) -> (DoctorCheck, Option<PolicyConfig>)
+    needs { std.sys.Env, std.sys.Fs } {
+    let path = resolve_policy_path(explicit)
+    let exists = std.sys.Fs.exists(path) ?? false
+    if explicit != "" && !exists {
+        return (DoctorCheck {
+            name: "policy",
+            status: "error",
+            summary: "explicit policy file not found",
+            detail: "pass a valid --policy PATH or omit to use defaults",
+            fix_cmd: "broute doctor --json",
+        }, .None)
+    }
+    if !exists {
+        let p = with_catalog(.None)
+        let cat_n = if p is .Some(cfg) { cfg.catalog_models.len() } else { 0u64 }
+        return (DoctorCheck {
+            name: "policy",
+            status: "ok",
+            summary: "built-in defaults (catalog=${cat_n})",
+            detail: "no policy.json or policy.toml present; using built-in policy",
+        }, p)
+    }
+    let loaded: Option<PolicyConfig> = try { .Some(load_policy_config(path)?) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None
+    }
+    let .Some(cfg) = loaded else {
+        return (DoctorCheck {
+            name: "policy",
+            status: "error",
+            summary: "policy syntax or read error",
+            detail: "failed to parse policy config (check JSON/TOML syntax)",
+            fix_cmd: "broute models list",
+        }, .None)
+    }
+    let kind = if path.ends_with(".toml") { "policy.toml" } else { "policy.json" }
+    let with_cat = with_catalog(.Some(cfg.clone()))
+    let sum = "${kind} valid (rules=${cfg.rules.len()}, pins=${cfg.pinned_models.len()}, excluded=${cfg.excluded_models.len()})"
+    (DoctorCheck {
+        name: "policy",
+        status: "ok",
+        summary: sum,
+        detail: "policy parsed cleanly with ${cfg.account_pools.len()} pool mapping(s) and ${cfg.quota_endpoints.len()} endpoint(s)",
+    }, with_cat)
+}
+
+priv fn check_instances_health(opts: DoctorOptions) -> (DoctorCheck, Vec<InstanceConfig>)
+    needs { std.sys.Env, std.sys.Fs } {
+    let map_opt: Option<Map<str, str>> = .None
+    if opts.instance_map_path != "" {
+        let loaded: Option<Map<str, str>> = try { .Some(load_instance_label_map(opts.instance_map_path)?) } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None
+        }
+        if loaded.is_none() {
+            return (DoctorCheck {
+                name: "instances",
+                status: "error",
+                summary: "failed to load --instance-map",
+                detail: "instance map file is missing or malformed",
+            }, Vec.new<InstanceConfig>())
+        }
+        map_opt = loaded
+    }
+    let raw_fleet = if opts.has_explicit_sources {
+        clone_instances(opts.instances)
+    } else {
+        discover_local_instances()
+    }
+    let fleet = annotate_instance_labels(raw_fleet, map_opt, !opts.has_explicit_sources)
+    let enabled = 0u64
+    let fenced = 0u64
+    let provs = Set.new<str>()
+    for inst in fleet {
+        if !inst.enabled { continue }
+        enabled = enabled + 1u64
+        if fenced_instance(inst) { fenced = fenced + 1u64 }
+        provs.insert(inst.provider.clone())
+    }
+    if enabled == 0u64 {
+        return (DoctorCheck {
+            name: "instances",
+            status: "warn",
+            summary: "0 enabled local instances discovered",
+            detail: "no local transcript roots or T3 providerInstances found (zero-config mode works with priors)",
+            fix_cmd: "broute pick --role worker --explain",
+        }, fleet)
+    }
+    let map_note = if map_opt is .Some(m) { ", map=${m.len()}" } else { "" }
+    (DoctorCheck {
+        name: "instances",
+        status: "ok",
+        summary: "${enabled} instance(s) across ${provs.len()} provider(s) (fenced=${fenced}${map_note})",
+        detail: "provider instances resolved read-only",
+    }, fleet)
+}
+
+priv fn probe_t3_runs(path: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.Duration { ns: 250000000i64 })
+    let _ = db.exec("BEGIN")?
+    let cnt = 0i64
+    let res = try t3_rows(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_runs", .None, { row =>
+        cnt = t3_id(row.column(0)?)?
+    })
+    if res is .Err(_) {
+        t3_rows(mut db, "SELECT 1", .None, { _row => () })?
+    }
+    let _ = db.exec("COMMIT")?
+    cnt
+}
+
+priv fn check_t3_db_health(explicit: str) -> DoctorCheck needs { std.sys.Env, std.sys.Fs } {
+    let path = if explicit != "" { expand_tilde(explicit) } else { default_t3_path() }
+    if path == "" || !(std.sys.Fs.exists(path) ?? false) {
+        return DoctorCheck {
+            name: "t3_db",
+            status: "warn",
+            summary: "T3 database not found (optional)",
+            detail: "routing falls back to built-in priors and local outcomes",
+            fix_cmd: "broute sync-telemetry --no-t3",
+        }
+    }
+    let wal_exists = std.sys.Fs.exists("${path}-wal") ?? false
+    let wal_size: u64 = if wal_exists {
+        try { std.sys.Fs.stat("${path}-wal")?.len } catch { std.sys.IoError { .. } => 0u64 }
+    } else { 0u64 }
+    let probed: Option<i64> = try probe_t3_runs(path)
+    let .Some(count) = probed else {
+        return DoctorCheck {
+            name: "t3_db",
+            status: "error",
+            summary: "T3 SQLite database unreadable or corrupt",
+            detail: "read-only bsqlite probe failed; verify database integrity",
+            fix_cmd: "broute sync-telemetry --no-t3",
+        }
+    }
+    let wal_note = if wal_exists { "WAL readable (${wal_size} B)" } else { "no WAL sidecar" }
+    DoctorCheck {
+        name: "t3_db",
+        status: "ok",
+        summary: "readable (${count} run rows, ${wal_note})",
+        detail: "verified read-only via in-process bsqlite without mutating DB or WAL",
+    }
+}
+
+priv fn check_quota_cache_health() -> DoctorCheck needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let path = default_quota_cache_path()
+    if path == "" || !(std.sys.Fs.exists(path) ?? false) {
+        return DoctorCheck {
+            name: "quota_cache",
+            status: "warn",
+            summary: "quota cache not initialized",
+            detail: "run broute quota to build the private 0600 incremental cache",
+            fix_cmd: "broute quota --compact",
+        }
+    }
+    let age_s = cache_age_seconds(path) ?? 0i64
+    let age_m = age_s / 60i64
+    let loose = quota_cache_mode_is_loose(path)
+    let files_n = read_quota_files(path, 5u64, 7u64, true).len()
+    let has_proj = std.sys.Fs.exists("${path}.pick") ?? false
+    if loose {
+        return DoctorCheck {
+            name: "quota_cache",
+            status: "warn",
+            summary: "permissions looser than 0600 (${files_n} files, age ${age_m}m)",
+            detail: "quota cache should be owner-only (0600); next quota scan tightens it",
+            fix_cmd: "broute quota --compact",
+        }
+    }
+    let proj_note = if has_proj { "pick projection present" } else { "no pick projection yet" }
+    DoctorCheck {
+        name: "quota_cache",
+        status: "ok",
+        summary: "valid (${files_n} cached files, age ${age_m}m, mode 0600)",
+        detail: proj_note,
+    }
+}
+
+priv fn check_usage_snapshot_health(
+    usage_flag: str,
+    policy: Option<PolicyConfig>,
+    fleet: Vec<InstanceConfig>,
+) -> DoctorCheck needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let path = resolve_usage_snapshot_path(usage_flag, policy)
+    if path == "" || !(std.sys.Fs.exists(path) ?? false) {
+        return DoctorCheck {
+            name: "usage_snapshot",
+            status: "warn",
+            summary: "usage-snapshot.json missing (pools will show unknown)",
+            detail: "live provider headroom is unavailable until collected",
+            fix_cmd: "broute quota --live",
+        }
+    }
+    let snap = load_usage_snapshot(usage_flag, policy)
+    if snap.schema != 1u64 {
+        return DoctorCheck {
+            name: "usage_snapshot",
+            status: "error",
+            summary: "usage-snapshot.json invalid or unsupported schema",
+            detail: "expected schema 1 usage snapshot JSON",
+            fix_cmd: "broute quota --live",
+        }
+    }
+    let now_ns = std.time.wall_ns()
+    let collected_ns = usage_time(snap.collected_at)
+    let age_s = if collected_ns > 0i64 && now_ns >= collected_ns {
+        (now_ns - collected_ns) / 1000000000i64
+    } else {
+        cache_age_seconds(path) ?? 0i64
+    }
+    let age_m = age_s / 60i64
+    let is_stale = age_s > STALE_READING_S
+    let ok_cnt = 0u64
+    let err_cnt = 0u64
+    let stale_cnt = 0u64
+    for a in snap.accounts {
+        if a.status == "ok" && !a.windows.is_empty() {
+            ok_cnt = ok_cnt + 1u64
+            if a.stale { stale_cnt = stale_cnt + 1u64 }
+        } else {
+            err_cnt = err_cnt + 1u64
+        }
+    }
+    // Count discovered pools that still have no matching healthy snapshot reading.
+    let unknown_pools = Set.new<str>()
+    for inst in fleet {
+        if !inst.enabled { continue }
+        let key = if inst.provider_instance_id != "" { inst.provider_instance_id.clone() } else { inst.id.clone() }
+        let mapped = launcher_pool(inst, policy)
+        let pool = if mapped != "" { mapped.clone() } else { default_pool(key, inst.provider) }
+        let r = QuotaReading { pct: 100.0, source: "unknown" }
+        apply_usage(snap, key, inst.provider, mapped, now_ns, "any", mut r)
+        if r.source != "snapshot" { unknown_pools.insert(pool) }
+    }
+    if is_stale || err_cnt > 0u64 || stale_cnt > 0u64 || !unknown_pools.is_empty() {
+        let reasons = Vec.new<str>()
+        if is_stale { reasons.push("stale (${age_m}m > 30m)") }
+        if !unknown_pools.is_empty() { reasons.push("${unknown_pools.len()} unknown pool(s)") }
+        if stale_cnt > 0u64 { reasons.push("${stale_cnt} stale account reading(s)") }
+        if err_cnt > 0u64 { reasons.push("${err_cnt} errored/empty account(s)") }
+        return DoctorCheck {
+            name: "usage_snapshot",
+            status: "warn",
+            summary: "${std.text.join(reasons, ", ")} (${ok_cnt} ok)",
+            detail: "refresh live provider readings to clear stale or unknown pools",
+            fix_cmd: "broute quota --live",
+        }
+    }
+    DoctorCheck {
+        name: "usage_snapshot",
+        status: "ok",
+        summary: "fresh (${age_m}m old, ${ok_cnt} healthy account(s))",
+        detail: "all discovered pools covered by unexpired schema 1 readings",
+    }
+}
+
+priv fn check_matrix_health(matrix_path: str) -> DoctorCheck needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let path = matrix_file(matrix_path)
+    if path == "" || !(std.sys.Fs.exists(path) ?? false) {
+        return DoctorCheck {
+            name: "skill_matrix",
+            status: "warn",
+            summary: "skill-matrix.json not built yet",
+            detail: "picks use built-in priors until synced from T3 or outcomes",
+            fix_cmd: "broute sync-telemetry",
+        }
+    }
+    let loaded: Option<SkillMatrix> = try { .Some(read_matrix(matrix_path)?) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None
+    }
+    let .Some(m) = loaded else {
+        return DoctorCheck {
+            name: "skill_matrix",
+            status: "error",
+            summary: "skill-matrix.json unreadable or corrupt",
+            detail: "rebuild skill matrix with broute sync-telemetry",
+            fix_cmd: "broute sync-telemetry",
+        }
+    }
+    let age_s = cache_age_seconds(path) ?? 0i64
+    let age_m = age_s / 60i64
+    if age_s > STALE_READING_S {
+        return DoctorCheck {
+            name: "skill_matrix",
+            status: "warn",
+            summary: "stale (${age_m}m old, ${m.outcomes} outcomes, ${m.t3_runs} T3 runs, ${m.rows.len()} rows)",
+            detail: "matrix is older than 30 minutes",
+            fix_cmd: "broute matrix --compact",
+        }
+    }
+    DoctorCheck {
+        name: "skill_matrix",
+        status: "ok",
+        summary: "fresh (${age_m}m old, ${m.outcomes} outcomes, ${m.t3_runs} T3 runs, ${m.rows.len()} rows)",
+        detail: "empirical skill matrix ready for sub-ms routing",
+    }
+}
+
+priv fn check_spin_alerts_health(alerts_dir_flag: str) -> DoctorCheck needs { std.sys.Env, std.sys.Fs } {
+    let dir = if alerts_dir_flag != "" { expand_tilde(alerts_dir_flag) } else { cache_file("alerts") }
+    if dir == "" || !(std.sys.Fs.exists(dir) ?? false) {
+        return DoctorCheck {
+            name: "spin_alerts",
+            status: "ok",
+            summary: "no active spin alerts",
+            detail: "watch alerts directory not yet populated",
+        }
+    }
+    let alerts = read_alerts_from_dir(dir)
+    if alerts.is_empty() {
+        return DoctorCheck {
+            name: "spin_alerts",
+            status: "ok",
+            summary: "0 alerts recorded",
+            detail: "alerts directory healthy and empty",
+        }
+    }
+    let last = alerts[alerts.len() - 1u64]
+    DoctorCheck {
+        name: "spin_alerts",
+        status: "warn",
+        summary: "${alerts.len()} recorded alert(s) (latest: ${last.kind} on ${last.model})",
+        detail: "inspect active sessions for stuck loops",
+        fix_cmd: "broute spin-check --hours 2",
+    }
+}
+
+pub fn run_doctor(opts: DoctorOptions) -> DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let checks = Vec.new<DoctorCheck>()
+    let (pol_check, policy_opt) = check_policy_health(opts.policy_path)
+    checks.push(move pol_check)
+    let (inst_check, fleet) = check_instances_health(opts)
+    checks.push(move inst_check)
+    checks.push(check_t3_db_health(opts.t3_db_path))
+    checks.push(check_quota_cache_health())
+    checks.push(check_usage_snapshot_health(opts.usage_path, policy_opt, fleet))
+    checks.push(check_matrix_health(opts.matrix_path))
+    checks.push(check_spin_alerts_health(opts.alerts_dir))
+
+    let overall = "ok"
+    let warnings = Vec.new<str>()
+    let follow_ups = Vec.new<str>()
+    for c in checks {
+        if c.status == "error" {
+            overall = "error"
+            warnings.push("${c.name}: ${c.summary}")
+        } else if c.status == "warn" {
+            if overall == "ok" { overall = "warn" }
+            warnings.push("${c.name}: ${c.summary}")
+        }
+        if c.fix_cmd != "" && !follow_ups.contains(c.fix_cmd) {
+            follow_ups.push(c.fix_cmd.clone())
+        }
+    }
+    if !follow_ups.contains("broute quota --compact") { follow_ups.push("broute quota --compact") }
+    if !follow_ups.contains("broute pick --role worker --explain") { follow_ups.push("broute pick --role worker --explain") }
+
+    let elapsed_ms = round2(timer.elapsed_ns().to_f64() / 1000000.0)
+    DoctorReport {
+        version: VERSION,
+        status: overall,
+        elapsed_ms: elapsed_ms,
+        checks: checks,
+        warnings: warnings,
+        follow_ups: follow_ups,
+    }
+}
+
+pub fn format_doctor_report(rep: DoctorReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("broute doctor — status=${rep.status} (${fmt_fixed2(rep.elapsed_ms)} ms)\n")
+    for c in rep.checks {
+        let badge = if c.status == "ok" { "[OK]  " } else if c.status == "warn" { "[WARN]" } else { "[ERR] " }
+        out.push_str("${badge} ${pad_right(c.name, 16u64)} ${c.summary}\n")
+        if c.fix_cmd != "" {
+            out.push_str("       fix: ${c.fix_cmd}\n")
+        }
+    }
+    if !rep.follow_ups.is_empty() {
+        out.push_str("Explore deeper:\n")
+        for cmd in rep.follow_ups {
+            out.push_str("  ${cmd}\n")
+        }
+    }
+    bytes_to_str(out)
+}
