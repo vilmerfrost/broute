@@ -129,6 +129,11 @@ priv fn take_opt_val(args: Vec<str>, mut i: u64, flag: str) -> Option<str> {
     .None
 }
 
+priv fn take_instances_opt(args: Vec<str>, mut i: u64) -> Option<str> {
+    if take_opt_val(args, mut i, "--instances") is .Some(v) { return .Some(v) }
+    take_opt_val(args, mut i, "--fleet")
+}
+
 priv fn resolve_cli_instances(
     cmd_name: str,
     instances_file: str,
@@ -292,7 +297,7 @@ priv fn cmd_learn(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         } else if take_opt_val(args, mut i, "--instance") is .Some(v) {
             explicit_specs.push(v)
             has_explicit_sources = true
-        } else if take_opt_val(args, mut i, "--instances") is .Some(v) {
+        } else if take_instances_opt(args, mut i) is .Some(v) {
             instances_file = v
             has_explicit_sources = true
         } else if take_opt_val(args, mut i, "--claude-dir") is .Some(v) {
@@ -444,7 +449,7 @@ priv fn cmd_spin_check(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
         } else if take_opt_val(args, mut i, "--instance") is .Some(v) {
             explicit_specs.push(v)
             has_explicit_sources = true
-        } else if take_opt_val(args, mut i, "--instances") is .Some(v) {
+        } else if take_instances_opt(args, mut i) is .Some(v) {
             instances_file = v
             has_explicit_sources = true
         } else if take_opt_val(args, mut i, "--claude-dir") is .Some(v) {
@@ -622,7 +627,7 @@ priv fn cmd_pick(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         } else if take_opt_val(args, mut i, "--instance") is .Some(v) {
             explicit_specs.push(v)
             has_explicit_sources = true
-        } else if take_opt_val(args, mut i, "--instances") is .Some(v) {
+        } else if take_instances_opt(args, mut i) is .Some(v) {
             instances_file = v
             has_explicit_sources = true
         } else if take_opt_val(args, mut i, "--claude-dir") is .Some(v) {
@@ -916,7 +921,7 @@ priv fn cmd_quota(args: Vec<str>) -> u8 needs { std.sys.Net, std.tasks.Tasks, st
         } else if take_opt_val(args, mut i, "--instance") is .Some(v) {
             explicit_specs.push(v)
             has_explicit_sources = true
-        } else if take_opt_val(args, mut i, "--instances") is .Some(v) {
+        } else if take_instances_opt(args, mut i) is .Some(v) {
             instances_file = v
             has_explicit_sources = true
         } else if take_opt_val(args, mut i, "--claude-dir") is .Some(v) {
@@ -1158,7 +1163,7 @@ priv fn cmd_watch(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Process, st
         } else if take_opt_val(args, mut i, "--instance") is .Some(v) {
             explicit_specs.push(v)
             has_explicit_sources = true
-        } else if take_opt_val(args, mut i, "--instances") is .Some(v) {
+        } else if take_instances_opt(args, mut i) is .Some(v) {
             instances_file = v
             has_explicit_sources = true
         } else if take_opt_val(args, mut i, "--claude-dir") is .Some(v) {
@@ -1254,7 +1259,7 @@ priv fn cmd_mcp(args: Vec<str>, serve: McpConfig -> u8) -> u8 needs { std.sys.En
         } else if take_opt_val(args, mut i, "--instance") is .Some(v) {
             explicit_specs.push(v)
             has_explicit_sources = true
-        } else if take_opt_val(args, mut i, "--instances") is .Some(v) {
+        } else if take_instances_opt(args, mut i) is .Some(v) {
             instances_file = v
             has_explicit_sources = true
         } else if take_opt_val(args, mut i, "--claude-dir") is .Some(v) {
@@ -1325,7 +1330,7 @@ priv fn cmd_doctor(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
         } else if take_opt_val(args, mut i, "--instance") is .Some(v) {
             explicit_specs.push(v)
             opts.has_explicit_sources = true
-        } else if take_opt_val(args, mut i, "--instances") is .Some(v) {
+        } else if take_instances_opt(args, mut i) is .Some(v) {
             instances_file = v
             opts.has_explicit_sources = true
         } else if take_opt_val(args, mut i, "--claude-dir") is .Some(v) {
@@ -1469,7 +1474,7 @@ priv fn cmd_plan(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Env, std
         } else if take_opt_val(args, mut i, "--instance") is .Some(v) {
             explicit_specs.push(v)
             has_explicit_sources = true
-        } else if take_opt_val(args, mut i, "--instances") is .Some(v) {
+        } else if take_instances_opt(args, mut i) is .Some(v) {
             instances_file = v
             has_explicit_sources = true
         } else if take_opt_val(args, mut i, "--claude-dir") is .Some(v) {
@@ -1658,7 +1663,7 @@ priv fn known_option(arg: str) -> bool {
     match key {
         "-h" | "-V" | "--help" | "--json" | "--no-t3" | "--t3-db" | "--outcomes-jsonl" | "--cache" |
             "--matrix" | "--no-supersede" | "--pin-model" | "--exclude-model" | "--allow-model" | "--instance" |
-            "--instances" | "--claude-dir" | "--codex-dir" | "--policy" | "--days" | "--limit" |
+            "--instances" | "--fleet" | "--claude-dir" | "--codex-dir" | "--policy" | "--days" | "--limit" |
             "--out" | "--hours" | "--session" | "--usage-snapshot" | "--role" | "--lang" |
             "--effort" | "--verbose" | "--candidates" | "--no-auto-learn" | "--outcomes" | "--no-quota-cache" |
             "--live-quota" | "--instance-map" | "--stats" | "--task" | "--files" | "--tag" |
@@ -1708,7 +1713,8 @@ priv fn cli_early_exit(args: Vec<str>) -> Option<u8> needs { std.sys.Env, std.sy
             || k == "--exclude-model" || k == "--remote" || k == "--merge-quota"
             || (cmd == "plan" && k == "--task")
             || (cmd == "pick" && (k == "--qa-for" || k == "--cross-audit-of"))
-        if !repeatable && !seen.insert(k.clone()) {
+        let dedup_k = if k == "--fleet" { "--instances" } else { k.clone() }
+        if !repeatable && !seen.insert(dedup_k) {
             write_stderr("broute $cmd: repeated option $k")
             return .Some(2u8)
         }

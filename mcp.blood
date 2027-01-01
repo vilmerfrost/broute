@@ -700,114 +700,124 @@ priv fn handle_tracked(
             id_raw = id_cur.raw()?
         }
 
-        let ver_cur = match cur.get_field("jsonrpc")? {
-            .Some(vc) => vc,
-            .None => return .Some(mcp_jsonrpc_err(id_raw, -32600i64, "Invalid Request: missing jsonrpc")),
-        }
-        if !(ver_cur.kind()? is .Str) || ver_cur.as_str()? != "2.0" {
-            return .Some(mcp_jsonrpc_err(id_raw, -32600i64, "Invalid Request: jsonrpc must be \"2.0\""))
-        }
-
-        let method_cur = match cur.get_field("method")? {
-            .Some(mc) => mc,
-            .None => return .Some(mcp_jsonrpc_err(id_raw, -32600i64, "Invalid Request: missing method")),
-        }
-        if !(method_cur.kind()? is .Str) {
-            return .Some(mcp_jsonrpc_err(id_raw, -32600i64, "Invalid Request: method must be a string"))
-        }
-        let method_str = method_cur.as_str()?
-        if method_str.len() == 0u64 {
-            return .Some(mcp_jsonrpc_err(id_raw, -32600i64, "Invalid Request: empty method"))
-        }
-        let method: [u8] = method_str
-
-        // JSON-RPC 2.0 notifications carry no id and expect no response.
-        if !has_id {
-            return .None
-        }
-        // MCP notifications/* methods MUST NOT carry an id.
-        if bytes_starts_with(method, "notifications/") {
-            return .Some(mcp_jsonrpc_err(id_raw, -32600i64, "Invalid Request: notification must not include id"))
-        }
-        // JSON-RPC 2.0 params, when present, MUST be a structured value (object or array).
-        if cur.get_field("params")? is .Some(params_cur) {
-            let pk = params_cur.kind()?
-            if !((pk is .Object) || (pk is .Array)) {
-                return .Some(mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: params must be an object or array"))
+        // Top-level JSON syntax and request `id` are validated above; any
+        // subsequent `std.json.Bad` is a parameter/field type error and must
+        // preserve `id_raw` instead of dropping it to `null`.
+        try {
+            let ver_cur = match cur.get_field("jsonrpc")? {
+                .Some(vc) => vc,
+                .None => return .Some(mcp_jsonrpc_err(id_raw, -32600i64, "Invalid Request: missing jsonrpc")),
             }
-        }
-
-        if bytes_eq(method, "initialize") {
-            return .Some(mcp_jsonrpc_ok(id_raw, mcp_initialize_result()))
-        }
-        if bytes_eq(method, "ping") {
-            return .Some(mcp_jsonrpc_ok(id_raw, "{}"))
-        }
-        if bytes_eq(method, "tools/list") {
-            return .Some(mcp_jsonrpc_ok(id_raw, mcp_tools_list_result()))
-        }
-        if bytes_eq(method, "tools/call") {
-            info.cmd = "mcp-unknown"
-            let params_opt = cur.opt_field("params")?
-            if params_opt is .Some(params) {
-                if !(params.kind()? is .Object) {
-                    return .Some(mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params"))
-                }
-                let tname: [u8] = match params.opt_str_raw("name")? {
-                    .Some(n) => n,
-                    .None => "",
-                }
-                if bytes_eq(tname, "broute_pick") { info.cmd = "mcp-pick" }
-                if bytes_eq(tname, "broute_plan") { info.cmd = "mcp-plan" }
-                if bytes_eq(tname, "broute_doctor") { info.cmd = "mcp-doctor" }
-                if bytes_eq(tname, "broute_spin_check") { info.cmd = "mcp-spin-check" }
-                if bytes_eq(tname, "broute_quota") { info.cmd = "mcp-quota" }
-                let args_opt = params.opt_field("arguments")?
-                if args_opt is .Some(ac) {
-                    let ak = ac.kind()?
-                    if !(ak is .Object) && !(ak is .Null) {
-                        return .Some(mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: arguments must be an object"))
-                    }
-                }
-                if bytes_eq(tname, "broute_doctor") {
-                    return .Some(try { handle_tool_doctor(cfg, args_opt, id_raw, mut info)? } catch {
-                        std.json.Bad { .. } => mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params")
-                    })
-                }
-                // Embedded callers can supply a policy. The stdio server passes
-                // None so even a newly created default file takes effect here.
-                let policy = if policy_opt.is_some() { policy_opt.clone() } else {
-                    try { read_opt_policy(cfg.policy_path)? } catch {
-                        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } =>
-                            return .Some(mcp_jsonrpc_err(id_raw, -32603i64, "Cannot load --policy ${cfg.policy_path}"))
-                    }
-                }
-                if bytes_eq(tname, "broute_pick") {
-                    return .Some(try { handle_tool_pick(cfg, report_opt, policy, args_opt, id_raw, mut info)? } catch {
-                        std.json.Bad { .. } => mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params")
-                    })
-                }
-                if bytes_eq(tname, "broute_plan") {
-                    return .Some(try { handle_tool_plan(cfg, policy, args_opt, id_raw, mut info)? } catch {
-                        std.json.Bad { .. } => mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params")
-                    })
-                }
-                if bytes_eq(tname, "broute_spin_check") {
-                    return .Some(try { handle_tool_spin_check(cfg, policy, args_opt, id_raw, mut info)? } catch {
-                        std.json.Bad { .. } => mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params")
-                    })
-                }
-                if bytes_eq(tname, "broute_quota") {
-                    return .Some(try { handle_tool_quota(cfg, policy, args_opt, id_raw, mut info)? } catch {
-                        std.json.Bad { .. } => mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params")
-                    })
-                }
-                return .Some(mcp_jsonrpc_err(id_raw, -32602i64, "Unknown tool"))
+            if !(ver_cur.kind()? is .Str) || ver_cur.as_str()? != "2.0" {
+                return .Some(mcp_jsonrpc_err(id_raw, -32600i64, "Invalid Request: jsonrpc must be \"2.0\""))
             }
-            return .Some(mcp_jsonrpc_err(id_raw, -32602i64, "Missing params"))
-        }
 
-        .Some(mcp_jsonrpc_err(id_raw, -32601i64, "Method not found"))
+            let method_cur = match cur.get_field("method")? {
+                .Some(mc) => mc,
+                .None => return .Some(mcp_jsonrpc_err(id_raw, -32600i64, "Invalid Request: missing method")),
+            }
+            if !(method_cur.kind()? is .Str) {
+                return .Some(mcp_jsonrpc_err(id_raw, -32600i64, "Invalid Request: method must be a string"))
+            }
+            let method_str = method_cur.as_str()?
+            if method_str.len() == 0u64 {
+                return .Some(mcp_jsonrpc_err(id_raw, -32600i64, "Invalid Request: empty method"))
+            }
+            let method: [u8] = method_str
+
+            // JSON-RPC 2.0 notifications carry no id and expect no response.
+            if !has_id {
+                return .None
+            }
+            // MCP notifications/* methods MUST NOT carry an id.
+            if bytes_starts_with(method, "notifications/") {
+                return .Some(mcp_jsonrpc_err(id_raw, -32600i64, "Invalid Request: notification must not include id"))
+            }
+            // JSON-RPC 2.0 params, when present, MUST be a structured value (object or array).
+            if cur.get_field("params")? is .Some(params_cur) {
+                let pk = params_cur.kind()?
+                if !((pk is .Object) || (pk is .Array)) {
+                    return .Some(mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: params must be an object or array"))
+                }
+            }
+
+            if bytes_eq(method, "initialize") {
+                return .Some(mcp_jsonrpc_ok(id_raw, mcp_initialize_result()))
+            }
+            if bytes_eq(method, "ping") {
+                return .Some(mcp_jsonrpc_ok(id_raw, "{}"))
+            }
+            if bytes_eq(method, "tools/list") {
+                return .Some(mcp_jsonrpc_ok(id_raw, mcp_tools_list_result()))
+            }
+            if bytes_eq(method, "tools/call") {
+                info.cmd = "mcp-unknown"
+                let params_opt = cur.opt_field("params")?
+                if params_opt is .Some(params) {
+                    if !(params.kind()? is .Object) {
+                        return .Some(mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params"))
+                    }
+                    let .Some(name_cur) = params.opt_field("name")? else {
+                        return .Some(mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: missing tool name"))
+                    }
+                    if !(name_cur.kind()? is .Str) {
+                        return .Some(mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: tool name must be a string"))
+                    }
+                    let tname_str = name_cur.as_str()?
+                    let tname: [u8] = tname_str
+                    if bytes_eq(tname, "broute_pick") { info.cmd = "mcp-pick" }
+                    if bytes_eq(tname, "broute_plan") { info.cmd = "mcp-plan" }
+                    if bytes_eq(tname, "broute_doctor") { info.cmd = "mcp-doctor" }
+                    if bytes_eq(tname, "broute_spin_check") { info.cmd = "mcp-spin-check" }
+                    if bytes_eq(tname, "broute_quota") { info.cmd = "mcp-quota" }
+                    let args_opt = params.opt_field("arguments")?
+                    if args_opt is .Some(ac) {
+                        if !(ac.kind()? is .Object) {
+                            return .Some(mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params: arguments must be an object"))
+                        }
+                    }
+                    if bytes_eq(tname, "broute_doctor") {
+                        return .Some(try { handle_tool_doctor(cfg, args_opt, id_raw, mut info)? } catch {
+                            std.json.Bad { .. } => mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params")
+                        })
+                    }
+                    // Embedded callers can supply a policy. The stdio server passes
+                    // None so even a newly created default file takes effect here.
+                    let policy = if policy_opt.is_some() { policy_opt.clone() } else {
+                        try { read_opt_policy(cfg.policy_path)? } catch {
+                            std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } =>
+                                return .Some(mcp_jsonrpc_err(id_raw, -32603i64, "Cannot load --policy ${cfg.policy_path}"))
+                        }
+                    }
+                    if bytes_eq(tname, "broute_pick") {
+                        return .Some(try { handle_tool_pick(cfg, report_opt, policy, args_opt, id_raw, mut info)? } catch {
+                            std.json.Bad { .. } => mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params")
+                        })
+                    }
+                    if bytes_eq(tname, "broute_plan") {
+                        return .Some(try { handle_tool_plan(cfg, policy, args_opt, id_raw, mut info)? } catch {
+                            std.json.Bad { .. } => mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params")
+                        })
+                    }
+                    if bytes_eq(tname, "broute_spin_check") {
+                        return .Some(try { handle_tool_spin_check(cfg, policy, args_opt, id_raw, mut info)? } catch {
+                            std.json.Bad { .. } => mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params")
+                        })
+                    }
+                    if bytes_eq(tname, "broute_quota") {
+                        return .Some(try { handle_tool_quota(cfg, policy, args_opt, id_raw, mut info)? } catch {
+                            std.json.Bad { .. } => mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params")
+                        })
+                    }
+                    return .Some(mcp_jsonrpc_err(id_raw, -32602i64, "Unknown tool"))
+                }
+                return .Some(mcp_jsonrpc_err(id_raw, -32602i64, "Missing params"))
+            }
+
+            .Some(mcp_jsonrpc_err(id_raw, -32601i64, "Method not found"))
+        } catch {
+            std.json.Bad { .. } => .Some(mcp_jsonrpc_err(id_raw, -32602i64, "Invalid params"))
+        }
     } catch {
         std.json.Bad { .. } => .Some(mcp_jsonrpc_err("null", -32700i64, "Parse error"))
     }

@@ -697,7 +697,7 @@ priv fn read_opt_policy(explicit: str) -> Option<PolicyConfig> needs { std.sys.E
     with_catalog(policy)
 }
 
-priv fn is_valid_toml_ident(s: str) -> bool {
+pub fn is_valid_toml_ident(s: str) -> bool {
     let raw: [u8] = s
     if raw.len() == 0u64 { return false }
     for b in raw {
@@ -710,7 +710,7 @@ priv fn is_valid_toml_ident(s: str) -> bool {
     true
 }
 
-priv fn is_valid_toml_value(val: str) -> bool {
+pub fn is_valid_toml_value(val: str) -> bool {
     let t = val.trim()
     let raw: [u8] = t
     let n = raw.len()

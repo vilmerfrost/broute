@@ -177,27 +177,163 @@ pub fn parse_instances_toml(text: str) -> Vec<InstanceConfig> needs { std.sys.En
     out
 }
 
+priv fn push_validated_instance(
+    mut out: Vec<InstanceConfig>,
+    id: str,
+    provider: str,
+    dir: str,
+    role_tags: Vec<str>,
+    enabled: bool,
+    provider_instance_id: str,
+    shared_with: str,
+    account_pool: str,
+    at: u64,
+) needs { std.sys.Env } fails { std.Malformed } {
+    let tid = id.trim()
+    let prov = parse_provider(provider)
+    let tdir = dir.trim()
+    let tshared = shared_with.trim()
+    if tid.len() == 0u64 || (prov is Provider.Unknown) || (tdir.len() == 0u64 && tshared.len() == 0u64) {
+        fail std.Malformed { at: at }
+    }
+    out.push(InstanceConfig {
+        id: tid,
+        provider: provider_name(prov),
+        dir: if tdir.len() > 0u64 { expand_tilde(tdir) } else { "" },
+        role_tags: role_tags.clone(),
+        enabled: enabled,
+        provider_instance_id: provider_instance_id.clone(),
+        shared_with: tshared,
+        account_pool: account_pool.clone(),
+    })
+}
+
+pub fn parse_instances_toml_strict(text: str) -> Vec<InstanceConfig> needs { std.sys.Env } fails { std.Malformed } {
+    let trimmed = text.trim()
+    if trimmed.len() == 0u64 { fail std.Malformed { at: 0u64 } }
+    let out: Vec<InstanceConfig> = Vec.new<InstanceConfig>()
+    let in_inst: bool = false
+    let cur_id: str = ""
+    let cur_prov: str = ""
+    let cur_dir: str = ""
+    let cur_tags: Vec<str> = Vec.new<str>()
+    let cur_enabled: bool = true
+    let cur_prov_inst: str = ""
+    let cur_shared_with: str = ""
+    let cur_account_pool: str = ""
+    let line_no: u64 = 0u64
+
+    for raw_line in text.lines() {
+        line_no = line_no + 1u64
+        let line = strip_toml_comment(raw_line)
+        if line.len() == 0u64 { continue }
+
+        if line.starts_with("[[") {
+            if !line.ends_with("]]") || line.len() <= 4u64 { fail std.Malformed { at: line_no } }
+            if in_inst {
+                push_validated_instance(
+                    mut out, cur_id, cur_prov, cur_dir, cur_tags, cur_enabled,
+                    cur_prov_inst, cur_shared_with, cur_account_pool, line_no,
+                )?
+                cur_id = ""
+                cur_prov = ""
+                cur_dir = ""
+                cur_tags = Vec.new<str>()
+                cur_enabled = true
+                cur_prov_inst = ""
+                cur_shared_with = ""
+                cur_account_pool = ""
+            }
+            let raw: [u8] = line
+            let hdr = std.text.from_utf8_lossy(raw[2u64..raw.len() - 2u64]).trim()
+            if hdr != "instance" && hdr != "instances" { fail std.Malformed { at: line_no } }
+            in_inst = true
+            continue
+        }
+        if line.starts_with("[") { fail std.Malformed { at: line_no } }
+        if !in_inst { fail std.Malformed { at: line_no } }
+        let .Some((k, v)) = split_toml_kv(line) else { fail std.Malformed { at: line_no } }
+        if !is_valid_toml_ident(k) || !is_valid_toml_value(v) { fail std.Malformed { at: line_no } }
+
+        if k == "id" {
+            cur_id = unquote_toml_str(v)
+        } else if k == "provider" {
+            cur_prov = unquote_toml_str(v)
+        } else if k == "dir" || k == "path" {
+            cur_dir = unquote_toml_str(v)
+        } else if k == "role_tags" || k == "tags" {
+            let vt = v.trim()
+            if !vt.starts_with("[") || !vt.ends_with("]") { fail std.Malformed { at: line_no } }
+            cur_tags = parse_toml_string_array(v)
+        } else if k == "provider_instance_id" || k == "t3_instance" || k == "label" {
+            cur_prov_inst = unquote_toml_str(v)
+        } else if k == "shared_with" {
+            cur_shared_with = unquote_toml_str(v)
+        } else if k == "account_pool" || k == "shared_pool" {
+            cur_account_pool = unquote_toml_str(v)
+        } else if k == "enabled" {
+            let lv = ascii_lower_str(unquote_toml_str(v))
+            if lv == "true" { cur_enabled = true }
+            else if lv == "false" { cur_enabled = false }
+            else { fail std.Malformed { at: line_no } }
+        } else {
+            fail std.Malformed { at: line_no }
+        }
+    }
+
+    if in_inst {
+        push_validated_instance(
+            mut out, cur_id, cur_prov, cur_dir, cur_tags, cur_enabled,
+            cur_prov_inst, cur_shared_with, cur_account_pool, line_no,
+        )?
+    }
+    if out.is_empty() { fail std.Malformed { at: 0u64 } }
+    out
+}
+
 pub fn load_instances_file(path: str) -> Vec<InstanceConfig> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let text = std.sys.Fs.read_text(path)?
     let trimmed = text.trim()
-    if trimmed.starts_with("{") {
+    if trimmed.len() == 0u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let is_json = if bytes_ends_with_ci(path, ".json") {
+        true
+    } else if bytes_ends_with_ci(path, ".toml") {
+        false
+    } else {
+        trimmed.starts_with("{")
+    }
+    if is_json {
+        let cur = std.json.Cursor.new(trimmed)
+        let raw_top = cur.raw()?
+        if raw_top.len() != trimmed.len() {
+            fail std.Malformed { at: raw_top.len() }
+        }
+        if !(cur.kind()? is .Object) {
+            fail std.Malformed { at: 0u64 }
+        }
+        let .Some(insts_cur) = cur.get_field("instances")? else {
+            fail std.Malformed { at: 0u64 }
+        }
+        if !(insts_cur.kind()? is .Array) {
+            fail std.Malformed { at: 0u64 }
+        }
         let cfg = std.json.decode<InstancesConfig>(trimmed)?
+        if cfg.instances.is_empty() {
+            fail std.Malformed { at: 0u64 }
+        }
         let out: Vec<InstanceConfig> = Vec.new<InstanceConfig>()
-        for inst in cfg.instances {
-            out.push(InstanceConfig {
-                id: inst.id.clone(),
-                provider: provider_name(parse_provider(inst.provider)),
-                dir: expand_tilde(inst.dir),
-                role_tags: inst.role_tags.clone(),
-                enabled: inst.enabled,
-                provider_instance_id: inst.provider_instance_id.clone(),
-                shared_with: inst.shared_with.clone(),
-                account_pool: inst.account_pool.clone(),
-            })
+        for i in 0u64..cfg.instances.len() {
+            let inst = cfg.instances[i]
+            push_validated_instance(
+                mut out, inst.id, inst.provider, inst.dir, inst.role_tags, inst.enabled,
+                inst.provider_instance_id, inst.shared_with, inst.account_pool, i,
+            )?
         }
         return out
     }
-    parse_instances_toml(text)
+    parse_instances_toml_strict(text)?
 }
 
 priv fn path_exists_quiet(path: str) -> bool needs { std.sys.Fs } {

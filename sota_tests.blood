@@ -5906,3 +5906,143 @@ test "cs8_p2_5_doctor_alerts_dir_regular_file_exits_1_with_error" {
         assert alert_ok
     }
 }
+
+test "cs9_strict_fleet_config_validation" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/cs9_fleet_home")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/cs9_fleet_cache")
+        std.sys.Fs.make_dir_all("/cs9_fleet/a")?
+
+        let bad_json_cases: Vec<(str, str)> = [
+            ("/cs9_fleet/bad_text.json", "not json at all\n"),
+            ("/cs9_fleet/bad_trunc.json", "{\"instances\": ["),
+            ("/cs9_fleet/bad_arr.json", "[1, 2, 3]"),
+            ("/cs9_fleet/bad_null.json", "null"),
+            ("/cs9_fleet/bad_empty.json", "   \n"),
+            ("/cs9_fleet/bad_trail.json", "{\"instances\":[{\"id\":\"a\",\"provider\":\"claude\",\"dir\":\"/cs9_fleet/a\"}]} trailing"),
+            ("/cs9_fleet/bad_no_key.json", "{\"foo\":\"bar\"}"),
+            ("/cs9_fleet/bad_insts_null.json", "{\"instances\":null}"),
+            ("/cs9_fleet/bad_insts_obj.json", "{\"instances\":{}}"),
+            ("/cs9_fleet/bad_insts_empty.json", "{\"instances\":[]}"),
+            ("/cs9_fleet/bad_empty_id.json", "{\"instances\":[{\"id\":\"\",\"provider\":\"claude\",\"dir\":\"/cs9_fleet/a\"}]}"),
+            ("/cs9_fleet/bad_provider.json", "{\"instances\":[{\"id\":\"a\",\"provider\":\"bogus\",\"dir\":\"/cs9_fleet/a\"}]}"),
+            ("/cs9_fleet/bad_empty_dir.json", "{\"instances\":[{\"id\":\"a\",\"provider\":\"claude\",\"dir\":\"\"}]}"),
+        ]
+        for (p, body) in bad_json_cases {
+            write_fixture(p, body)?
+            let rejected = try { let _ = load_instances_file(p)?; false } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => true
+            }
+            assert rejected
+            for flag in ["--fleet", "--instances"] {
+                std.sys.Stdio.Capture.clear_stdout()
+                let rc = dispatch_cli(["pick", flag.clone(), p.clone(), "--task", "fix bug", "--json"])
+                assert rc == 1u8
+                assert std.sys.Stdio.Capture.stdout_text()?.trim() == ""
+            }
+        }
+
+        let bad_toml_cases: Vec<(str, str)> = [
+            ("/cs9_fleet/bad_garbage.toml", "not valid toml at all\n"),
+            ("/cs9_fleet/bad_section.toml", "[[bogus]]\nid = \"a\"\n"),
+            ("/cs9_fleet/bad_missing_dir.toml", "[[instance]]\nid = \"a\"\nprovider = \"claude\"\n"),
+            ("/cs9_fleet/bad_prov.toml", "[[instance]]\nid = \"a\"\nprovider = \"bogus\"\ndir = \"/cs9_fleet/a\"\n"),
+            ("/cs9_fleet/bad_unknown_key.toml", "[[instance]]\nid = \"a\"\nprovider = \"claude\"\ndir = \"/cs9_fleet/a\"\nwat = \"x\"\n"),
+            ("/cs9_fleet/bad_enabled.toml", "[[instance]]\nid = \"a\"\nprovider = \"claude\"\ndir = \"/cs9_fleet/a\"\nenabled = \"maybe\"\n"),
+        ]
+        for (p, body) in bad_toml_cases {
+            write_fixture(p, body)?
+            let rejected = try { let _ = load_instances_file(p)?; false } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => true
+            }
+            assert rejected
+            std.sys.Stdio.Capture.clear_stdout()
+            assert dispatch_cli(["pick", "--fleet", p.clone(), "--task", "fix bug", "--json"]) == 1u8
+            assert std.sys.Stdio.Capture.stdout_text()?.trim() == ""
+        }
+
+        // Cross-command refusal on malformed --fleet bad.json (plan, quota, spin-check, doctor, mcp).
+        assert dispatch_cli(["plan", "--fleet", "/cs9_fleet/bad_text.json", "--tasks", "fix", "--json"]) == 1u8
+        assert dispatch_cli(["quota", "--fleet", "/cs9_fleet/bad_text.json", "--no-cache", "--json"]) == 1u8
+        assert dispatch_cli(["spin-check", "--fleet", "/cs9_fleet/bad_text.json", "--json"]) == 1u8
+        assert dispatch_cli(["doctor", "--fleet", "/cs9_fleet/bad_text.json", "--json"]) == 1u8
+        assert dispatch_cli(["mcp", "--fleet", "/cs9_fleet/bad_text.json"]) == 1u8
+
+        // Valid JSON and TOML fleet configs succeed via --fleet, and --fleet + --instances together fail exit 2.
+        write_fixture("/cs9_fleet/good.json", "{\"instances\":[{\"id\":\"a\",\"provider\":\"claude\",\"dir\":\"/cs9_fleet/a\"}]}")?
+        write_fixture("/cs9_fleet/good.toml", "[[instance]]\nid = \"a\"\nprovider = \"claude\"\ndir = \"/cs9_fleet/a\"\n")?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--fleet", "/cs9_fleet/good.json", "--task", "fix bug", "--json"]) == 0u8
+        assert std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?.instance_id == "a"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch_cli(["pick", "--fleet", "/cs9_fleet/good.toml", "--task", "fix bug", "--json"]) == 0u8
+        assert std.json.decode<PickResult>(std.sys.Stdio.Capture.stdout_text()?)?.instance_id == "a"
+        assert dispatch_cli(["pick", "--fleet", "/cs9_fleet/good.json", "--instances", "/cs9_fleet/good.toml", "--task", "fix bug"]) == 2u8
+    }
+}
+
+test "cs9_mcp_jsonrpc_id_preservation" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("HOME", "/cs9_mcp_home")
+        let cfg = McpConfig { stats_path: "", alerts_dir: "", instances: Vec.new<InstanceConfig>(), has_explicit_instances: false, policy_path: "" }
+
+        let ids: Vec<str> = ["\"req-str\"", "42", "0", "null"]
+        for id_tok in ids {
+            // 1. All -32602 Invalid params paths preserve incoming id (string, number, null).
+            let cases_32602: Vec<str> = [
+                "{\"jsonrpc\":\"2.0\",\"id\":${id_tok},\"method\":\"tools/call\",\"params\":{\"name\":123}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":${id_tok},\"method\":\"tools/call\",\"params\":{\"name\":null}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":${id_tok},\"method\":\"tools/call\",\"params\":{\"name\":true,\"arguments\":{}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":${id_tok},\"method\":\"tools/call\",\"params\":{\"name\":[\"broute_pick\"]}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":${id_tok},\"method\":\"tools/call\",\"params\":{\"arguments\":{}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":${id_tok},\"method\":\"tools/call\",\"params\":{\"name\":\"no_such_tool\",\"arguments\":{}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":${id_tok},\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":null}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":${id_tok},\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":123}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":${id_tok},\"method\":\"tools/call\",\"params\":{\"name\":\"broute_pick\",\"arguments\":{\"task\":123}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":${id_tok},\"method\":\"tools/call\",\"params\":{\"name\":\"broute_plan\",\"arguments\":{\"tasks\":\"not-arr\"}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":${id_tok},\"method\":\"tools/call\",\"params\":{\"name\":\"broute_quota\",\"arguments\":{\"compact\":\"yes\"}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":${id_tok},\"method\":\"tools/call\",\"params\":{\"name\":\"broute_spin_check\",\"arguments\":{\"hours\":\"bad\"}}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":${id_tok},\"method\":\"tools/call\",\"params\":[]}",
+                "{\"jsonrpc\":\"2.0\",\"id\":${id_tok},\"method\":\"tools/call\"}",
+                "{\"jsonrpc\":\"2.0\",\"id\":${id_tok},\"method\":\"ping\",\"params\":\"bad\"}",
+            ]
+            for req in cases_32602 {
+                let .Some(resp) = handle_mcp_request(cfg, .None, .None, req) else { assert false; return }
+                let cur = std.json.Cursor.new(resp)
+                assert cur.field("error")?.field("code")?.as_i64()? == -32602i64
+                assert std.text.from_utf8_lossy(cur.field("id")?.raw()?) == id_tok
+            }
+
+            // 2. All -32600 Invalid Request paths with valid id preserve incoming id.
+            let cases_32600: Vec<str> = [
+                "{\"id\":${id_tok},\"method\":\"ping\"}",
+                "{\"jsonrpc\":\"1.0\",\"id\":${id_tok},\"method\":\"ping\"}",
+                "{\"jsonrpc\":\"2.0\",\"id\":${id_tok}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":${id_tok},\"method\":123}",
+                "{\"jsonrpc\":\"2.0\",\"id\":${id_tok},\"method\":\"\"}",
+                "{\"jsonrpc\":\"2.0\",\"id\":${id_tok},\"method\":\"notifications/initialized\"}",
+            ]
+            for req in cases_32600 {
+                let .Some(resp) = handle_mcp_request(cfg, .None, .None, req) else { assert false; return }
+                let cur = std.json.Cursor.new(resp)
+                assert cur.field("error")?.field("code")?.as_i64()? == -32600i64
+                assert std.text.from_utf8_lossy(cur.field("id")?.raw()?) == id_tok
+            }
+
+            // 3. Unknown method -32601 preserves incoming id.
+            let .Some(resp_m) = handle_mcp_request(cfg, .None, .None, "{\"jsonrpc\":\"2.0\",\"id\":${id_tok},\"method\":\"nope\"}") else { assert false; return }
+            let cur_m = std.json.Cursor.new(resp_m)
+            assert cur_m.field("error")?.field("code")?.as_i64()? == -32601i64
+            assert std.text.from_utf8_lossy(cur_m.field("id")?.raw()?) == id_tok
+        }
+
+        // Invalid id type -> -32600 with id: null; malformed JSON -> -32700 with id: null.
+        let .Some(bad_id) = handle_mcp_request(cfg, .None, .None, r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#) else { assert false; return }
+        assert std.json.Cursor.new(bad_id).field("error")?.field("code")?.as_i64()? == -32600i64
+        assert std.text.from_utf8_lossy(std.json.Cursor.new(bad_id).field("id")?.raw()?) == "null"
+
+        let .Some(bad_json) = handle_mcp_request(cfg, .None, .None, r#"{"jsonrpc":"2.0","id":"req-1""#) else { assert false; return }
+        assert std.json.Cursor.new(bad_json).field("error")?.field("code")?.as_i64()? == -32700i64
+        assert std.text.from_utf8_lossy(std.json.Cursor.new(bad_json).field("id")?.raw()?) == "null"
+    }
+}
