@@ -1,6 +1,6 @@
 # broute Status
 
-- **Toolchain:** Blood `0.0.28`
+- **Toolchain:** Blood `0.0.30`
 - **Status:** **1.7.0** (`broute pick`, `broute plan`, `broute doctor`, `broute models`, `broute matrix`, `broute sync-telemetry`, `broute learn`, `broute spin-check`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, policy-aware version filtering, and Antigravity [P0] / Factory Droid / Muse support)
 
 ## 1.7.0

@@ -9,9 +9,9 @@ Before writing or editing Blood code, run:
 Never guess Rust, Zig, or Go syntax.
 
 ## Engineering Skill
-Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.28` engineering laws and shipping gate.
+Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.30` engineering laws and shipping gate.
 
-## Blood `0.0.28` Hard Laws
+## Blood `0.0.30` Hard Laws
 - Keep new or edited functions `<= 450` lines with minimal `needs` (convention; only `btest`'s torture suite checks it mechanically, at `<= 500` lines for `fn`/`pub fn` in its own top-level files; prevents cold `--release` OOM).
 - Keep `provide { std.sys.Host }` strictly in `main.blood` and `test` blocks — never inside exported library functions.
 - Run `blood check && blood lint && blood test` (`0` lint findings) after edits (auto-syncs disk).
@@ -25,7 +25,7 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 
 ## Repo-Specific Notes (`broute`)
 
-- Run `blood show broute.route_fleet` and `blood map --hotspots` before editing the picker. Use Blood 0.0.28 and the SQLite CLI with JSON functions for test fixtures only.
+- Run `blood show broute.route_fleet` and `blood map --hotspots` before editing the picker. Use Blood 0.0.30 and the SQLite CLI with JSON functions for test fixtures only.
 - Rank exact models by role and language. Never use cost, token spend, remaining quota or historical 429 counts in quality scores. Compare quality before quota. Prefer known accounts only after score and tier. Keep blocked and cooling accounts out of fallbacks.
 - Use read-only `bsqlite` statements in `t3_reader.blood` and `t3_ingest.blood`. Keep the cursor and evidence in one read transaction. Test committed WAL visibility, uncommitted updates, unchanged database and WAL bytes, corrupt inputs and empty `PATH`. Keep `.Random` in the root and `bsqlite` capabilities. Exclude native helper threads. Keep verified outcomes separate from run status. Only sync and learn may replace the local JSONL outcome snapshot. CLI pick can build a missing matrix. Matrix also refreshes it after 30 minutes. Never persist the optional JSON outcomes overlay. Keep explicit matrices read-only and test both opt-outs.
 - Test pivots at three and reroutes at five identical failures. Include a reset case and an incremental watch escalation. Measure the 2 ms offline routing target separately from process startup. Timing assertions must allow at least 5000 ms.

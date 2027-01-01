@@ -310,7 +310,7 @@ Each alert emits a sanitized `signature`, a `spin_mode`, a concrete `recommended
 Run these commands from the checkout. The tests use `sqlite3` to create independent fixtures and check JSON. The release suite runs `torture.sh` beside the binary and clears `PATH` for the T3 sync checks.
 
 ```sh
-blood check && blood lint  # Blood 0.0.28
+blood check && blood lint  # Blood 0.0.30
 blood build --release -o ./broute
 blood test
 ./broute torture-check --all
