@@ -1,7 +1,7 @@
 # broute Status
 
 - **Toolchain:** Blood `0.0.28`
-- **Status:** **1.7.0** (`broute models`, `broute learn`, `broute spin-check`, `broute pick --live-quota`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, policy-aware version filtering, and Antigravity [P0] / Factory Droid / Muse support)
+- **Status:** **1.7.0** (`broute pick`, `broute plan`, `broute doctor`, `broute models`, `broute matrix`, `broute sync-telemetry`, `broute learn`, `broute spin-check`, `broute quota`, `broute watch`, `broute mcp` with fleet-wide multi-account routing, policy-aware version filtering, and Antigravity [P0] / Factory Droid / Muse support)
 
 ## 1.7.0
 
@@ -12,7 +12,8 @@
 - Upgraded `broute quota` / `status` with per-pool burn-rate `risk` (`green`/`amber`/`red`), `eta_minutes`, `snapshot_stale`, `snapshot_age_min` and scannable `--compact` warnings.
 - Upgraded `broute spin-check` with 5 spin modes (`failing_tool_loop`, `edit_oscillation`, `context_thrash`, `quota_backoff`, `read_loop`), sanitized signatures and concrete recovery actions (`escalate_model`, `switch_account`, `compact_context`, `pause_for_human`).
 - Filtered synthetic/superseded rows out of default `broute matrix` with `--all`, `--role`, `--lang`, `--min-runs`, `--top`, recency weight and confidence tiers (`high`/`medium`/`low`).
-- Expanded `broute mcp` with `broute_plan`, `broute_doctor`, `broute_pick` `explain` / `cross_audit_of`, and `follow_ups[]`.
+- Expanded `broute mcp` with `broute_plan`, `broute_doctor`, `broute_pick` `explain` / `cross_audit_of`, strict JSON-RPC 2.0 parameter validation, and `follow_ups[]`.
+- Upgraded the private `0600` local quota cache to schema 10 (`(dev, inode, mtime_ns, ctime_ns)` identity, rolling-window expiry bounds, full consumed-prefix validation, and 4096-ID `dedup_capped` full-rescan fallback) with automatic cold/live transcript refresh on `pick`.
 
 ## 1.6.0
 
